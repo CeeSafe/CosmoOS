@@ -1,11 +1,10 @@
 /*
  * vfs.h - The virtual filesystem: mounts, vnodes, files, filesystems.
  *
- * The VFS knows a filesystem only through struct fs_type and a file only
- * through struct vnode_ops (constitution invariant 4). Paths are walked
- * here; filesystems implement per-directory lookup and the mutations.
- * struct file is a kobject_io_type so handles read and write files with
- * the Phase 4 system calls unchanged. See docs/kernel-services/vfs/.
+ * The VFS knows a filesystem only through struct fs_type and a file only through struct vnode_ops (constitution
+ * invariant 4). Paths are walked here; filesystems implement per-directory lookup and the mutations. struct file is a
+ * kobject_io_type so handles read and write files with the Phase 4 system calls unchanged. See
+ * docs/kernel-services/vfs/.
  */
 
 #ifndef KERNEL_VFS_H
@@ -131,6 +130,9 @@ struct vnode_ops {
 #define VNODE_PINNED (1u << 0)   /* the filesystem holds a reference while linked */
 #define VNODE_DEAD   (1u << 1)   /* unlinked; no new lookups */
 #define VNODE_OPAQUE (1u << 2)   /* a directory through which an overlay shows nothing below it (overlay.cee) */
+#define VNODE_SEALS  8           /* where a memfd's seals begin, F_SEAL_*'s six bits (vfs_dir.cee) */
+#define VNODE_SEAL_WRITE (0x18u << VNODE_SEALS)   /* no write and no new writable mapping */
+#define VNODE_SEALED (1u << 14)  /* a memfd: it has seals, if none of them */
 
 struct vnode {
     struct kobject obj;
@@ -401,12 +403,10 @@ struct vnode *vnode_alloc(struct mount *mnt, uint64_t ino);
 void vnode_hash_insert(struct vnode *vn);
 struct vnode *vnode_lookup_cached(struct mount *mnt, uint64_t ino);   /* referenced or NULL */
 /* True if any vnode of `mnt` satisfies `pred`. A hashed vnode always
- * holds a reference, so the cache is exactly the set of vnodes in use,
- * and this answers "is anything of this kind open?" - which is how a
- * filesystem refuses to dismantle storage someone is still reading
- * (docs/kernel-services/vfs/invariants.md, V23). The mount's hash lock
- * is held across the walk: `pred` must not sleep, and the vnode it is
- * shown is not referenced for it and must not be kept. */
+ * holds a reference, so the cache is exactly the set of vnodes in use, and this answers "is anything of this kind
+ * open?" - which is how a filesystem refuses to dismantle storage someone is still reading
+ * (docs/kernel-services/vfs/invariants.md, V23). The mount's hash lock is held across the walk: `pred` must not
+ * sleep, and the vnode it is shown is not referenced for it and must not be kept. */
 bool vnode_cache_any(struct mount *mnt, bool (*pred)(const struct vnode *vn, void *arg), void *arg);
 static inline void vnode_get(struct vnode *vn) { kobject_get(&vn->obj); }
 /* `n` references in one add (a requeue's moved waiters, counted under the bucket locks). */

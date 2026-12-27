@@ -18,7 +18,12 @@ extern "C" {
         kind: u32;
         lock: mutex;
     }
-    struct cosmo_stat;
+    struct cosmo_stat {
+        @cname("type")
+        kind: u32;
+        mode: u32;
+        size: u64;
+    }
     struct lx_stat;
     struct lx_statx;
 
@@ -30,6 +35,8 @@ extern "C" {
     @constant
     fn LX_STAT_BYTES() -> usize;
     const VFS_PATH_MAX: usize = 1024;
+    const COSMO_DT_CHR: u32 = 3;
+    const COSMO_DT_LNK: u32 = 6;
     const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
     const LX_AT_FDCWD: i32 = -100;
@@ -51,6 +58,8 @@ extern "C" {
     fn vnode_put(vn: *mut vnode);
     fn vnode_stat(vn: *mut vnode, st: *mut cosmo_stat);
     fn vfs_stat(start: *mut vnode, path: *CChar, st: *mut cosmo_stat) -> i32;
+    fn vfs_lookup(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn vfs_lookup_nofollow(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
     fn vfs_lstat(start: *mut vnode, path: *CChar, st: *mut cosmo_stat) -> i32;
     fn vfs_readlink(start: *mut vnode, path: *CChar, buf: *mut CChar, len: usize) -> i32;
     fn vnode_readlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32;
@@ -68,6 +77,10 @@ extern "C" {
         n: usize,
         have: *mut u32,
     ) -> i32;
+}
+
+extern "C" {
+    fn vfs_is_whiteout(vn: *mut vnode) -> bool;
 }
 
 const CWD: i64 = -100; // LX_AT_FDCWD as a register holds it
@@ -95,6 +108,46 @@ unsafe fn statOut(st: *cosmo_stat, uptr: u64) -> i64 {
     return if (copy_to_user(uptr, borrow ls as *[u64; 18] as *void, STAT_BYTES) != 0) -EFAULT as i64 else 0;
 }
 
+/// `st`, which says that `vn` is a link: Linux's programs know a whiteout as the device 0:0, and any other stays one.
+/// Gives up the caller's reference on `vn`, or it is null.
+/// Safety: `st` is writable.
+unsafe fn unmask(vn: *mut vnode, st: *mut cosmo_stat) {
+    if (vn.isNull()) {
+        return;
+    }
+    if (vfs_is_whiteout(vn)) {
+        let s = Ptr.toBorrowMut(st);
+        s.kind = COSMO_DT_CHR;
+        s.mode = 0;
+        s.size = 0; // the device's number (lxconv.cee)
+    }
+    vnode_put(vn);
+}
+
+/// vfs_stat or vfs_lstat, but for a whiteout. A walk that follows links ends at one there, or at a link that O_PATH
+/// named, by its descriptor's name in /proc.
+/// Safety: as they.
+unsafe fn statOf(start: *mut vnode, path: *CChar, follow: bool, st: *mut cosmo_stat) -> i32 {
+    let rc = if (follow) vfs_stat(start, path, st) else vfs_lstat(start, path, st);
+    if (rc == 0 && Ptr.toBorrow(st as *cosmo_stat).kind == COSMO_DT_LNK) {
+        var vn = 0 as *mut vnode;
+        let e = if (follow) vfs_lookup(start, path, borrow mut vn as *mut *mut vnode)
+            else vfs_lookup_nofollow(start, path, borrow mut vn as *mut *mut vnode);
+        unmask(if (e == 0) vn else 0 as *mut vnode, st);
+    }
+    return rc;
+}
+
+/// The same of what a descriptor holds.
+/// Safety: in a process's thread; `st` is writable.
+unsafe fn statOpen(fd: i32, st: *mut cosmo_stat) -> i32 {
+    let rc = syscall_handle_stat(fd, st);
+    if (rc == 0 && Ptr.toBorrow(st as *cosmo_stat).kind == COSMO_DT_LNK) {
+        unmask(lx_named(fd), st);
+    }
+    return rc;
+}
+
 /// stat and lstat: a path from the working directory.
 /// Safety: the dispatcher's.
 unsafe fn statPath(a: *mut syscall_args, follow: bool) -> i64 {
@@ -107,7 +160,7 @@ unsafe fn statPath(a: *mut syscall_args, follow: bool) -> i64 {
     var st = [0u64; 7];
     let sp = borrow mut st as *mut [u64; 7] as *mut cosmo_stat;
     let cwd = process_cwd_get();
-    rc = if (follow) vfs_stat(cwd, p as *CChar, sp) else vfs_lstat(cwd, p as *CChar, sp);
+    rc = statOf(cwd, p as *CChar, follow, sp);
     vnode_put(cwd);
     return if (rc != 0) rc as i64 else statOut(sp as *cosmo_stat, arg(a, 1));
 }
@@ -215,7 +268,7 @@ unsafe fn symlinkat(a: *mut syscall_args) -> i64 =>
 unsafe fn fstat(a: *mut syscall_args) -> i64 {
     var st = [0u64; 7];
     let sp = borrow mut st as *mut [u64; 7] as *mut cosmo_stat;
-    let rc = syscall_handle_stat(arg32(a, 0), sp);
+    let rc = statOpen(arg32(a, 0), sp);
     return if (rc != 0) rc as i64 else statOut(sp as *cosmo_stat, arg(a, 1));
 }
 
@@ -235,7 +288,7 @@ unsafe fn newfstatat(a: *mut syscall_args) -> i64 {
         if ((flags & LX_AT_EMPTY_PATH) == 0) {
             return -ENOENT as i64;
         }
-        rc = syscall_handle_stat(arg32(a, 0), sp);
+        rc = statOpen(arg32(a, 0), sp);
         return if (rc != 0) rc as i64 else statOut(sp as *cosmo_stat, arg(a, 2));
     }
     var start = 0 as *mut vnode;
@@ -244,8 +297,7 @@ unsafe fn newfstatat(a: *mut syscall_args) -> i64 {
         return rc as i64;
     }
     // AT_SYMLINK_NOFOLLOW was read and dropped until links existed.
-    rc = if ((flags & LX_AT_SYMLINK_NOFOLLOW) != 0) vfs_lstat(start, p as *CChar, sp)
-        else vfs_stat(start, p as *CChar, sp);
+    rc = statOf(start, p as *CChar, (flags & LX_AT_SYMLINK_NOFOLLOW) == 0, sp);
     vnode_put(start);
     return if (rc != 0) rc as i64 else statOut(sp as *cosmo_stat, arg(a, 2));
 }
@@ -285,7 +337,7 @@ unsafe fn statx(a: *mut syscall_args) -> i64 {
             vnode_put(cwd);
             rc = 0;
         } else {
-            rc = syscall_handle_stat(arg32(a, 0), sp); // the fd itself
+            rc = statOpen(arg32(a, 0), sp); // the fd itself
         }
     } else {
         var start = 0 as *mut vnode;
@@ -293,8 +345,7 @@ unsafe fn statx(a: *mut syscall_args) -> i64 {
         if (rc != 0) {
             return rc as i64;
         }
-        rc = if ((flags & LX_AT_SYMLINK_NOFOLLOW) != 0) vfs_lstat(start, p as *CChar, sp)
-            else vfs_stat(start, p as *CChar, sp);
+        rc = statOf(start, p as *CChar, (flags & LX_AT_SYMLINK_NOFOLLOW) == 0, sp);
         vnode_put(start);
     }
     if (rc != 0) {

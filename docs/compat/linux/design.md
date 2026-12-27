@@ -181,7 +181,7 @@ does not).
 | `mkdir`, `mkdirat`, `mknodat` (`S_IFIFO`, the named-pipes unit; `S_IFCHR`, the container-devices unit; `S_IFSOCK` `-EINVAL`, the rest `-EPERM`), `rmdir`, `unlink`, `unlinkat` (`AT_REMOVEDIR`), `rename`, `renameat`, `chdir`, `getcwd`, `access`, `faccessat`, `fsync`, `fdatasync`, `sync`, `umask` | direct or trivial (`access` is a `stat`); `umask` sets the process's own mask and returns the old one, inherited by fork and spawn, applied by `open(O_CREAT)`, `mkdir` and `mknod` here (roadmap M3; it returned 022 before and nothing applied it); `mkdir` of `.` or `..` is `-EEXIST` (roadmap M3) |
 | `chmod` (x86-64), `fchmod`, `fchmodat`, `fchmodat2` (roadmap M3) | `vfs_setattr(VFS_SET_MODE)` on the node the path names from the directory descriptor (a symbolic link with `AT_SYMLINK_NOFOLLOW` is `-EOPNOTSUPP`, as Linux) or on the descriptor's file, whose handle needs `MANAGE` (`-EPERM` without it) |
 | `chown` and `lchown` (x86-64), `fchown`, `fchownat` (shell completeness S4) | `vfs_chown` on the node the path names (`AT_SYMLINK_NOFOLLOW`, and `lchown`, change a link itself) or on the descriptor's file (`fchown`; `fchownat` with `AT_EMPTY_PATH` and an empty path, the working directory for `AT_FDCWD`; a descriptor's handle needs `MANAGE`, `-EPERM` without it, and a pipe or socket is `-EBADF`); a successful chown clears a regular file's set-id bits whatever the ids, as Linux; a trailing slash follows a final link even with `AT_SYMLINK_NOFOLLOW`; -1 keeps an id; any other flag in the `int` flags (the register's upper half is not read, as Linux) is `-EINVAL` |
-| `chroot` (shell completeness S4) | `process_chroot` on the directory the path names: `PRIV_MOUNT`, search permission, and the working directory moves to the new root (Linux leaves it where it was); `-EINVAL` in a process of more than one thread; a directory descriptor opened under another root is then `-EACCES` as an `*at` base and to `fchdir` |
+| `chroot` (shell completeness S4) | `process_chroot` on the directory the path names: `PRIV_MOUNT`, search permission, and the working directory moves to the new root (Linux leaves it where it was); all threads that share the caller's directories have the new root; a directory descriptor opened under another root is then `-EACCES` as an `*at` base and to `fchdir` |
 | `utimensat` (roadmap M3) | the modification time, `times[1]`: no times or `UTIME_NOW` is now, `UTIME_OMIT` leaves it, a value sets it (the owner's); `times[0]`, the access time, is checked and not kept; a NULL path is the descriptor's own file (`futimens`); `AT_SYMLINK_NOFOLLOW` only |
 | `fcntl` | `F_GETFD`/`F_SETFD` read and replace the handle's close-on-exec flag (`FD_CLOEXEC`; 0 before roadmap M3), `F_GETFL` reconstructs the access mode and adds `O_NONBLOCK` when the object is non-blocking, `F_SETFL` sets or clears `O_NONBLOCK` on the object -- a FIFO's open file since the named-pipes unit, per open (other status flags dropped; objects that never block accept silently), `F_DUPFD` via `dup`, `F_DUPFD_CLOEXEC` the same with the flag set, the lock commands ("File locks", below); others `-EINVAL` |
 | `ioctl` | On any descriptor: `FIONBIO`, `FIOCLEX`, `FIONCLEX` and `FIOASYNC`, answered before the object is asked (Redis, nginx and Python's `asyncio` make a socket non-blocking with `FIONBIO`, not `fcntl`). On a terminal (the console, `/dev/tty`, a pty's master or slave): `TCGETS`, `TCSETS`/`TCSETSW`/`TCSETSF` (SETSF flushes input) translated through `lx_termios_*` (`OPOST|ONLCR` and `TOSTOP` are real modes since roadmap M4; `c_cflag` reads CS8, CREAD, B38400; `c_cc` carries Linux's default control characters, which are fixed here), `TIOCGWINSZ`/`TIOCSWINSZ` (SIGWINCH on a change), `TIOCSCTTY`, `TIOCNOTTY`, `TIOCGPGRP`/`TIOCSPGRP`, `TIOCGSID`, `FIONREAD` and `TIOCOUTQ` (the calling end's unread input and unread output: on a slave what the master has not read, on a master what the slave has not read; 0 on the console), `TCFLSH` (input and output as the calling end's), `TCSBRK` (tcdrain: on a slave, waits until the master has read its output, as `TCSETSW`/`TCSETSF` do; no break is sent) and `TCXONC` (no flow control); on a pty master `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTLCK` -- musl's `posix_openpt`/`grantpt`/`unlockpt`/`ptsname`. `-ENOTTY` for anything else. It answered `-ENOTTY` for every request until the terminal-modes unit, and the cost was not fidelity but correctness: a libc told the console is not a terminal fully buffers its output, so a hosted program's prompt did not appear until something flushed it. This is the only place in the tree where a call's argument type depends on another argument -- a property of Linux's ABI, which this personality imitates, not one the native ABI adopts |
@@ -396,9 +396,23 @@ do no more (the last, a whole `fsync`).
   its memory from then until `munlockall`, whatever range it named; another is told
   yes, and its memory may go to the disk, encrypted, where Linux would refuse it
   past `RLIMIT_MEMLOCK`.
-- **Extended attributes** are kept by no filesystem here: a list is empty and
-  the rest `-EOPNOTSUPP`, which `ls`, `cp` and `tar` take in their stride
-  where `-ENOSYS` made them complain.
+- **Extended attributes** are kept by no filesystem here but one,
+  `trusted.overlay.opaque` on a directory, `y`: what an overlay goes by
+  (`lxattr.cee`, `vfs_set_opaque`), and how a container tool stores that an
+  image's layer replaces a directory. It takes `CAP_SYS_ADMIN`; without, it is
+  not listed and not there. Any other is `-EOPNOTSUPP`, which `ls`, `cp` and
+  `tar` take in their stride.
+- **Device 0:0** made by `mknod` is an overlay's mark for a name that is gone
+  (a whiteout, `vfs_whiteout`), and `stat` and a listing show such a mark as that
+  device.
+- **`memfd_create`** takes `MFD_ALLOW_SEALING`, `MFD_EXEC` and
+  `MFD_NOEXEC_SEAL`; huge pages are `-EINVAL`. `F_ADD_SEALS` promises that the
+  file will not shrink, grow, be written, or become or stop being a program,
+  and nothing takes a seal back. The seals are bits of the vnode's flags, set
+  under its lock and its page cache's (`vfs_add_seals`). `F_SEAL_WRITE` is
+  `-EBUSY` while a shared mapping could still write; a mapping made after it
+  never can. `F_SEAL_FUTURE_WRITE` stops the owner's `write` too, where Linux
+  does the same. A container's starter keeps a sealed copy of itself this way.
 - **`waitid`** is `process_wait_child` with what the caller did not ask for
   left out (`PROCESS_WAIT_NOEXIT`) and, for `WNOWAIT`, nothing collected
   (`PROCESS_WAIT_KEEP`). The core gives back the child's real uid with its

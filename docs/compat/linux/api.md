@@ -300,7 +300,7 @@ sizes" and "Smaller calls", has the rules.
 | 322 / 281 | `execveat` | as `execve`, from a directory's descriptor, or with `AT_EMPTY_PATH` the descriptor's own file | `AT_SYMLINK_NOFOLLOW` on a link `-ELOOP`; other flags `-EINVAL` |
 | 135 / 92 | `personality` | 0, Linux's own; `ADDR_NO_RANDOMIZE`: what the process runs from now on is at the same addresses each time (`fixed_layout`); all ones asks | any other flag `-EINVAL` |
 | 436 | `close_range` | each descriptor closed, or with `CLOSE_RANGE_CLOEXEC` marked | `CLOSE_RANGE_UNSHARE` `-EINVAL` |
-| 188 to 199 / 5 to 16 | the extended attribute calls | the lists are empty | the rest `-EOPNOTSUPP` |
+| 188 to 199 / 5 to 16 | the extended attribute calls | an overlay's opaque mark alone (design.md) | the rest `-EOPNOTSUPP` |
 | 128 / 137 | `rt_sigtimedwait` | a pending signal of the set, or one that comes in time | the sender's pid and uid as in a handler's `siginfo_t` |
 
 ### Sockets
@@ -341,7 +341,7 @@ described where the native object it reaches is:
 |---|---|
 | `epoll_create`, `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait` | the epoll kobject over `io_poll`: `docs/kernel/io/design.md` |
 | `eventfd`, `eventfd2`, `signalfd`, `signalfd4`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime` | kobjects on the aio-timer template: `docs/kernel/io/design.md`, `docs/kernel/object/api.md` |
-| `memfd_create`, `ftruncate` | memfd objects and file truncation: `docs/kernel/object/api.md` |
+| `memfd_create`, `ftruncate`, `fcntl` with `F_ADD_SEALS`, `F_GET_SEALS` | memfd objects, their seals (design.md) and file truncation: `docs/kernel/object/api.md` |
 | `shmget`, `shmat`, `shmdt`, `shmctl` | System V shared memory on memfd segments (`kernel/ipc/shm.cee`): `design.md` here, `docs/kernel/memory/design.md` |
 | `statx`, `statfs`, `fstatfs` | VFS `stat` (`struct cosmo_stat`) and `vnode_statfs` (`put_statfs`: the fsid is the mount's id) |
 | `chown`, `lchown`, `fchown`, `fchownat`, `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `utimensat`, `chroot` | the native ownership calls 108-112: `design.md` here, `docs/kernel-services/vfs/design.md`, `docs/kernel/security/design.md` |

@@ -185,6 +185,9 @@ static void named(void)
     CHECK(r >= 0 && sc3(LX_read, r, b, sizeof(b)) == 4 && b[0] == 't');
     long link = sc4(LX_openat, AT, at, O_PATH | NOFOLLOW, 0); /* and the link that says so is a thing of its own */
     CHECK(sc2(LX_fstat, link, &st) == 0 && (st.st_mode & 0170000) == 0120000 && sc4(LX_openat, AT, at, NOFOLLOW, 0) == -E_LOOP);
+    /* A link that O_PATH named is one by its descriptor's name too, and that is where a walk that follows ends. */
+    at[14] = (char)('0' + l), at[15] = 0;
+    CHECK(l < 10 && sc4(LX_newfstatat, AT, at, &st, 0) == 0 && (st.st_mode & 0170000) == 0120000);
     CHECK(sc1(LX_close, link) == 0 && sc3(LX_unlinkat, AT, "/tmp/lxpriv-pipe", 0) == 0);
     sc1(LX_close, r), sc1(LX_close, f), sc1(LX_close, up), sc1(LX_close, l);
     /* A pipe has nothing to name: what O_PATH gives must not be the open pipe. */

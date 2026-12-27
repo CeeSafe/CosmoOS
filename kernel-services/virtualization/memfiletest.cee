@@ -11,11 +11,16 @@
     "hv_internal.h",
 )
 extern "C" {
-    struct vnode;
+    struct vnode {
+        flags: u32;
+    }
     struct blkdev;
     struct file {
         vn: *mut vnode;
     }
+    fn vfs_add_seals(vn: *mut vnode, seals: u32) -> i32;
+    @cvalue("VNODE_SEALED")
+    const VNODE_SEALED: u32 = 16384;
     struct vm {
         obj: kobject;
     }
@@ -46,6 +51,9 @@ const O_RDWR: u32 = 0x0002;
 const O_CREAT: u32 = 0x0040;
 const SEEK_SET: i32 = 0;
 const ETXTBSY: i32 = 26;
+const EBUSY: i32 = 16;
+const EPERM: i32 = 1;
+const SEAL_WRITE: u32 = 8;
 const GPA: u64 = 0x10000;
 const PAGE: u64 = 4096;
 
@@ -61,6 +69,8 @@ fn failed(reason: *mut *CChar, why: StringView) -> bool {
 /// Safety: `f` is the open file; `reason` the runner's.
 unsafe fn checks(reason: *mut *CChar, f: *mut file) -> bool {
     let vn = Ptr.toBorrow(f as *file).vn;
+    let v = Ptr.toBorrowMut(vn);
+    v.flags = v.flags | VNODE_SEALED; // it can have seals, as a memfd can
     if (vfs_ftruncate(vn, 2 * PAGE) != 0) {
         return failed(reason, "check failed: the file sized to two pages\0");
     }
@@ -91,6 +101,9 @@ unsafe fn checks(reason: *mut *CChar, f: *mut file) -> bool {
     } else if (vfs_ftruncate(vn, 0) != -ETXTBSY) {
         ok = false;
         why = "the file was truncated while a VM holds it\0";
+    } else if (vfs_add_seals(vn, SEAL_WRITE) != -EBUSY) {
+        ok = false;
+        why = "the file was sealed while a VM can write it\0";
     }
     kobject_put(borrow mut Ptr.toBorrowMut(vm).obj as *mut kobject); // the region and its hold go with the VM
     if (!ok) {
@@ -98,6 +111,15 @@ unsafe fn checks(reason: *mut *CChar, f: *mut file) -> bool {
     }
     if (vfs_ftruncate(vn, 0) != 0) {
         return failed(reason, "the file could not be truncated once the VM was gone\0");
+    }
+    if (vfs_ftruncate(vn, PAGE) != 0 || vfs_add_seals(vn, SEAL_WRITE) != 0 ||
+        vm_create(0, 1u64 << 40, borrow mut vm as *mut *mut vm) != 0) {
+        return failed(reason, "check failed: the file sealed, and another VM\0");
+    }
+    let rc = vm_mem_add_from(vm, GPA, PAGE, vn, 0);
+    kobject_put(borrow mut Ptr.toBorrowMut(vm).obj as *mut kobject);
+    if (rc != -EPERM) {
+        return failed(reason, "a file that is sealed against writes became a VM's memory\0");
     }
     return true;
 }

@@ -672,8 +672,14 @@ static int second(void *arg)
 {
     (void)arg;
     CHECK(look("mark") == 0 && look("/tmp/ns/r/mark") == 0);
-    CHECK(sc1(LX_chroot, "/tmp/ns/r") == -E_INVAL); /* two share this view now */
     CHECK(sc1(LX_chdir, "/tmp") == 0);
+    return 0;
+}
+
+static int third(void *arg)
+{
+    (void)arg;
+    CHECK(sc1(LX_chroot, "/tmp/ns/r") == 0 && look("/mark") == 0);
     return 0;
 }
 
@@ -691,7 +697,8 @@ static int apart(void *arg)
     joined(1);
     char at[64];
     CHECK(sc2(LX_getcwd, at, 64) == 5 && same(at, "/tmp")); /* what the thread it started did */
-    CHECK(sc1(LX_chroot, "/tmp/ns/r") == 0); /* that one has let go of the view by the time that it is joined */
+    CHECK(thread(1, third) > 0);   /* and a new root is for both */
+    joined(1);
     CHECK(look("/mark") == 0 && look("/tmp") == -E_NOENT && sc2(LX_getcwd, at, 64) == 2 && same(at, "/"));
     next_turn();
     turn(4);

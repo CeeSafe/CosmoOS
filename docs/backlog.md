@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 10 | 0 | 1 | 16 | 27 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 6 | 0 | 8 | 10 | 24 |
+| Linux personality | 6 | 0 | 7 | 10 | 23 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
 | Network | 3 | 2 | 5 | 10 | 20 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **48** | **18** | **37** | **124** | **227** |
+| **all** | **48** | **18** | **36** | **124** | **226** |
 
 ## Block devices
 
@@ -225,7 +225,7 @@ Open lines (struck lines are not counted):
 - ~~**LX-7** usability, M. No netlink (`AF_NETLINK` rtnetlink): BusyBox `ip` stays off and Linux programs cannot enumerate interfaces that way.~~ Done 2026-12-23 (`netlink`): interfaces, addresses, routes and neighbours read, changed and told of; what it leaves out is in docs/audit/2026-12-23-netlink-report.md. BusyBox's `ip` stays off, since the image has its own.
 - ~~**LX-8** usability, S. `setsockopt` took TCP's common options and refused `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_BROADCAST`, `SO_REUSEPORT`, `IPV6_V6ONLY`, `IP_TTL`, `IPV6_UNICAST_HOPS`, `IP_TOS` and a datagram socket's `SO_SNDBUF` and `SO_RCVBUF`.~~ Done 2026-12-23 in three units (docs/audit/2026-12-23-linux-sockets-report.md, 2026-12-23-dual-stack-report.md, 2026-12-23-socket-options-report.md).
 - **LX-9** usability, S. `mremap`: no relocation, `MREMAP_FIXED`, file-backed or sub-range cases.
-- **LX-10** usability, S. No memfd sealing (`F_ADD_SEALS`).
+- ~~**LX-10** usability, S. No memfd sealing (`F_ADD_SEALS`).~~ Done 2026-12-24 (`image-storage`).
 - **LX-11** usability, L. `/proc` and `/sys` are partial; no real distribution userland validated (Linux phase 4).
 - **LX-12** usability, M. termios: most flags and control characters are accepted and ignored.
 - ~~**LX-13** usability, S. No nice values or `setpriority`/`nice` (`stat` reports 20/0 for every process).~~ Done by roadmap 1.2 A5's second and third PRs: the interface (`getpriority`/`setpriority` with Linux's rules, in CeeSafe, `kernel/process/nice.c`; `RLIMIT_NICE`; fork and spawn inherit, exec keeps; `/proc/<pid>/stat` and `ps -o nice`; BusyBox `nice` and `renice`), then a weighted fair share at the default level by Linux's weights (`kernel/scheduler/fair.c`, from CeeSafe). Left: the value is per process, not per thread, and the balancer counts threads, not weights.

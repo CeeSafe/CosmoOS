@@ -61,7 +61,10 @@ letter of `stat` and its word: `R (running)`, `S (sleeping)`, `T
 effective, saved, filesystem: the effective again), `VmSize` and `VmRSS`
 in kB (absent once the space is gone), `Threads`, and `CapInh`, `CapPrm`,
 `CapEff`, `CapBnd` and `CapAmb` in 16 hexadecimal digits (the first and
-the last are 0); then this kernel's own:
+the last are 0), `NoNewPrivs` (1: no program here gains anything by being
+executed) and `Seccomp` (2 when the first thread has a filter, else 0),
+which a container tool reads to know whether there are filters; then this
+kernel's own:
 `Privs` (roadmap M5: the privileges by name, `mount sys_admin net proc
 cred device` or a subset, `none` when there are none), `Domain`,
 `Syscalls`, `Cpu_ns`. Until shell completeness S3 the lines were

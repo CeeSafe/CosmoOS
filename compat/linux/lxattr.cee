@@ -1,12 +1,13 @@
 // lxattr.cee - The Linux personality's calls on a file's mode, owner and times, and chroot (docs/compat/linux/
 // design.md; roadmap M3 and shell completeness S4), in CeeSafe (roadmap 1.3 K1): chmod, fchmodat, fchmodat2, fchmod,
-// chown, lchown, fchownat, fchown, chroot and utimensat. syscalls.c's table names them (linux_internal.h).
+// chown, lchown, fchownat, fchown, chroot, utimensat and the extended attributes' twelve. syscalls.c's table names them
+// (linux_internal.h).
 //
 // A struct lx_timespec is two words; the C compiler checks it (the extern block).
 
 @header(
-    "kernel/errno.h", "kernel/handle.h", "kernel/process.h", "kernel/string.h", "kernel/syscall.h", "kernel/uaccess.h",
-    "kernel/vfs.h", "linux_abi.h", "linux_internal.h",
+    "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/process.h", "kernel/string.h", "kernel/syscall.h",
+    "kernel/uaccess.h", "kernel/vfs.h", "linux_abi.h", "linux_internal.h",
 )
 extern "C" {
     struct syscall_args {
@@ -16,6 +17,7 @@ extern "C" {
         @cname("type")
         kind: u32;
     }
+    struct credentials;
     struct file {
         vn: *mut vnode;
     }
@@ -35,12 +37,20 @@ extern "C" {
     const LX_AT_SYMLINK_NOFOLLOW: u32 = 0x100;
     const LX_UTIME_NOW: i64 = 1073741823;
     const LX_UTIME_OMIT: i64 = 1073741822;
+    const EPERM: i32 = 1;
     const ENOENT: i32 = 2;
     const EBADF: i32 = 9;
     const EFAULT: i32 = 14;
+    const EEXIST: i32 = 17;
     const EINVAL: i32 = 22;
+    const ERANGE: i32 = 34;
     const EOPNOTSUPP: i32 = 95;
 
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn strncpy_from_user(dst: *mut CChar, userSrc: u64, max: usize) -> i32;
+    fn strncmp(a: *CChar, b: *CChar, n: usize) -> i32;
+    fn cred_current() -> *credentials;
+    fn cred_has(c: *credentials, privs: u32) -> bool;
     fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
     fn strlen(s: *CChar) -> usize;
     fn process_cwd_get() -> *mut vnode;
@@ -65,6 +75,11 @@ extern "C" {
     ) -> i32;
     fn lx_file_of(h: i32, rights: u32) -> *mut file;
     fn lx_file_of_manage(h: i32, named: bool, err: *mut i32) -> *mut file;
+}
+
+extern "C" {
+    fn vfs_is_opaque(dir: *mut vnode) -> bool;
+    fn vfs_set_opaque(dir: *mut vnode, yes: bool) -> i32;
 }
 
 const NOT: u32 = 0xFFFFFFFF;
@@ -319,4 +334,90 @@ unsafe fn utimensat(a: *mut syscall_args) -> i64 {
     let rc = vfs_setattr(vn, what, 0, mtime);
     vnode_put(vn);
     return rc as i64;
+}
+
+// --- extended attributes --------------------------------------------------------------------------------------------
+
+/// The one that there is: on a directory that an overlay shows nothing through (vfs_set_opaque), where it says "y".
+const OPAQUE: StringView = "trusted.overlay.opaque\0";
+const YES: u8 = 0x79;
+const CAP_SYS_ADMIN: u32 = 0x80000015; // cred.cee, "Parts"
+const ENODATA: i32 = 61;
+const XATTR_CREATE: u32 = 1;
+const XATTR_REPLACE: u32 = 2;
+
+/// The file that one of the twelve is about, referenced: by a path, by a path whose last link is not followed, or by a
+/// descriptor.
+/// Safety: the dispatcher's.
+unsafe fn attrFile(a: *mut syscall_args, how: u64, change: bool) -> Found {
+    if (how != 2) {
+        return lookupAt(CWD, arg(a, 0), how == 1);
+    }
+    var err = 0;
+    let h = truncate<i32>(arg(a, 0));
+    let f = if (change) lx_file_of_manage(h, false, borrow mut err as *mut i32) else lx_file_of(h, 0);
+    if (f.isNull()) {
+        return Found { rc: if (change) err else -EBADF, vn: 0 as *mut vnode };
+    }
+    let vn = vnodeOf(f);
+    vnode_get(vn);
+    file_put(f);
+    return Found { rc: 0, vn: vn };
+}
+
+/// What `len` bytes that a program has room for get: how long the answer is, which is all that no room asks for.
+/// Safety: `from` holds `n` bytes.
+unsafe fn attrOut(from: *u8, n: usize, to: u64, room: u64) -> i64 {
+    if (room != 0 && room < n as u64) {
+        return -ERANGE as i64;
+    }
+    return if (room != 0 && copy_to_user(to, from as *void, n) != 0) -EFAULT as i64 else truncate<i64>(n);
+}
+
+/// setxattr, lsetxattr, fsetxattr, the three that get, the three that list and the three that remove, by their number.
+/// Safety: the dispatcher's.
+@export("lx_xattr")
+unsafe fn xattr(a: *mut syscall_args, nth: u64) -> i64 {
+    let op = nth / 3; // set, get, list, remove
+    let trusted = cred_has(cred_current(), CAP_SYS_ADMIN);
+    if (op != 2) {
+        var name = [0u8; 256];
+        let p = borrow mut name as *mut [u8; 256] as *mut CChar;
+        let n = strncpy_from_user(p, arg(a, 1), 256);
+        if (n <= 0) {
+            return if (n == 0) -ERANGE as i64 else n as i64;
+        }
+        if (strncmp(p as *CChar, OPAQUE.ptr as *CChar, OPAQUE.length) != 0) {
+            return -EOPNOTSUPP as i64; // no file system here keeps any other
+        }
+        if (!trusted) {
+            return if (op == 1) -ENODATA as i64 else -EPERM as i64;
+        }
+    }
+    let at = attrFile(a, nth % 3, op == 0 || op == 3);
+    if (at.rc != 0) {
+        return at.rc as i64;
+    }
+    let has = vfs_is_opaque(at.vn);
+    var yes = YES;
+    var r: i64 = 0;
+    if (op == 0) {
+        let flags = truncate<u32>(arg(a, 4));
+        if (flags > (XATTR_CREATE | XATTR_REPLACE) || arg(a, 3) != 1) {
+            r = -EINVAL as i64;
+        } else if (copy_from_user(borrow mut yes as *mut u8 as *mut void, arg(a, 2), 1) != 0) {
+            r = -EFAULT as i64;
+        } else {
+            r = (if (yes != YES) -EINVAL else if (has && (flags & XATTR_CREATE) != 0) -EEXIST
+                else if (!has && (flags & XATTR_REPLACE) != 0) -ENODATA else vfs_set_opaque(at.vn, true)) as i64;
+        }
+    } else if (op == 1) {
+        r = if (has) attrOut(borrow yes as *u8, 1, arg(a, 2), arg(a, 3)) else -ENODATA as i64;
+    } else if (op == 2) {
+        r = if (has && trusted) attrOut(OPAQUE.ptr, OPAQUE.length, arg(a, 1), arg(a, 2)) else 0;
+    } else {
+        r = (if (has) vfs_set_opaque(at.vn, false) else -ENODATA) as i64;
+    }
+    vnode_put(at.vn);
+    return r;
 }

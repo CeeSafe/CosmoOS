@@ -576,7 +576,7 @@ The census, so that the next field added is classified when it is added:
 | field | mutable after spawn? | how it is read |
 | --- | --- | --- |
 | `cwd_locked`, `cwd_path_locked` | **yes**, by `chdir` from any thread | `process_cwd_get()` / `process_cwd_snapshot()` — a *reference*, and the path from the same acquisition |
-| `root` | **yes** since shell completeness S4, by `chroot`, only in a view that one thread uses (`view.cee`), with the working directory | `vfs_current_root()` — a *reference* taken under `p->lock` (P39); procfs reads another process's under its lock |
+| `root` | **yes** since shell completeness S4, by `chroot`, for all threads that use the view (`view.cee`), with the working directory | `vfs_current_root()` — a *reference* taken under `p->lock` (P39); procfs reads another process's under its lock |
 | `mntns` | **yes**, by `unshare` and `setns`, only in a view that one thread uses | `view_mounts()` for the caller's own, which only the caller changes; another's under its lock (`view_mounts_of`) |
 | `utsns` | **yes**, by the same calls, only in a process of one live thread | the caller's own directly; another's under its lock |
 | `handles` | yes | its own table lock; `handle_lookup` returns a referenced object the caller releases |
@@ -743,12 +743,14 @@ every text whole, no exec record or rendered text left over).
 **P39. A process's root changes only under `p->lock`, and is read only
 through `vfs_current_root`.** (Shell completeness S4.) `chroot`
 (`process_chroot`) replaces `root` and the working directory together
-under the lock and puts the old ones after it, and only in a view that
-no other thread uses (`-EINVAL` otherwise; a thread that asked for a view
-of its own with `unshare(CLONE_FS)` has one, design.md, "A thread's own
-view"): no walk or open of another thread can then have
-taken the old working directory and meet the new root, in either order
-(found in review; the root is never shared between processes, since
+under the lock and puts the old ones after it, for every thread that uses
+the view (design.md, "A thread's own view"), as on Linux: programs in Go,
+which have threads before they have a `main`, unpack an image so. Until
+2026-12-24 that was `-EINVAL` where another thread used the view. A walk
+that another thread has begun may have the old working directory and meet
+the new root, and so end outside it, at what that thread could open a
+moment before and could have kept open. Nothing that begins after the
+call does (the root is never shared between processes, since
 `CLONE_FS` is refused); `vfs_current_root` takes
 its reference under the same lock, and procfs reads another process's
 root there. A path walk takes the root once, at its first need of it, and
@@ -766,9 +768,8 @@ fixed at spawn and read without a lock.
 inside opens, the same file by its outer path is `ENOENT`, `../../marker`
 stops at the root, `getcwd` is `/`, and `/tmp` opened before the chroot
 is `EACCES` to `openat` and `fchdir`; the parent's root is unchanged;
-refused to uid 1000; and refused, `EINVAL`, to a process with a second
-thread, its root unchanged). The walk's single root is by construction:
-with chroot single-threaded, no walk can race one. With the working directory left where it was (a
+refused to uid 1000; and in a process with a second thread). The walk's
+single root is by construction. With the working directory left where it was (a
 mutation), `../../marker` from outside the root fails.
 
 ## Gaps (documented, not invariants)

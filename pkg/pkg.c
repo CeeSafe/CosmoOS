@@ -2190,9 +2190,9 @@ static bool holds_priv(const char *name)
     if (read_whole("/proc/self/status", &text, &len, 1 << 16) < 0)
         return false;
     bool held = false;
-    char *line = strstr((char *)text, "Privs:\t");
+    char *line = strstr((char *)text, "\nPrivs:\t"); /* not NoNewPrivs */
     if (line) {
-        line += 7;
+        line += 8;
         line[strcspn(line, "\n")] = '\0';
         for (char *save, *w = strtok_r(line, " ", &save); w && !held; w = strtok_r(NULL, " ", &save))
             held = strcmp(w, name) == 0;

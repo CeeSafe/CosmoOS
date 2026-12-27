@@ -21,6 +21,7 @@ extern "C" {
         mnt: *mut mount;
         @cname("type")
         kind: u32;
+        flags: u32;
     }
     struct file {
         obj: kobject;
@@ -32,6 +33,7 @@ extern "C" {
     const USER_LO: u64 = 0x10000;
     const USER_HI: u64 = 0x00007FFFFFFFF000;
     const VNODE_REG: u32 = 1;
+    const VNODE_SEAL_WRITE: u32 = 6144;
     const COSMO_O_ACCMODE: u32 = 0x0003;
     const COSMO_O_RDONLY: u32 = 0x0000;
     const HANDLE_RIGHT_READ: u32 = 1;
@@ -187,13 +189,18 @@ unsafe fn mmapFileCheck(fd: i32, shared: bool, write: bool, exec: bool, out: bor
         file_put(f);
         return -EACCES;
     }
+    let sealed = (Ptr.toBorrow(vn as *vnode).flags & VNODE_SEAL_WRITE) != 0; // a memfd's (F_ADD_SEALS)
+    if (shared && write && sealed) {
+        file_put(f);
+        return -EPERM;
+    }
     // What cannot be run by its name cannot be run by a mapping either, now or later (mprotect).
     let runs = (vfs_mount_opts(Ptr.toBorrow(file_named(f) as *vnode).mnt) & MOUNT_NOEXEC) == 0;
     if (exec && !runs) {
         file_put(f);
         return -EPERM;
     }
-    out.maxprot = VM_PROT_READ | (if (runs) VM_PROT_EXEC else 0) | (if (!shared || writable) VM_PROT_WRITE else 0);
+    out.maxprot = VM_PROT_READ | (if (runs) VM_PROT_EXEC else 0) | (if (!shared || (writable && !sealed)) VM_PROT_WRITE else 0);
     out.f = f;
     return 0;
 }

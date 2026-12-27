@@ -68,6 +68,7 @@ extern "C" {
 extern "C" {
     fn lx_execveat(a: *mut syscall_args) -> i64;
     fn lx_bpf(a: *mut syscall_args) -> i64;
+    fn lx_xattr(a: *mut syscall_args, nth: u64) -> i64;
     fn lx_flock(a: *mut syscall_args) -> i64;
     fn lx_clock_getres(a: *mut syscall_args) -> i64;
     fn lx_adjtimex(a: *mut syscall_args) -> i64;
@@ -427,11 +428,6 @@ fn number(x86: u64, generic: u64) -> u64 {
     return generic;
 }
 
-const XATTR_LISTS: u64 = 3;
-
-/// The extended-attribute calls, of which no filesystem here keeps any: an empty list, no such support for the rest.
-fn xattr(nth: u64) -> i64 => if (nth >= 6 && nth < 6 + XATTR_LISTS) 0 else -EOPNOTSUPP as i64;
-
 /// The call of a number the C table has no line for: true with its answer in `rc`, or false for one not built.
 ///
 /// Safety: the dispatcher's; `rc` is writable.
@@ -559,7 +555,7 @@ unsafe fn more(a: *mut syscall_args, rc: *mut i64) -> bool {
     } else if (nr == number(436, 436)) {
         r = closeRange(a);
     } else if (nr >= number(188, 5) && nr < number(188, 5) + 12) { // setxattr to fremovexattr
-        r = xattr(nr - number(188, 5));
+        r = lx_xattr(a, nr - number(188, 5));
     } else {
         return false;
     }

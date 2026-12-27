@@ -65,6 +65,7 @@ extern "C" {
     const EFAULT: i32 = 14;
     const EBUSY: i32 = 16;
     const ENOTDIR: i32 = 20;
+    const EPERM: i32 = 1;
     const EINVAL: i32 = 22;
     const EMFILE: i32 = 24;
     const ERANGE: i32 = 34;
@@ -123,6 +124,11 @@ extern "C" {
     fn view_umask() -> *mut u32; // view.cee
 }
 
+extern "C" {
+    fn vfs_seals(vn: *mut vnode) -> i64;
+    fn vfs_add_seals(vn: *mut vnode, seals: u32) -> i32;
+}
+
 // vfs_dir.cee's, and lxlock.cee's.
 extern "C" {
     fn vfs_rename_new(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath: *CChar) -> i32;
@@ -132,6 +138,8 @@ extern "C" {
 
 const NOT: u32 = 0xFFFFFFFF;
 const F_SETOWN: u32 = 8;
+const F_ADD_SEALS: u32 = 1033;
+const F_GET_SEALS: u32 = 1034;
 const F_GETOWN: u32 = 9;
 const CWD: i64 = -100; // LX_AT_FDCWD as a register holds it
 
@@ -596,6 +604,11 @@ unsafe fn fcntl(a: *mut syscall_args) -> i64 {
         }
     } else if (lx_is_lock_cmd(cmd)) {
         rc = lx_fcntl_lock(h, obj, rights, cmd, arg(a, 2));
+    } else if (cmd == F_ADD_SEALS || cmd == F_GET_SEALS) {
+        let f = file_from_kobject(obj); // `obj` holds it
+        rc = if (f.isNull()) -EINVAL as i64 else if (cmd == F_GET_SEALS) vfs_seals(Ptr.toBorrow(f as *file).vn)
+            else if ((rights & HANDLE_RIGHT_WRITE) == 0) -EPERM as i64
+            else vfs_add_seals(Ptr.toBorrow(f as *file).vn, truncate<u32>(arg(a, 2))) as i64;
     } else if (cmd == F_SETOWN || cmd == F_GETOWN) {
         // Whom SIGIO goes to: nobody, as O_ASYNC has no effect (F_SETFL, and ioctl's FIOASYNC).
         rc = 0;

@@ -2675,7 +2675,7 @@ static int map_file(struct vm_space *space, uint64_t base, uint64_t from, size_t
      * interlock about the file rather than about one syscall
      * (found in review of this unit).
      */
-    bool clash = false;
+    bool clash = m->shared && (maxprot & VM_PROT_WRITE) && (vn->flags & VNODE_SEAL_WRITE);   /* sealed since mmap asked */
     struct vm_file_map *other;
     list_for_each_entry(other, &vn->pc.mappings, link) {
         if (text_lock ? (other->shared && (other->maxprot & VM_PROT_WRITE))

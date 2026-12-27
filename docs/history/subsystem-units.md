@@ -5191,6 +5191,15 @@ See the [history index](README.md).
   - `MS_SHARED` is taken, told to the log and has no effect: backlog LX-45.
   - `lxnet`'s parts `settings` and `ping`, `lxmsg`'s `pings`; `test_socket`.
   - Report: `docs/audit/2026-12-24-container-tools-report.md`.
+- **How images are kept** (2026-12-24, `image-storage`):
+  - What an overlay keeps in its layers, as Linux programs write it: device
+    0:0 for a name that is gone, `trusted.overlay.opaque` for a directory
+    that is replaced.
+  - A memfd's seals: `vfs_add_seals`, `F_ADD_SEALS`. Backlog LX-10.
+  - `chroot` in a process of several threads (invariant P39).
+  - `/var/tmp`, on the disk; `NoNewPrivs` and `Seccomp` in `status`.
+  - `lxtest`: `seal_tests`, `attribute_tests`.
+  - Report: `docs/audit/2026-12-24-image-storage-report.md`.
 - **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
   version 16):
   - CFS-40: a file's map was a list of at most 4096 runs, loaded and

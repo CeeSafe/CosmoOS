@@ -135,8 +135,7 @@ static int read_executable_named(const char *path, struct vnode *file, struct pr
         vnode_put(exe);
         return rc;
     }
-    vnode_get(img->via = exe);
-    { struct vnode *named = exe; vnode_get(exe = vnode_real(named)); vnode_put(named); }   /* a bind's and an overlay's have no pages */
+    vnode_get(exe = vnode_real(img->via = exe));   /* a bind's and an overlay's have no pages of their own */
     /* The loader maps this file's pages rather than copying them, so the
      * image keeps a reference of its own for the load's duration
      * (docs/audit/next-subsystem-elf-shared-text.md): the lookup's. */

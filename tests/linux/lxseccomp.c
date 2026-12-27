@@ -274,6 +274,47 @@ static int threads(void)
     return g_failed;
 }
 
+/* What thread `tid`'s status says of its filters: '2' for some, '0' for none. */
+static char mode_of(long tid)
+{
+    static const char dir[] = "/proc/self/task/", file[] = "/status", key[] = "\nSeccomp:\t";
+    static char text[4096];
+    char path[64], digits[12];
+    int n = 0, k = 0, at = 0;
+    for (; dir[at]; at++)
+        path[at] = dir[at];
+    do
+        digits[n++] = (char)('0' + tid % 10);
+    while ((tid /= 10) != 0);
+    while (n > 0)
+        path[at++] = digits[--n];
+    for (; k < (int)sizeof(file); k++)
+        path[at + k] = file[k];
+    long fd = sc4(LX_openat, LX_AT_FDCWD, path, 0, 0), all = 0, got;
+    while ((got = sc3(LX_read, fd, text + all, sizeof(text) - 1 - (unsigned long)all)) > 0)
+        all += got;
+    sc1(LX_close, fd);
+    for (at = 0; at < all; at++) {
+        for (k = 0; key[k] && text[at + k] == key[k]; k++)
+            ;
+        if (key[k] == 0)
+            return text[at + k];
+    }
+    return '?';
+}
+
+static int each(void)   /* one thread with a filter and one without: each status is its own */
+{
+    CHECK(sc5(NR_prctl, PR_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+    long c = start(1, own);
+    while (g_said[1] == 0)
+        nap();
+    CHECK(g_said[1] == 1 && mode_of(c) == '2' && mode_of(sc0(NR_getpid)) == '0');
+    g_go = 1;
+    gone(1);
+    return g_failed;
+}
+
 static int exec(void)
 {
     static char self[] = "/proc/self/exe", again[] = "again";
@@ -301,6 +342,7 @@ int main(int argc, char **argv)
     part("kill", (apart(killed) & 0x7f) == SIGSYS_);
     part("strict", (apart(strict) & 0x7f) == SIGKILL_ && apart(strict_leaves) == 3 << 8);
     part("threads", apart(threads) == 0);
+    part("each", apart(each) == 0);
     part("exec", apart(exec) == 4 << 8);
     lx_puts(g_failed ? "lxseccomp: FAIL\n" : "lxseccomp: ok\n");
     return g_failed;

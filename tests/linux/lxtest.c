@@ -560,9 +560,23 @@ static unsigned long current_tp(void)
 static uint64_t g_fork_tcb[4];
 #endif
 
+/* What a listing of `dir` says that `name` is, or -1. */
+static int listed(const char *dir, const char *name)
+{
+    static char dents[1024];
+    long n, fd = sc4(LX_openat, LX_AT_FDCWD, dir, LX_O_RDONLY | LX_O_DIRECTORY, 0);
+    int kind = -1;
+    while ((n = sc3(LX_getdents64, fd, dents, sizeof(dents))) > 0)
+        for (long off = 0; off < n; off += ((struct lx_dirent64 *)(void *)(dents + off))->d_reclen)
+            if (streq(((struct lx_dirent64 *)(void *)(dents + off))->d_name, name))
+                kind = ((struct lx_dirent64 *)(void *)(dents + off))->d_type;
+    sc1(LX_close, fd);
+    return n == 0 ? kind : -1;
+}
+
 /* mknodat's devices of bytes: the number says which, stat tells it, and a
- * number no device has can be made but not opened (an overlay's mark for a
- * name that is gone is 0:0). No disk is made this way. */
+ * number no device has can be made but not opened. 0:0 is an overlay's mark
+ * for a name that is gone. No disk is made this way. */
 static void device_node_tests(void) {
     struct lx_stat st;
     char b[4] = {1, 1, 1, 1};
@@ -578,6 +592,21 @@ static void device_node_tests(void) {
     CHECKV(sc4(LX_newfstatat, LX_AT_FDCWD, "/dev/null", &st, 0) == 0 && st.st_rdev == ((1 << 8) | 3), (long)st.st_rdev);
     CHECKV(sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxchr", 0) == 0, 0);
     CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxchr", LX_S_IFCHR | 0644, 0) == 0, 0);
+    fd = sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxchr", 0x200000 | LX_O_NOFOLLOW, 0); /* O_PATH: the same by a descriptor */
+    CHECKV(fd >= 0 && sc2(LX_fstat, fd, &st) == 0 && (st.st_mode & LX_S_IFMT) == LX_S_IFCHR && st.st_rdev == 0, fd);
+    CHECKV(sc4(LX_newfstatat, fd, "", &st, LX_AT_EMPTY_PATH) == 0 && (st.st_mode & LX_S_IFMT) == LX_S_IFCHR, 0);
+    CHECKV(sc1(LX_close, fd) == 0, 0);
+    CHECKV(sc4(LX_newfstatat, LX_AT_FDCWD, "/tmp/lxchr", &st, LX_AT_SYMLINK_NOFOLLOW) == 0, 0);
+    CHECKV((st.st_mode & LX_S_IFMT) == LX_S_IFCHR && st.st_rdev == 0 && st.st_size == 0, (long)st.st_mode);
+    CHECKV(sc4(LX_newfstatat, LX_AT_FDCWD, "/tmp/lxchr", &st, 0) == 0 && (st.st_mode & LX_S_IFMT) == LX_S_IFCHR, 0);
+    CHECKV(sc3(LX_symlinkat, "/tmp/lxchr-to-18-by", LX_AT_FDCWD, "/tmp/lxlink") == 0, 0); /* and a listing, which leaves a link one */
+    CHECKV(listed("/tmp", "lxchr") == LX_DT_CHR && listed("/tmp", "lxlink") == LX_DT_LNK, 0);
+    CHECKV(sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxlink", 0) == 0, 0);
+    CHECKV(sc5(LX_fchownat, LX_AT_FDCWD, "/tmp/lxchr", 5, 6, 0) == 0, 0);
+    fd = sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxchr", LX_O_RDONLY, 0);
+    CHECKV(fd == -6, fd); /* ENXIO */
+    CHECKV(sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxchr", 0) == 0, 0);
+    CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxchr", LX_S_IFCHR | 0644, (1 << 8) | 77) == 0, 0);
     fd = sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxchr", LX_O_RDWR, 0);
     CHECKV(fd == -6, fd); /* ENXIO */
     CHECKV(sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxchr", 0) == 0, 0);
@@ -592,6 +621,67 @@ static void device_node_tests(void) {
     CHECKV(fd < 0, fd);
     CHECKV(sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxchr", 0) == 0, 0);
     CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxblk", LX_S_IFBLK | 0644, (8 << 8) | 1) == -1, 0); /* EPERM */
+}
+
+/* A memfd's seals: what is promised holds for whoever has the file, and is never taken back. */
+static void seal_tests(void)
+{
+    enum { ADD = 1033, GET = 1034, SEAL = 1, SHRINK = 2, GROW = 4, WRITE = 8, FUTURE = 16, EXEC = 32 };
+    struct lx_stat st;
+    char b[4] = { 0 };
+    long fd = sc2(LX_memfd_create, "sealed", LX_MFD_ALLOW_SEALING);
+    CHECKV(fd >= 3 && sc2(LX_fcntl, fd, GET) == 0 && sc3(LX_write, fd, "1234", 4) == 4, fd);
+    CHECKV(sc2(LX_fstat, fd, &st) == 0 && (st.st_mode & 0777) == 0777, (long)st.st_mode);
+    CHECKV(sc3(LX_fcntl, fd, ADD, SHRINK) == 0 && sc2(LX_fcntl, fd, GET) == SHRINK, 0);
+    CHECKV(sc2(LX_ftruncate, fd, 3) == -1 && sc2(LX_ftruncate, fd, 8) == 0, 0);
+    CHECKV(sc3(LX_fcntl, fd, ADD, GROW) == 0 && sc2(LX_ftruncate, fd, 9) == -1 && sc2(LX_ftruncate, fd, 8) == 0, 0);
+    CHECKV(sc4(LX_pwrite64, fd, "xy", 2, 7) == -1 && sc4(LX_pwrite64, fd, "xy", 2, 6) == 2, 0);
+    /* No seal on writes while a mapping could write; its successor cannot be made to. */
+    long rw = sc6(LX_mmap, 0, 4096, LX_PROT_READ | LX_PROT_WRITE, LX_MAP_SHARED, fd, 0);
+    CHECKV(rw > 0 && sc3(LX_fcntl, fd, ADD, WRITE) == -16 && sc2(LX_munmap, rw, 4096) == 0, rw);
+    CHECKV(sc3(LX_fcntl, fd, ADD, WRITE) == 0 && sc2(LX_fcntl, fd, GET) == (SHRINK | GROW | WRITE), 0);
+    CHECKV(sc6(LX_mmap, 0, 4096, LX_PROT_READ | LX_PROT_WRITE, LX_MAP_SHARED, fd, 0) == -1, 0);
+    long ro = sc6(LX_mmap, 0, 4096, LX_PROT_READ, LX_MAP_SHARED, fd, 0);
+    CHECKV(ro > 0 && *(volatile char *)ro == '1' && sc3(LX_mprotect, ro, 4096, LX_PROT_READ | LX_PROT_WRITE) == -13, ro);
+    CHECKV(sc2(LX_munmap, ro, 4096) == 0, 0);
+    long own = sc6(LX_mmap, 0, 4096, LX_PROT_READ | LX_PROT_WRITE, LX_MAP_PRIVATE, fd, 0);
+    CHECKV(own > 0 && (*(volatile char *)own = 'z') == 'z' && sc2(LX_munmap, own, 4096) == 0, own);
+    CHECKV(sc4(LX_pwrite64, fd, "x", 1, 0) == -1 && sc4(LX_pread64, fd, b, 4, 0) == 4 && memeq(b, "1234", 4), 0);
+    CHECKV(sc3(LX_fcntl, fd, ADD, 64) == -22 && sc3(LX_fcntl, fd, ADD, SEAL) == 0, 0);
+    CHECKV(sc3(LX_fcntl, fd, ADD, FUTURE) == -1 && sc1(LX_close, fd) == 0, 0);
+    /* One that is no program stays none, and one that is sealed as a program is not written to. */
+    fd = sc2(LX_memfd_create, "data", 8);
+    CHECKV(fd >= 3 && sc2(LX_fstat, fd, &st) == 0 && (st.st_mode & 0777) == 0666, (long)st.st_mode);
+    CHECKV(sc2(LX_fcntl, fd, GET) == EXEC && sc2(LX_fchmod, fd, 0755) == -1 && sc2(LX_fchmod, fd, 0600) == 0, 0);
+    CHECKV(sc1(LX_close, fd) == 0, 0);
+    fd = sc2(LX_memfd_create, "program", LX_MFD_ALLOW_SEALING | 16);
+    CHECKV(sc3(LX_fcntl, fd, ADD, EXEC) == 0 && sc2(LX_fcntl, fd, GET) == (SHRINK | GROW | WRITE | FUTURE | EXEC), 0);
+    CHECKV(sc1(LX_close, fd) == 0, 0);
+}
+
+#if defined(__x86_64__)
+enum { NR_setxattr = 188, NR_getxattr = 191, NR_listxattr = 194, NR_removexattr = 197 };
+#else
+enum { NR_setxattr = 5, NR_getxattr = 8, NR_listxattr = 11, NR_removexattr = 14 };
+#endif
+
+/* The one extended attribute: an overlay's, on a directory that it shows nothing through. */
+static void attribute_tests(void)
+{
+    static const char name[] = "trusted.overlay.opaque", dir[] = "/tmp/lxattr";
+    char b[64];
+    CHECKV(sc3(LX_mkdirat, LX_AT_FDCWD, dir, 0755) == 0, 0);
+    CHECKV(sc3(NR_listxattr, dir, b, sizeof(b)) == 0 && sc4(NR_getxattr, dir, name, b, sizeof(b)) == -61, 0);
+    CHECKV(sc3(NR_listxattr, "/tmp/lxnothing", b, sizeof(b)) == -2, 0);
+    CHECKV(sc5(NR_setxattr, dir, "user.mark", "y", 1, 0) == -95 && sc5(NR_setxattr, dir, name, "n", 1, 0) == -22, 0);
+    CHECKV(sc5(NR_setxattr, dir, name, "y", 1, 2) == -61 && sc5(NR_setxattr, dir, name, "y", 1, 1) == 0, 0);
+    CHECKV(sc5(NR_setxattr, dir, name, "y", 1, 1) == -17 && sc5(NR_setxattr, dir, name, "y", 1, 0) == 0, 0);
+    CHECKV(sc4(NR_getxattr, dir, name, b, 0) == 1 && sc4(NR_getxattr, dir, name, b, 8) == 1 && b[0] == 'y', b[0]);
+    CHECKV(sc3(NR_listxattr, dir, b, 0) == 23 && sc3(NR_listxattr, dir, b, 22) == -34, 0);
+    CHECKV(sc3(NR_listxattr, dir, b, sizeof(b)) == 23 && memeq(b, name, 23), 0);
+    CHECKV(sc2(NR_removexattr, dir, name) == 0 && sc2(NR_removexattr, dir, name) == -61, 0);
+    CHECKV(sc5(NR_setxattr, "/dev/null", name, "y", 1, 0) == -95, 0);
+    CHECKV(sc3(LX_unlinkat, LX_AT_FDCWD, dir, LX_AT_REMOVEDIR) == 0, 0);
 }
 
 /* SOCK_SEQPACKET: a stream's connection with a datagram's messages, what a container's monitor is spoken to over. */
@@ -1360,15 +1450,14 @@ static void ownership_tests(void)
         sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxmark", 0);
     }
 
-    /* Refused in a process of two threads (EINVAL): another thread could
-     * be mid-walk under the old root. */
+    /* All the threads of a process have the new root. */
     c = fork_raw(LX_CLONE_EXIT_SIGCHLD, 0, 0);
     if (c == 0) {
         static int32_t ptid, ctid;   /* THREAD_FLAGS writes both words */
         long t = lx_clone(chroot_sleeper, g_stacks[0] + sizeof(g_stacks[0]), 0, THREAD_FLAGS, &ptid, &ctid, g_tcb);
         CHILD_CHECK(t > 0, 2);
-        CHILD_CHECK(sc1(LX_chroot, "/tmp/lxroot") == -22, 3);
-        CHILD_CHECK(sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxroot/marker", 0, 0) >= 0, 4);   /* the root is unchanged */
+        CHILD_CHECK(sc1(LX_chroot, "/tmp/lxroot") == 0, 3);
+        CHILD_CHECK(sc4(LX_openat, LX_AT_FDCWD, "/marker", 0, 0) >= 0, 4);
         lx_exit(0);
     }
     CHECKV(c > 0 && sc4(LX_wait4, c, &st, 0, 0) == c && st == 0, st);
@@ -2403,8 +2492,12 @@ int main(int argc, char **argv)
         CHECKV(sc4(LX_pread64, mfd, mb, 1, 0) == 1 && (unsigned char)mb[0] == 0xAA, 0);   /* mfd unchanged */
         CHECKV(sc1(LX_close, mfd2) == 0, 0);
         /* errors: unsupported flags, an overlong name, and a negative length */
-        CHECKV(sc2(LX_memfd_create, "x", LX_MFD_ALLOW_SEALING) == -22, 0);   /* -EINVAL */
-        CHECKV(sc2(LX_memfd_create, "x", 0x8) == -22, 0);                    /* unknown flag */
+        CHECKV(sc2(LX_memfd_create, "x", 0x4) == -22, 0);                    /* no huge pages */
+        CHECKV(sc2(LX_memfd_create, "x", 0x20) == -22, 0);                   /* unknown flag */
+        CHECKV(sc2(LX_memfd_create, "x", 0x18) == -22, 0);                   /* a program and none */
+        CHECKV(sc2(LX_fcntl, mfd, 1034) == 1 && sc3(LX_fcntl, mfd, 1033, 2) == -1, 0);   /* cannot be sealed */
+        CHECKV(sc2(LX_fcntl, 0, 1034) == -22, 0);
+        seal_tests();
         char longname[300];
         for (int i = 0; i < 299; i++)
             longname[i] = 'a';
@@ -3218,6 +3311,7 @@ int main(int argc, char **argv)
     CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxfifo", LX_S_IFIFO | 0644, 0) == 0, 0);
     fifo_poll_tests("/tmp/lxfifo");
     device_node_tests();
+    attribute_tests();
     CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxsockn", LX_S_IFSOCK | 0644, 0) == -22, 0);   /* EINVAL: bind makes those */
 #ifdef LX_mknod
     CHECKV(sc3(LX_mknod, "/tmp/lxfifo", LX_S_IFIFO | 0644, 0) == -17, 0);   /* the legacy form, x86-64: EEXIST */
