@@ -15,7 +15,8 @@
 #include "lxabi.h"
 
 enum { AT = -100, CHLD = 17, E_PERM = 1, E_EXIST = 17, E_NODEV = 19, E_INVAL = 22, E_OPNOTSUPP = 95, E_ADDRINUSE = 98,
-       E_NETUNREACH = 101, E_REFUSED = 111, E_RANGE = 34, E_NOENT = 2, NEWNS = 0x20000, NEWNET = 0x40000000 };
+       E_NETUNREACH = 101, E_RESET = 104, E_REFUSED = 111, E_RANGE = 34, E_NOENT = 2, NEWNS = 0x20000,
+       NEWNET = 0x40000000 };
 enum { INET = 2, STREAM = 1, DGRAM = 2, RAW = 3, NETLINK = 16, CLOEXEC = 02000000, ICMP = 1 };
 enum { NEWLINK = 16, DELLINK = 17, GETLINK = 18, NEWADDR = 20, NEWROUTE = 24, REQUEST = 1, ACK = 4, EXCL = 0x200,
        CREATE = 0x400, DUMP = 0x300 };
@@ -433,6 +434,16 @@ static int alone(void)
     long mine = bound(DGRAM, LOOPBACK, 7071);
     CHECK(mine >= 0 && sc3(LX_write, s, "me", 3) == 3 && ready(mine, 2000));
     CHECK(sc3(LX_read, mine, a, 8) == 3 && same(a, "me") && bound(DGRAM, 0, 7071) == -E_ADDRINUSE);
+    /* A server that ends without taking its connections: more than 16 of them hear of it in here. */
+    long server = bound(STREAM, LOOPBACK, 7074), waiting[20];
+    out.port = PORT(7074);
+    CHECK(server >= 0 && sc2(LX_listen, server, 32) == 0);
+    for (int i = 0; i < 20; i++)
+        CHECK((waiting[i] = sc3(LX_socket, INET, STREAM, 0)) >= 0 && sc3(LX_connect, waiting[i], &out, 16) == 0);
+    nap(50);
+    sc1(LX_close, server);
+    for (int i = 0; i < 20; i++)
+        CHECK(ready(waiting[i], 2000) && sc3(LX_read, waiting[i], a, 1) == -E_RESET);
     return 0;
 }
 

@@ -726,11 +726,20 @@ static void test_links(void)
     new_link("v%d", "veth", NULL, 0, 0);
     sent(&s);
     EXPECT(did(&s, "pair 0 v1 -1, 0 veth0 -1;") == 0);
+    new_link("veth1", "veth", NULL, 0, 0);   /* the end that is not named is not given the other's name */
+    sent(&s);
+    EXPECT(did(&s, "pair 0 veth1 -1, 0 veth2 -1;") == 0);
+    new_link(NULL, "veth", "veth3", 0, 0);
+    sent(&s);
+    EXPECT(did(&s, "pair 0 veth4 -1, 0 veth3 -1;") == 0);
+    new_link(NULL, "veth", NULL, 0, 0);
+    sent(&s);
+    EXPECT(did(&s, "pair 0 veth6 -1, 0 veth5 -1;") == 0);
     g_no_port = true;   /* nothing is left of one that cannot be all it was asked to be */
     new_link("v9", "bridge", NULL, 0, 0);
     attr(10, &master, 4);
     sent(&s);
-    EXPECT(did(&s, "bridge 0 v9 -1;leave 10;join 3 10;remove 10;") == -ENOSPC);
+    EXPECT(did(&s, "bridge 0 v9 -1;leave 16;join 3 16;remove 16;") == -ENOSPC);
     g_no_port = false;
 
     ask(SETLINK, ACK, link, 16);

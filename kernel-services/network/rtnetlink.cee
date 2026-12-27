@@ -1240,9 +1240,10 @@ unsafe fn setLink(m: borrow Message) -> i32 {
     return rc;
 }
 
-/// `name`, or one made of `kind` where there is none or it asks for a number (%d): the first that is free in `net`.
+/// `name`, or one made of `kind` where there is none or it asks for a number (%d): the first that is free in `net` and
+/// is not `taken`, which is about to be.
 /// Safety: thread context; `net` is held.
-unsafe fn freeName(net: u32, name: borrow [u8; 16], kind: StringView) -> [u8; 16] {
+unsafe fn freeName(net: u32, name: borrow [u8; 16], kind: StringView, taken: borrow [u8; 16]) -> [u8; 16] {
     var n: usize = 0;
     var marked = false;
     while (n < 14 && name[n] != 0 && !marked) {
@@ -1264,10 +1265,11 @@ unsafe fn freeName(net: u32, name: borrow [u8; 16], kind: StringView) -> [u8; 16
         }
         w.decimal(k as u64);
         let there = netif_find(borrow made as *[u8; 16] as *CChar);
-        if (there.isNull()) {
+        if (!there.isNull()) {
+            netif_put(there);
+        } else if (made != *taken) {
             break;
         }
-        netif_put(there);
     }
     let _ = netns_act(was);
     return made;
@@ -1308,7 +1310,7 @@ unsafe fn makeLink(m: borrow Message) -> i32 {
     var name = [0u8; 16];
     var other = [0u8; 16];
     if (!isPair) {
-        name = freeName(net, borrow asked, "bridge");
+        name = freeName(net, borrow asked, "bridge", borrow other);
         rc = bridge_make(net, borrow name as *[u8; 16] as *CChar, mac);
     } else {
         rc = if (peer.length == 0) 0 else networkIn(peer, IFINFO, borrow mut there as *mut u32);
@@ -1317,9 +1319,10 @@ unsafe fn makeLink(m: borrow Message) -> i32 {
         }
         if (rc == 0) {
             let first = if (peer.length == 0) [0u8; 16] else nameIn(findIn(peer, IFINFO, IFLA_IFNAME));
-            other = freeName(there, borrow first, "veth");
-            // The first end's name is chosen when the second has its own: both may be asked of the same network.
-            name = freeName(net, borrow asked, if (net == there && first[0] == 0) "vetha" else "veth");
+            // Both may be asked of the same network: neither gets the name that the other is to have.
+            let none = [0u8; 16];
+            other = freeName(there, borrow first, "veth", if (net == there) borrow asked else borrow none);
+            name = freeName(net, borrow asked, "veth", if (net == there) borrow other else borrow none);
             rc = veth_make(
                 net,
                 borrow name as *[u8; 16] as *CChar,

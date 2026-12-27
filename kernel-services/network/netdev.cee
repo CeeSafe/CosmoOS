@@ -161,7 +161,8 @@ struct Bridge {
 
 static mut VETH_OPS: netif_ops = netif_ops { transmit: pairSends, release: freed, remove: pairRemove };
 static mut BRIDGE_OPS: netif_ops = netif_ops { transmit: bridgeSends, release: freed, remove: bridgeRemove };
-/// Held while such an interface goes, so that a pair goes once, whichever end is told to.
+/// Held while such an interface goes, so that a pair goes once, whichever end is told to, and while a pair is made, so
+/// that it goes whole.
 static mut GOING: mutex = mutex {};
 
 /// Safety: called once, from net_init.
@@ -224,24 +225,27 @@ unsafe fn pairMake(net: u32, name: *CChar, mac: *u8, there: u32, other: *CChar, 
     let nb = b as *mut netif;
     set(na, net, name, mac, vethOps());
     set(nb, there, other, otherMac, vethOps());
+    let lock = borrow mut GOING as *mut mutex;
+    mutex_lock(lock); // each can be found, and told to go, as soon as it is registered
     var rc = netif_register(na);
     if (rc != 0) {
         kfree(a as *mut void);
         kfree(b as *mut void);
-        return rc;
+    } else {
+        rc = netif_register(nb);
+        if (rc != 0) {
+            netif_unregister(na);
+            netif_put(na);
+            kfree(b as *mut void);
+        } else {
+            Ptr.toBorrow(na as *netif).mtu.store(MTU_FIRST);
+            Ptr.toBorrow(nb as *netif).mtu.store(MTU_FIRST);
+            Ptr.toBorrow(a as *End).peer.store(nb as usize);
+            Ptr.toBorrow(b as *End).peer.store(na as usize);
+        }
     }
-    rc = netif_register(nb);
-    if (rc != 0) {
-        netif_unregister(na);
-        netif_put(na);
-        kfree(b as *mut void);
-        return rc;
-    }
-    Ptr.toBorrow(na as *netif).mtu.store(MTU_FIRST);
-    Ptr.toBorrow(nb as *netif).mtu.store(MTU_FIRST);
-    Ptr.toBorrow(a as *End).peer.store(nb as usize);
-    Ptr.toBorrow(b as *End).peer.store(na as usize);
-    return 0;
+    mutex_unlock(lock);
+    return rc;
 }
 
 /// What one end sends, the other receives.

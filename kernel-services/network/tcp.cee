@@ -2696,6 +2696,7 @@ struct Kids {
 /// Listener lock held: up to 16 children off its queue, each reset (into `b`) and ended unless it already was.
 /// Safety: `p` is a live listener, locked; `kids` is empty.
 unsafe fn takeKids(p: *mut tcp_pcb, b: borrow mut Batch, kids: borrow mut Kids) {
+    b.net = Ptr.toBorrow(p as *tcp_pcb).use_.net;
     let head = borrow mut Ptr.toBorrowMut(p).accept_queue as *mut list_node;
     while (kids.n < 16 && !List.isEmpty(head as *list_node)) {
         let link = linkAfter(head);

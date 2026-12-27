@@ -66,6 +66,15 @@ where it says otherwise.
 | A process that nobody had waited for kept its network and its interfaces | it is in none |
 | A page named another privilege than the one asked for | corrected |
 
+GitHub's reviewer found four more on 2026-12-27:
+
+| Found | Now |
+|---|---|
+| A pair that was told to go while it was being made could be freed under whoever made it | it goes when it is whole; no test |
+| An end without a name could be given the one that the other end asked for, and then there was no pair | the next that is free; `test_netlink` |
+| A server that closed with connections waiting in a container's network sent their resets by the machine's | by its own; `lxnet` (`own`) |
+| `/proc` could still find a thread's network when the thread's hold on it was gone | the thread leaves the list first; no test |
+
 ## Validation
 
 - `test_netdev` (new, host): pairs, a bridge that floods, learns, forgets
