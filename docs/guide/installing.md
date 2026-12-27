@@ -113,7 +113,7 @@ goes to its shell. On x86-64:
 ```sh
 qemu-system-x86_64 -machine q35 -cpu qemu64,+nx -smp 2 -m 512M \
     -drive if=pflash,format=raw,readonly=on,file=efi-x86_64.fd \
-    -drive format=raw,file=live.img \
+    -drive if=none,id=boot,format=raw,file=live.img -device ide-hd,bus=ide.0,drive=boot,bootindex=1 \
     -drive if=none,id=disk,format=raw,file=disk.img -device virtio-blk-pci,drive=disk \
     -device virtio-rng-pci \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
@@ -127,7 +127,7 @@ On AArch64:
 ```sh
 qemu-system-aarch64 -machine virt -cpu cortex-a72 -smp 2 -m 512M \
     -drive if=pflash,format=raw,readonly=on,file=efi-aarch64.fd \
-    -drive if=none,id=boot,format=raw,file=live.img -device virtio-blk-pci,drive=boot \
+    -drive if=none,id=boot,format=raw,file=live.img -device virtio-blk-pci,drive=boot,bootindex=1 \
     -drive if=none,id=disk,format=raw,file=disk.img -device virtio-blk-pci,drive=disk \
     -device virtio-rng-pci \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
@@ -140,6 +140,7 @@ What the options are for:
 | Option | Why |
 |---|---|
 | `-drive if=pflash,...` | the UEFI firmware |
+| `bootindex=1` | start from this disk, and leave the firmware's own network alone: with it, newer firmware can stop for good before CosmoOS starts, now and then |
 | `-device virtio-rng-pci` | an entropy source. Without one -- and without a CPU that has RDRAND/RDSEED or RNDR, which QEMU's default models do not -- the random pool never seeds, and `getrandom`, the ssh host key and anything else that needs randomness wait for it ([Known limitations](limitations.md)) |
 | `-netdev user` | QEMU's user-mode network; the system configures it by DHCP ([Networking](networking.md)) |
 | `isa-debug-exit`, `-semihosting-config` | let QEMU exit when CosmoOS powers off |

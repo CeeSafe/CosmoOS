@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Prove why some boots stopped in the firmware before the loader's banner, and that they no longer do
-(docs/audit/2026-12-24-firmware-net-report.md).
+(docs/audit/2026-12-24-firmware-net-report.md and 2026-12-27-firmware-bootindex-report.md).
 
-    firmware-net-probe.py [--old] [--starts N] [--period MS] [IMAGE]
+    firmware-net-probe.py [--old] [--arch x86_64|aarch64] [--starts N] [--period MS] [IMAGE]
 
-The x86 firmware's network code asks the virtio-rng for numbers from its timers. When a timer
+The firmware's network code asks the virtio-rng for numbers from its timers. When a timer
 runs while another request of the firmware's waits, the driver's count of answers moves past
 the one the outer request waits for, and it waits for ever. A quick device answers before a
 timer can run, nearly always; so this one is told to be slow: four bytes a period.
@@ -12,7 +12,10 @@ timer can run, nearly always; so this one is told to be slow: four bytes a perio
   fixed  scripts/qemu-run.sh as it is: every start reaches the loader's banner.
   --old  the firmware's network on, as before: a start stops, with a request unanswered.
 
-IMAGE is any CosmoOS disk image (default out/x86_64-debug/cosmoos.img); a copy is started. It
+On x86 the network has a switch; AArch64's firmware starts the disk that `bootindex` names and
+leaves the network card alone.
+
+IMAGE is any CosmoOS disk image (default out/ARCH-debug/cosmoos.img); a copy is started. It
 needs firmware whose network asks for random numbers (edk2 of 2024-05 or later; OVMF_CODE
 names one); older firmware passes in both modes, and --old says so and fails. Exit 0 when the
 mode shows what it should, else 1.
@@ -40,9 +43,9 @@ def wrapped() -> None:
     os.execvp(args[0], args)
 
 
-def start(image: Path, work: Path, i: int, old: bool, period: int) -> tuple[bool, float, int, int]:
+def start(image: Path, work: Path, i: int, old: bool, period: int, arch: str) -> tuple[bool, float, int, int]:
     log, trace = work / f"boot-{i}.log", work / f"rng-{i}.log"
-    env = dict(os.environ, QEMU_ARCH="x86_64", QEMU_SMP="1", QEMU_TRACE_LOG=str(trace), PROBE_PERIOD=str(period),
+    env = dict(os.environ, QEMU_ARCH=arch, QEMU_SMP="1", QEMU_TRACE_LOG=str(trace), PROBE_PERIOD=str(period),
                QEMU_WRAP=f"python3 {Path(__file__).resolve()} --wrapped", QEMU_FIRMWARE_NET="1" if old else "0")
     began = time.monotonic()
     with log.open("wb") as out:
@@ -63,21 +66,23 @@ def start(image: Path, work: Path, i: int, old: bool, period: int) -> tuple[bool
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--old", action="store_true")
+    ap.add_argument("--arch", choices=("x86_64", "aarch64"), default="x86_64")
     ap.add_argument("--starts", type=int, default=8)
     ap.add_argument("--period", type=int, default=60)
-    ap.add_argument("image", nargs="?", type=Path, default=ROOT / "out" / "x86_64-debug" / "cosmoos.img")
+    ap.add_argument("image", nargs="?", type=Path)
     a = ap.parse_args()
+    a.image = a.image or ROOT / "out" / f"{a.arch}-debug" / "cosmoos.img"
     if not a.image.is_file():
-        sys.exit(f"firmware-net-probe: no image at {a.image} (make ARCH=x86_64 image)")
+        sys.exit(f"firmware-net-probe: no image at {a.image} (make ARCH={a.arch} image)")
     mode = "old" if a.old else "fixed"
-    work = ROOT / "out" / "firmware-net-probe" / mode
+    work = ROOT / "out" / "firmware-net-probe" / f"{a.arch}-{mode}"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     stopped = 0
     for i in range(a.starts):
         image = work / "disk.img"
         shutil.copyfile(a.image, image)
-        said, took, asked, answered = start(image, work, i, a.old, a.period)
+        said, took, asked, answered = start(image, work, i, a.old, a.period, a.arch)
         print(f"  start {i}: {'the loader after' if said else 'STOPPED, given up after'} {took:.1f}s, "
               f"{asked} requests seen, {answered} answered", flush=True)
         stopped += not said
@@ -85,7 +90,7 @@ def main() -> int:
             break
     ok = stopped > 0 if a.old else stopped == 0
     note = " (this firmware may be older than its network's random numbers)" if a.old and not ok else ""
-    print(f"PROBE: {'PASS' if ok else 'FAIL'} mode={mode}: {stopped} of {i + 1} starts stopped before the loader{note} ({work})")
+    print(f"PROBE: {'PASS' if ok else 'FAIL'} arch={a.arch} mode={mode}: {stopped} of {i + 1} starts stopped before the loader{note} ({work})")
     return 0 if ok else 1
 
 
