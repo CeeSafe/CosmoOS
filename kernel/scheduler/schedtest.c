@@ -1476,24 +1476,24 @@ bool selftest_waitqueue(const char **reason)
     struct thread *a = thread_create(waiter_entry, &wt, "waiter-a", SCHED_PRIO_DEFAULT);
     struct thread *b = thread_create(waiter_entry, &wt, "waiter-b", SCHED_PRIO_DEFAULT);
     CHECK(a != NULL && b != NULL);
-    thread_sleep_ms(5);
-    CHECK(!waitqueue_empty(&wt.wq));
-    CHECK(wt.woke == 0);
+    uint64_t deadline = clock_now_ns() + MS(5000);   /* a busy host starts them late (TEST-42) */
+    CHECK(pi_wait_state(a, THREAD_BLOCKED, deadline) && pi_wait_state(b, THREAD_BLOCKED, deadline));
+    CHECK(!waitqueue_empty(&wt.wq) && wt.woke == 0);
 
     /* Wake with the condition still false: both re-check and re-block. */
     CHECK(waitqueue_wake_all(&wt.wq) == 2);
-    thread_sleep_ms(5);
+    CHECK(pi_wait_state(a, THREAD_BLOCKED, deadline) && pi_wait_state(b, THREAD_BLOCKED, deadline));
     CHECK(wt.woke == 0);
 
     wt.go = 1;
     CHECK(waitqueue_wake_one(&wt.wq) == 1);
-    thread_sleep_ms(5);
+    for (thread_sleep_ms(5); wt.woke == 0 && clock_now_ns() < deadline;)
+        thread_sleep_ms(1);
     CHECK(wt.woke == 1);
     CHECK(waitqueue_wake_all(&wt.wq) == 1);
     thread_join(a);
     thread_join(b);
-    CHECK(wt.woke == 2);
-    CHECK(waitqueue_empty(&wt.wq));
+    CHECK(wt.woke == 2 && waitqueue_empty(&wt.wq));
     CHECK(threads_settle(before));
     return true;
 }

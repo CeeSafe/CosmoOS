@@ -883,6 +883,33 @@ unsafe fn write(vn: *mut vnode, off: u64, buf: *void, len: usize) -> i64 {
     return if (done != 0) truncate<i64>(done) else err as i64;
 }
 
+/// How many of a file's dirty pages dirtyAhead() names at once.
+const AHEAD: usize = 32;
+
+/// The first dirty pages from `from` on, in order, into `out`: how many there are, at most AHEAD.
+/// Safety: `pc` is a live cache, locked.
+unsafe fn dirtyAhead(pc: *mut pagecache, from: u64, out: borrow mut [u64; 32]) -> usize {
+    var n: usize = 0;
+    for (b in 0..width(pc)) {
+        var e = headOf(pc, truncate<usize>(b));
+        while (!e.isNull()) {
+            let entry = Ptr.toBorrow(e as *pc_entry);
+            let at = entry.index;
+            if (entry.dirty && at >= from && (n < AHEAD || at < out[AHEAD - 1])) {
+                var k = if (n < AHEAD) n else AHEAD - 1;
+                while (k > 0 && out[k - 1] > at) {
+                    out[k] = out[k - 1];
+                    k -= 1;
+                }
+                out[k] = at;
+                n = if (n < AHEAD) n + 1 else n;
+            }
+            e = entry.next;
+        }
+    }
+    return n;
+}
+
 /// writepage() every dirty page, or writepages() for a run of them.
 /// Safety: `vn` is live; its cache's lock is not held.
 @export("pagecache_sync")
@@ -899,13 +926,38 @@ unsafe fn sync(vn: *mut vnode) -> i32 {
         var run: [*mut pc_entry; 8] = [0 as *mut pc_entry; 8];
         var bufs: [*mut void; 8] = [0 as *mut void; 8];
         let ops = Ptr.toBorrow(Ptr.toBorrow(vn as *vnode).ops);
+        // Page by page; but after as many without one as the table is wide, the next ones are looked up in the table: a
+        // file may be all hole (a disk's image), and its length says nothing of the work there is.
+        var ahead: [u64; 32] = [0; 32];
+        var known: usize = 0;
+        var used: usize = 0;
+        var empty: u64 = 0;
         var idx: u64 = 0;
         while (idx < npages && left > 0 && rc == 0) {
+            while (used < known && ahead[used] < idx) {
+                used += 1;
+            }
+            if (used < known) {
+                idx = ahead[used];
+                if (idx >= npages) {
+                    break;
+                }
+            }
             let e = find(pc, idx);
             if (e.isNull() || !Ptr.toBorrow(e as *pc_entry).dirty) {
                 idx += 1;
+                empty += 1;
+                if (empty > width(pc) as u64) {
+                    known = dirtyAhead(pc, idx, mut ahead);
+                    used = 0;
+                    empty = 0;
+                    if (known == 0) {
+                        break;
+                    }
+                }
                 continue;
             }
+            empty = 0;
 
             // Gather the consecutive dirty pages that follow, so a filesystem with writepages can write them as one
             // object. Every page of the run is dirty and below the size, which is what the filesystem is promised.

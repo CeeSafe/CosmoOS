@@ -272,7 +272,10 @@ def panic_screen(args, face, image, name, what, message, check=None):
         # The panic flushed as it wrote; nothing changes after `halting.`.
         lines = screen_until(sock, os.path.join(args.workdir, f"{name}.ppm"), face, w, h, cell_scale(b.text(), w, h),
                              lambda ls: any(ln.startswith("KERNEL PANIC: " + message) for ln in ls))
-        line = need(b.text(), r"^KERNEL PANIC: " + re.escape(message) + r".*$", f"{name}: the crash test's own panic")
+        line = re.search(r"^KERNEL PANIC: " + re.escape(message) + r".*$", b.text(), re.M)
+        if not line:   # another panic, or this one torn by another CPU's words: what was said, for whoever reads this
+            text = b.text()
+            raise Fail(f"{name}: not the crash test's own panic, {message!r}, but:\n" + text[max(0, text.find("KERNEL PANIC") - 1000):])
         if check is not None:
             check(line.group(0))
         hit = [ln for ln in lines if ln.startswith("KERNEL PANIC: " + message)]

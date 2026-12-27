@@ -5437,16 +5437,19 @@ See the [history index](README.md).
     kernel: `sched_wake` asserted that the thread was on a processor's queue.
   - `sched-wake-unstarted`, `tools/unstarted-wake-probe.py`.
   - Backlog SMP-11. Report: `docs/audit/2026-12-27-unstarted-wake-report.md`.
+- **Three tests that failed now and then** (2026-12-27, `timer-sync-wait`):
+  - The self-test `timer-cancel-sync` failed when the host held the cancelling CPU for the 20 ms
+    that the callback runs. The callback holds on until the cancel waits.
+  - `waitqueue` gave its waiters 5 ms to wait. It looks at their state now.
+  - `tools/sync-lower-bound-probe.py --delay-ms 40`, and `--no-hold`; `tools/late-waiter-probe.py`.
+  - The crash test with lockdep's lock held takes that lock; it had only written its word.
+  - Backlog TEST-41, TEST-42 and TEST-43. Report: `docs/audit/2026-12-27-timer-sync-wait-report.md`.
 - **A timer's overruns** (2026-12-27, `timer-overrun`):
   - `timer_getoverrun` on a timer without a signal (`SIGEV_NONE`) stopped the kernel, whoever
     called it. It is 0 now, as on Linux.
   - A signal that waited while its timer was set anew kept the old setting's overruns.
   - `lxtimer`, parts `overrun` and `read`. Backlog LX-50. Report:
     `docs/audit/2026-12-27-timer-overrun-report.md`.
-- **A timer that is set anew** (2026-12-27, `timer-anew`):
-  - A POSIX timer's signal that waited while the timer was set anew kept the old setting's
-    overruns, and `timer_getoverrun` said none. Both count from nothing now, as on Linux.
-  - `lxtimer`, part `overrun`. Backlog LX-50. Report: `docs/audit/2026-12-27-timer-anew-report.md`.
 - **Guests and speculation** (2026-12-24, `guest-speculation`):
   - What a guest taught a processor is forgotten before another guest or any
     program runs there (`x86_spec_guest`, `aarch64_spec_guest`,
@@ -5456,6 +5459,12 @@ See the [history index](README.md).
   - `test_spec` plays it through on 13 processors.
   - Backlog SEC-18 closed.
   - Report: `docs/audit/2026-12-24-guest-speculation-report.md`.
+- **What random calls found** (2026-12-27, `call-fuzz`):
+  - `recvmsg` with room for descriptors stopped the kernel when the receive on a unix socket was
+    refused: the room was taken for their number.
+  - The write-back of a file that is nearly all hole looks up its pages in the cache's table.
+  - `lxfuzz` and `tools/call-fuzz-probe.py`; `lxmsg` `room`; `sparse_sync` in `test_pagecache.c`.
+  - Backlog SEC-27, VFS-23 and part of TEST-9. Report: `docs/audit/2026-12-27-call-fuzz-report.md`.
 - **Nobody at that address** (2026-12-25, `no-neighbour`):
   - ARP and ND tell the sender of what waited for a neighbour that never
     answered: host unreachable, as a router says it.

@@ -15,6 +15,7 @@
  *   marks   IP_TTL, IP_TOS and IPv6's two, seen in what arrives
  *   pings   a ping socket (SOCK_DGRAM of ICMP): who may have one, and its answers
  *   queue   SO_RCVBUF and SO_SNDBUF of a datagram socket
+ *   room    recvmsg with room for descriptors that brings none
  */
 
 #include "lxabi.h"
@@ -710,6 +711,25 @@ static void queue(void)
     uncouple(p);
 }
 
+/* Room for descriptors, and a receive that brings none: the room is no number of them. */
+static void room(void)
+{
+    static const int types[] = { STREAM, DGRAM, 5 /* SOCK_SEQPACKET */ }, flags[] = { OOB, ERRQUEUE, 0 };
+    for (int t = 0; t < 3; t++)
+        for (int f = 0; f < 3; f++) {
+            int p[2], alone = (int)sc3(LX_socket, UNIX, types[t], 0);
+            char b[4];
+            uint64_t control[16] = { 0 };
+            struct vec v = { b, 4 };
+            struct msg m = { .iov = &v, .iovlen = 1, .control = control, .controllen = sizeof(control) };
+            CHECK(alone >= 0 && sc4(NR_socketpair, UNIX, types[t], 0, p) == 0);
+            CHECK(sc3(LX_recvmsg, p[0], &m, flags[f] | DONTWAIT) < 0 && sc3(LX_recvmsg, alone, &m, flags[f] | DONTWAIT) < 0);
+            CHECK(control[0] == 0);
+            sc1(LX_close, alone);
+            uncouple(p);
+        }
+}
+
 static void part(const char *name, void (*fn)(void))
 {
     int before = g_failed;
@@ -740,6 +760,7 @@ int main(int argc, char **argv)
     part("marks", marks);
     part("pings", pings);
     part("queue", queue);
+    part("room", room);
     lx_puts(g_failed ? "lxmsg: FAIL\n" : "lxmsg: ok\n");
     return g_failed;
 }
