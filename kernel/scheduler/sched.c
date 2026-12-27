@@ -262,8 +262,7 @@ static unsigned pick_cpu(const struct thread *t)
  * together is not timing sensitivity; something is being corrupted, and
  * the cause was not found. What was ruled out is written down in
  * `docs/audit/next-subsystem-thread-migration.md` so the next attempt
- * starts past it. What stays is that `pick_cpu` rotates its ties, so not
- * every thread is born on CPU 0.
+ * starts past it. What stays: `pick_cpu` rotates its ties, so not all threads are born on CPU 0.
  */
 
 static void request_resched(struct runqueue *rq)
@@ -292,7 +291,8 @@ void sched_enqueue_new(struct thread *t)
     g_policy->enqueue(rq, t, false);
     if (rq->current == NULL || t->priority < rq->current->priority)
         request_resched(rq);
-    spin_unlock_irqrestore(&rq->lock, s);
+    spin_unlock(&rq->lock);
+    arch_irq_restore(s);
 }
 
 /* --- the switch --- */
