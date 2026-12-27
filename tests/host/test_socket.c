@@ -1577,10 +1577,52 @@ static void test_raw_kind(void)
     ksock_put(u);
 }
 
+/* Who may open a ping socket: the groups of net.ipv4.ping_group_range, root's rights or not. */
+static uint64_t g_pings = 1;   /* from 1 to 0: nobody */
+static struct raw_pcb *g_ping;
+
+uint64_t netns_pings(void);
+uint64_t netns_pings(void) { return g_pings; }
+
+struct raw_pcb *raw_ping_new(struct socket *sock, uint8_t proto);
+bool raw_is_ping(struct raw_pcb *pcb);
+struct raw_pcb *raw_ping_new(struct socket *sock, uint8_t proto) { return g_ping = raw_pcb_new(sock, proto); }
+bool raw_is_ping(struct raw_pcb *pcb) { return pcb == g_ping; }
+
+static void test_pings(void)
+{
+    struct socket *s = NULL;
+    int64_t kind = 0;
+    g_cred = (struct credentials){ .euid = 7, .egid = 100, .ngroups = 1, .groups = { 205 } };
+    EXPECT(ksock_create_ping(COSMO_AF_INET, IPPROTO_ICMP, 7, &s) == -EACCES && s == NULL);
+    g_cred.privs = ~0u;
+    g_cred.euid = 0;
+    EXPECT(ksock_create_ping(COSMO_AF_INET, IPPROTO_ICMP, 0, &s) == -EACCES);
+    g_cred.privs = 0;
+    g_cred.euid = 7;
+    static const struct {
+        uint32_t low, high;
+        bool may;
+    } ranges[] = { { 100, 100, true }, { 0, 99, false }, { 101, 204, false }, { 205, 300, true }, { 0, ~0u, true } };
+    for (unsigned i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
+        g_pings = (uint64_t)ranges[i].high << 32 | ranges[i].low;
+        int rc = ksock_create_ping(COSMO_AF_INET, IPPROTO_ICMP, 7, &s);
+        EXPECT(rc == (ranges[i].may ? 0 : -EACCES));
+        if (rc == 0) {
+            EXPECT(ksock_getopt(s, COSMO_SOL_SOCKET, 3 /* SO_TYPE */, &kind) == 0 && kind == COSMO_SOCK_DGRAM);
+            ksock_put(s);
+        }
+    }
+    EXPECT(ksock_create_ping(COSMO_AF_INET6, IPPROTO_ICMP, 7, &s) == -EPROTONOSUPPORT);
+    g_pings = 1;
+    g_cred = (struct credentials){ .euid = 0, .privs = ~0u };
+}
+
 static const struct host_test tests[] = {
     { "socket digest", test_digest },
     { "no way to a peer", test_no_way },
     { "socket flags", test_flags },
+    { "socket pings", test_pings },
     { "socket limits", test_limits },
     { "socket dual", test_dual },
     { "socket late wake", test_late_wake },

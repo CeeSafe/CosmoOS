@@ -679,11 +679,42 @@ static void test_filters(void)
     EXPECT(g_live == 0 && g_wake_refs == 0 && harness_locks_held() == 0);
 }
 
+/* Ping sockets have an identifier each, odd and not 0, as long as there are not too many; then there is no socket. */
+struct raw_pcb *raw_ping_new(struct socket *sock, uint8_t proto);
+static void test_pings(void)
+{
+    enum { MANY = 1024 };
+    static struct socket socks[MANY + 2];
+    static uint8_t had[65536];
+    setup();
+    for (unsigned round = 0; round < 40; round++) { /* the ids go on, so it starts at all of them */
+        memset(had, 0, sizeof(had));
+        for (unsigned i = 0; i < MANY; i++) {
+            struct raw_pcb *p = raw_ping_new(&socks[i], IPPROTO_ICMP);
+            EXPECT(p != NULL && socks[i].raw == p && p->local.port % 2 == 1 && had[p->local.port]++ == 0);
+        }
+        long live = g_live;
+        EXPECT(raw_ping_new(&socks[MANY], IPPROTO_ICMP) == NULL && socks[MANY].raw == NULL && g_live == live);
+        struct raw_pcb *six = raw_ping_new(&socks[MANY], IPPROTO_ICMPV6), *raw = raw_pcb_new(&socks[MANY + 1], IPPROTO_ICMP);
+        EXPECT(six != NULL && raw != NULL && raw->local.port == 0); /* others are counted for themselves */
+        raw_pcb_free(six), raw_pcb_free(raw);
+        raw_pcb_free(socks[round].raw);
+        struct netaddr a = at4(0);
+        a.port = socks[MANY - 1].raw->local.port;
+        EXPECT(raw_set_name(socks[MANY - 2].raw, false, &a) == -EADDRINUSE);
+        EXPECT((socks[round].raw = raw_ping_new(&socks[round], IPPROTO_ICMP)) != NULL);
+        for (unsigned i = 0; i < MANY; i++)
+            raw_pcb_free(socks[i].raw);
+    }
+    EXPECT(g_live == 0 && harness_locks_held() == 0);
+}
+
 static const struct host_test tests[] = {
     { "raw digest", test_digest },
     { "raw ICMPv6", test_six },
     { "raw names", test_names },
     { "raw filters", test_filters },
+    { "raw pings", test_pings },
 };
 
 int main(void)

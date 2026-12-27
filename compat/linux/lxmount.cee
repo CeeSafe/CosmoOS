@@ -184,6 +184,7 @@ fn optsOf(flags: u64) -> u32 =>
     (if ((flags & LX_MS_RDONLY) != 0) MOUNT_RDONLY else 0) | (if ((flags & LX_MS_NOSUID) != 0) MOUNT_NOSUID else 0) |
         (if ((flags & LX_MS_NODEV) != 0) MOUNT_NODEV else 0) | (if ((flags & LX_MS_NOEXEC) != 0) MOUNT_NOEXEC else 0);
 
+static TOLD: AtomicU32 = AtomicU32.constant(0);
 const DATA_MAX: usize = 4096; // a mount's options, as on Linux
 
 /// The caller's directory and its name, which a mount's path is resolved from and recorded by.
@@ -389,7 +390,8 @@ unsafe fn mountNew(src: *CChar, tgt: *CChar, fst: *CChar, flags: u64, data: Slic
 /// mounts made on it, a mount moved (MS_MOVE), and otherwise something new.
 ///
 /// Mounts here are each namespace's own from the start, which is what MS_PRIVATE and MS_SLAVE ask for on a system where
-/// they need not be; MS_SHARED, which would have others see them, is -EINVAL and not a promise that is not kept.
+/// they need not be. MS_SHARED asks that the namespaces copied from this one later see each other's; container tools ask it
+/// of a folder in their own and make no copy that is to see it, so it is 0 too, and the first one is told to the log.
 ///
 /// Safety: the dispatcher's.
 @export("lx_mount")
@@ -405,7 +407,7 @@ unsafe fn mountCall(a: *mut syscall_args) -> i64 {
     if ((flags & (LX_MS_KNOWN ^ 0xFFFFFFFFFFFFFFFF)) != 0) {
         return -EINVAL as i64;
     }
-    let spread = flags & LX_MS_SPREAD;
+    let spread = if ((flags & LX_MS_BIND) != 0) 0 else flags & LX_MS_SPREAD; // ignored beside MS_BIND, as on Linux
     let again = (flags & LX_MS_REMOUNT) != 0;
     let fresh = !again && spread == 0 && (flags & (LX_MS_BIND | LX_MS_MOVE)) == 0;
     let named = !again && spread == 0; // the source is a path or a label, and not ignored
@@ -461,7 +463,10 @@ unsafe fn mountCall(a: *mut syscall_args) -> i64 {
         if (out == 0) {
             let isRoot = Ptr.toBorrow(Ptr.toBorrow(vn as *vnode).mnt as *mount).root == vn;
             vnode_put(vn);
-            out = if (!isRoot || (spread & LX_MS_SHARED) != 0) -EINVAL as i64 else 0;
+            out = if (!isRoot) -EINVAL as i64 else 0;
+            if (isRoot && (spread & LX_MS_SHARED) != 0 && TOLD.fetchAdd(1) == 0) {
+                KernelLog.write(LogLevel.Info, "mount: no mount is shared: other namespaces do not see what is mounted there");
+            }
         }
     } else {
         out = vfs_mount_move(h.dir, name, from, to) as i64;

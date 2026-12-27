@@ -141,6 +141,10 @@ void pmm_get_stats(struct pmm_stats *out)
     out->total_pages = (1024ull << 20) / 4096;
 }
 
+/* The loopback interface's number, which netdev.cee knows for each network. */
+uint32_t netif_loopback_index(uint32_t net);
+uint32_t netif_loopback_index(uint32_t net) { (void)net; return 1; }
+
 /* --- kobjects: a plain count ------------------------------------------- */
 
 void kobject_init(struct kobject *obj, const struct kobject_type *type)

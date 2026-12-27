@@ -216,7 +216,7 @@ extern "C" {
     fn mountns_initial() -> *mut mount_ns;
     fn procnet_render(f: u32, out: *mut *mut CChar) -> i32;
     fn procmore_maps(p: *mut process, detail: bool, out: *mut *mut CChar) -> i32;
-    fn procsys_count() -> u32;
+    fn procsys_next(here: u32, from: u32) -> u32;
     fn procsys_is_dir(i: u32) -> bool;
     fn procsys_parent(i: u32) -> u32;
     fn procsys_name(i: u32, buf: *mut CChar) -> usize;
@@ -2843,7 +2843,7 @@ unsafe fn sysWrite(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usiz
     procsys_write(inoPid(Ptr.toBorrow(vn as *vnode).ino), buf, len);
 
 /// Name `i` of /proc/sys as a vnode: a directory, or a file rendered now.
-/// Safety: `mnt` is this filesystem's mount; `i` below procsys_count(); `out` writable.
+/// Safety: `mnt` is this filesystem's mount; `i` is one of its names; `out` writable.
 unsafe fn sysNode(mnt: *mut mount, i: u32, out: *mut *mut vnode) -> i32 {
     if (!procsys_is_dir(i)) {
         return procFile(mnt, i, 0, PROC_SYS_FILE, out);
@@ -2865,12 +2865,14 @@ unsafe fn sysLookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vn
     if (isDotDot(s)) {
         return if (here == 0) mountRoot(dir, out) else sysNode(d.mnt, procsys_parent(here), out);
     }
-    for (i in 1u32..procsys_count()) {
+    var i = procsys_next(here, 0);
+    while (i != 0) {
         var known: [u8; 32] = [0; 32];
         let n = procsys_name(i, borrow mut known as *mut [u8; 32] as *mut CChar);
-        if (procsys_parent(i) == here && equalBytes(s, known[0..n])) {
+        if (n != 0 && equalBytes(s, known[0..n])) {
             return sysNode(d.mnt, i, out);
         }
+        i = procsys_next(here, i + 1);
     }
     return -ENOENT;
 }
@@ -2885,8 +2887,8 @@ unsafe fn sysReaddir(
 ) -> i32 {
     let ino = Ptr.toBorrow(dir as *vnode).ino;
     let here = inoPid(ino);
-    while (pos.read() < 1 + procsys_count() as u64) { // 0 is ".", 1 "..", and name i at i + 1
-        let at = pos.read();
+    loop { // 0 is ".", 1 "..", and name i at i + 1
+        var at = pos.read();
         var rc: i32 = 0;
         if (at == 0) {
             rc = emit(cb, arg, ".\0".ptr as *CChar, 1, ino, VNODE_DIR);
@@ -2894,11 +2896,15 @@ unsafe fn sysReaddir(
             let up = if (here == 0) PROC_ROOT_INO else procIno(procsys_parent(here), PROC_SYS_DIR);
             rc = emit(cb, arg, "..\0".ptr as *CChar, 2, up, VNODE_DIR);
         } else {
-            let i = truncate<u32>(at - 1);
-            if (procsys_parent(i) == here) {
-                var known: [u8; 32] = [0; 32];
-                let n = procsys_name(i, borrow mut known as *mut [u8; 32] as *mut CChar);
-                let sub = procsys_is_dir(i);
+            let i = procsys_next(here, truncate<u32>(at - 1));
+            if (i == 0) {
+                return 0;
+            }
+            at = i as u64 + 1;
+            var known: [u8; 32] = [0; 32];
+            let n = procsys_name(i, borrow mut known as *mut [u8; 32] as *mut CChar);
+            let sub = procsys_is_dir(i);
+            if (n != 0) {
                 rc = emit(
                     cb, arg, borrow known as *[u8; 32] as *CChar, n,
                     procIno(i, if (sub) PROC_SYS_DIR else PROC_SYS_FILE), if (sub) VNODE_DIR else VNODE_REG,
@@ -2910,7 +2916,6 @@ unsafe fn sysReaddir(
         }
         pos.write(at + 1);
     }
-    return 0;
 }
 
 // ---- /proc itself ----

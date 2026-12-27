@@ -18,6 +18,10 @@ extern "C" {
     fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
 }
 
+extern "C" {
+    fn netif_index_shown(net: u32, index: u32) -> u32;
+}
+
 @header(
     "kernel/cred.h", "kernel/kmalloc.h", "kernel/mutex.h", "kernel/net/ether.h", "kernel/net/inet.h", "kernel/net/ip.h",
     "kernel/netif.h", "kernel/socket.h", "uapi/cosmo/netctl.h",
@@ -1094,6 +1098,7 @@ unsafe fn getRoute(s: *mut socket, m: borrow Message) -> i32 {
     if (family == AF_INET && i.scope != SCOPE_HOST) {
         gatewayFor(mut i, dst);
     }
+    i.index = netif_index_shown(net, i.index);
     let want = number(m, RTMSG, RTA_OIF, 0);
     if (want != 0 && want != i.index) {
         return -ENETUNREACH;
@@ -1223,7 +1228,7 @@ unsafe fn setLink(m: borrow Message) -> i32 {
     if (!linkOf(m, mut link)) {
         return if (m.kind == RTM_SETLINK || (m.flags & NLM_F_CREATE) == 0 || field32(m, 4) != 0) -ENODEV else makeLink(m);
     }
-    if ((m.flags & NLM_F_CREATE) != 0 && (m.flags & NLM_F_EXCL) != 0) {
+    if (m.kind == RTM_NEWLINK && (m.flags & NLM_F_EXCL) != 0) {
         return -EEXIST;
     }
     let mac = find(m, IFINFO, IFLA_ADDRESS);

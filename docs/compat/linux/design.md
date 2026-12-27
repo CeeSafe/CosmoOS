@@ -970,7 +970,10 @@ calls it is goes by the flags, in Linux's order:
   beside it are ignored, as on Linux; a `MS_REMOUNT|MS_BIND` gives them.
 - **`MS_PRIVATE`, `MS_SLAVE`, `MS_UNBINDABLE`**: 0 at a mount's root, and
   nothing changes, since no mount here appears in another namespace.
-  `MS_SHARED` asks that they do, and is `-EINVAL`.
+  `MS_SHARED` asks that the namespaces copied from this one later see each
+  other's mounts. That is not done (backlog LX-45), and the call is 0 all
+  the same, with a line in the log the first time: container tools ask it
+  of a folder of their own namespace, and no copy is to see it.
 - **`MS_MOVE`**: the mount at the source goes to the target.
 - Otherwise something new. The source is a path on Linux; here
   `/dev/NAME` names the block device `NAME`, and one with no such device

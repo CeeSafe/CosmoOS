@@ -14,6 +14,11 @@ extern "C" {
     fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
 }
 
+extern "C" {
+    fn raw_ping_new(sock: *mut socket, proto: u8) -> *mut raw_pcb;
+    fn raw_is_ping(pcb: *mut raw_pcb) -> bool;
+}
+
 @header(
     "kernel/socket.h",
     "kernel/net/tcp.h",
@@ -75,7 +80,11 @@ extern "C" {
         tos: i32;
     }
     struct waitqueue;
-    struct credentials;
+    struct credentials {
+        egid: u32;
+        ngroups: u32;
+        groups: [u32; 16];
+    }
     struct unix_sock;
     struct unix_addr;
     struct unix_handles;
@@ -251,6 +260,7 @@ extern "C" {
     fn udp_recv_error(pcb: *mut udp_pcb, token: *mut u64) -> *mut mbuf;
     /// ipv4.cee and ipv6.cee: what one packet to an address may carry.
     fn netns_here() -> u32;
+    fn netns_pings() -> u64;
     fn netns_get(net: u32) -> u32;
     fn netns_put(net: u32);
     fn ipv4_width(net: u32, dst: u32, learnt: bool) -> u32;
@@ -566,18 +576,37 @@ unsafe fn create(family: i32, kind: i32, uid: u32, out: *mut *mut socket) -> i32
 /// socket.h's ksock_create_raw: a family's own ICMP only, and only for a caller holding PRIV_NET.
 /// Safety: `out` is writable.
 @export("ksock_create_raw")
-unsafe fn createRaw(family: i32, proto: i32, uid: u32, out: *mut *mut socket) -> i32 {
+unsafe fn createRaw(family: i32, proto: i32, uid: u32, out: *mut *mut socket) -> i32 =>
+    createIcmp(family, proto, uid, false, cred_has(cred_current(), CAP_NET_RAW), out);
+
+/// A ping socket, for the groups that may (netns.cee) and for nobody else, as on Linux: not even root.
+/// Safety: `out` is writable.
+@export("ksock_create_ping")
+unsafe fn createPing(family: i32, proto: i32, uid: u32, out: *mut *mut socket) -> i32 {
+    let c = cred_current();
+    let range = netns_pings();
+    let low = truncate<u32>(range & 0xFFFFFFFF);
+    let high = truncate<u32>(range >> 32);
+    var may = Ptr.toBorrow(c).egid >= low && Ptr.toBorrow(c).egid <= high;
+    for (i in 0..Ptr.toBorrow(c).ngroups as usize) {
+        may = may || (Ptr.toBorrow(c).groups[i] >= low && Ptr.toBorrow(c).groups[i] <= high);
+    }
+    return createIcmp(family, proto, uid, true, may, out);
+}
+
+/// Safety: `out` is writable.
+unsafe fn createIcmp(family: i32, proto: i32, uid: u32, ping: bool, may: bool, out: *mut *mut socket) -> i32 {
     if (!(family == AF_INET && proto == IPPROTO_ICMP) && !(family == AF_INET6 && proto == IPPROTO_ICMPV6)) {
         return -EPROTONOSUPPORT;
     }
-    if (!cred_has(cred_current(), CAP_NET_RAW)) {
-        return -EPERM;
+    if (!may) {
+        return if (ping) -EACCES else -EPERM;
     }
     let s = allocSocket(family, SOCK_RAW, uid, netns_here());
     if (s.isNull()) {
         return -ENOMEM;
     }
-    let pcb = raw_pcb_new(s, truncate<u8>(proto));
+    let pcb = if (ping) raw_ping_new(s, truncate<u8>(proto)) else raw_pcb_new(s, truncate<u8>(proto));
     let b = Ptr.toBorrowMut(s);
     b.raw = pcb;
     if (pcb.isNull()) {
@@ -1659,7 +1688,7 @@ unsafe fn lastClosed(s: *mut socket) {
 unsafe fn about(s: *mut socket, opt: i32) -> i64? {
     let b = Ptr.toBorrow(s as *socket);
     if (opt == SO_TYPE) {
-        return b.kind as i64;
+        return (if (b.kind == SOCK_RAW && raw_is_ping(b.raw)) SOCK_DGRAM else b.kind) as i64;
     }
     if (opt == SO_RCVTIMEO || opt == SO_SNDTIMEO) {
         let which = if (opt == SO_RCVTIMEO) borrow b.rcvtimeo else borrow b.sndtimeo;

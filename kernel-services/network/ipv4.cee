@@ -212,6 +212,7 @@ extern "C" {
 }
 
 extern "C" {
+    fn netif_loopback_index(net: u32) -> u32;
     /// udp.cee: whether a socket is bound to `local`, and connected to nobody else than `remote`.
     fn udp_has_socket(net: u32, local: *netaddr, remote: *netaddr) -> bool;
     /// netinfo.cee: an error as an errno.
@@ -257,6 +258,8 @@ const NETIF_MAX: u32 = 32;
 const NETIF_UP: u32 = 1;
 const NETIF_LOOPBACK: u32 = 2;
 const NETIF_FORWARD: u32 = 32;
+const NETIF_RP_STRICT: u32 = 0x200;
+const NETIF_RP_LOOSE: u32 = 0x400;
 const NETIF_MASQUERADE: u32 = 64;
 const NETIF_MANY: u32 = 256;
 const M_BCAST: u32 = 4;
@@ -808,6 +811,7 @@ unsafe fn routeList(out: *mut ipv4_route_info, max: u32) -> u32 {
         o.flags = IPV4_RTF_UP;
         n += 1;
     }
+    let loopback = netif_loopback_index(net); // which the copies show as 1
     {
         var guard = ADDED.lock();
         let t = guard.data();
@@ -817,7 +821,7 @@ unsafe fn routeList(out: *mut ipv4_route_info, max: u32) -> u32 {
             while (r.index != 0 && i < listed && n < max) {
                 let f = Ptr.toBorrow(ifs.offset(i as isize) as *netif_info);
                 i += 1;
-                if (f.index != r.index || (f.flags & NETIF_UP) == 0) {
+                if (f.index != (if (r.index == loopback) 1 else r.index) || (f.flags & NETIF_UP) == 0) {
                     continue;
                 }
                 let o = Ptr.toBorrowMut(out.offset(n as isize));
@@ -1583,6 +1587,17 @@ unsafe fn isBroadcast(nif: *mut netif, dst: u32) -> bool {
         (mask != 0 && addr != 0 && (dst | mask) == BROADCAST && ((dst ^ addr) & mask) == 0);
 }
 
+/// Whether an answer to `src` has a way: any, or with NETIF_RP_STRICT out by `nif` itself.
+/// Safety: `nif` is live; the caller holds no lock.
+unsafe fn answered(nif: *mut netif, net: u32, src: u32, flags: u32) -> bool {
+    let back = route(net, src);
+    if (back.isNull()) {
+        return false;
+    }
+    put(back);
+    return (flags & NETIF_RP_STRICT) == 0 || back == nif;
+}
+
 /// Safety: ether.h's contract: `nif` is a registered interface, `received` a packet the caller hands over.
 @export("ipv4_input")
 unsafe fn input(nif: *mut netif, received: *mut mbuf) {
@@ -1649,6 +1664,11 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
     }
     // Martians: loopback or our own addresses arriving from a real link.
     if ((flags & NETIF_LOOPBACK) == 0 && (isLoopbackNet(src) || netif_owns_ipv4(net, src))) {
+        count(borrow RX_BAD_HEADER);
+        m_freem(m);
+        return;
+    }
+    if ((flags & (NETIF_RP_STRICT | NETIF_RP_LOOSE)) != 0 && src != 0 && !answered(nif, net, src, flags)) {
         count(borrow RX_BAD_HEADER);
         m_freem(m);
         return;

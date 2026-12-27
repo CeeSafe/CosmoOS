@@ -319,6 +319,17 @@ unsafe fn send(nif: *mut netif, op: u16, tpa: u32, tha: *u8, dst: *u8) -> i32 {
     return ether_output(nif, m, dst, ETH_P_ARP);
 }
 
+/// Says to the link that `nif` has its address, so that its neighbours put it in the place of one they had learned: a
+/// request for the address itself (RFC 5227, ARP announcement). Nothing without an address or while the link is down.
+/// Safety: `nif` is a registered interface; no lock held.
+@export("arp_announce")
+unsafe fn announce(nif: *mut netif) {
+    let ip = Ptr.toBorrow(nif as *netif).ip4.addr.loadWith(LoadOrdering.Relaxed);
+    if (ip != 0 && isUp(nif)) {
+        send(nif, ARP_OP_REQUEST, ip, borrow ZERO_MAC as *[u8; 6] as *u8, borrow BROADCAST_MAC as *[u8; 6] as *u8);
+    }
+}
+
 /// Whether `nif` is up, read under the table's lock: it orders against netif_set_up(false), which clears the flag
 /// before its flush takes this lock (N25).
 /// Safety: `nif` is a registered interface.
