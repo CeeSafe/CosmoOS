@@ -1456,8 +1456,10 @@ static void leaving_locked(struct process *p, struct thread *self)
  * thread_clear_tid accept NULL; /proc reads its sizes (P38), so the pointers are cleared under `p->lock`. Its last
  * thread does it in its own turn: the reaper, which is one for all, took seconds. Done twice, it does nothing.
  */
+#if CONFIG_SELFTEST
 static unsigned g_late_sheds;   /* atomic; the reaper found a space to free */
 unsigned process_late_sheds(void) { return __atomic_load_n(&g_late_sheds, __ATOMIC_RELAXED); }
+#endif
 
 static void process_shed(struct process *p)
 {
@@ -1710,7 +1712,9 @@ static void reap_hold_at(struct process *p, unsigned point);
 void process_last_thread_gone(struct process *p)
 {
     process_itimer_stop(p);   /* no SIGALRM for a process with no thread to take it */
+#if CONFIG_SELFTEST
     __atomic_add_fetch(&g_late_sheds, p->space != NULL, __ATOMIC_RELAXED);
+#endif
     process_shed(p);   /* its last thread has: this is for one that never ran */
 #if CONFIG_DEBUG
     reap_hold_at(p, 1);   /* the space and the handles are gone and EXITED not yet published */
@@ -2382,13 +2386,9 @@ bool process_log_permitted(void)
  * now, so there can be several writers as well as readers on other CPUs:
  * the lock -- which was taken for that day -- is what keeps the update
  * atomic. */
-/*
- * A change of the effective uid or gid clears the dumpable flag, as
- * Linux's commit_creds does (with suid_dumpable 0): what the process
- * held under its old ids -- its exec-time environment above all -- must
- * not become readable by its new user through /proc (procfs P5). The
- * process may set the flag again (PR_SET_DUMPABLE), and exec does.
- */
+/* A change of the effective uid or gid clears the dumpable flag, as Linux's commit_creds does (with suid_dumpable 0):
+ * what the process held under its old ids -- its exec-time environment above all -- must not become readable by its
+ * new user through /proc (procfs P5). The process may set the flag again (PR_SET_DUMPABLE), and exec does. */
 static void ids_changed_locked(struct process *p, uint32_t old_euid, uint32_t old_egid)
 {
     if (p->cred.euid != old_euid || p->cred.egid != old_egid)
