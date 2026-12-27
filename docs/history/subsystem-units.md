@@ -5569,6 +5569,15 @@ See the [history index](README.md).
   - `test_usb_audio`; QEMU's `usb-audio` in `make test-sound`.
   - Backlog DRV-39 narrowed.
   - Report: `docs/audit/2026-12-25-usb-audio-report.md`.
+- **A disk that is pulled out** (2026-12-27, `removed-errors`):
+  - To the pool any error of a device that is gone is `-ENODEV`
+    (`kernel-services/storage/pool.cee`), so a mirror's copy is missing and
+    comes back with its disk. A driver's `-EIO` for a flush that it still held
+    made it faulted.
+  - `pool-copy-states`, `test_pool`, `tools/removed-disk-probe.py`;
+    `make test-mirror` tells what the machine said when no copy is missing.
+  - Backlog BLK-15 closed.
+  - Report: `docs/audit/2026-12-27-removed-errors-report.md`.
 - **Signed programs** (2026-12-25, `program-check`):
   - A setting, off by default, under which a program or library runs only when its
     SHA-512 is in a list signed by a key of the kernel's: `kernel/security/programs.cee`,

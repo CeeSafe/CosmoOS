@@ -18,6 +18,7 @@
 extern "C" {
     struct blkdev {
         name: [u8; 16];
+        gone: u32;
     }
     struct mount_ns;
     struct mount {
@@ -495,6 +496,28 @@ unsafe fn copyStates(s: borrow mut Rig, reason: *mut *CChar) -> bool {
     ramblk_set_fail(b1, 0);
     pool_close(p);
     s.p = 0 as *mut spool;
+
+    // What a driver held when its disk was pulled out comes back as -EIO, and the copy is MISSING for that too, not
+    // FAULTED: at a write whatever the limit, and at a flush (BLK-15).
+    for (flushing in 0u32..2) {
+        if (!(pool_open(b0, borrow mut s.p as *mut *mut spool) == 0 && pool_add_copy(s.p, 0, b1) == 0)) {
+            return failed(reason, "check failed: a mirror for the pulled disk\0");
+        }
+        p = s.p;
+        g_pool_fault_errors.store(1);
+        ramblk_set_fail(b1, -EIO);
+        let pulled = Ptr.toBorrowMut(b1);
+        pulled.gone = 1;
+        let did = (if (flushing != 0) pool_flush(p) else pool_write(p, 4, wv)) == 0;
+        let state = cp(p, 1).state;
+        pulled.gone = 0;
+        ramblk_set_fail(b1, 0);
+        pool_close(p);
+        s.p = 0 as *mut spool;
+        if (!(did && state == COPY_MISSING)) {
+            return failed(reason, "check failed: a pulled disk's -EIO makes its copy MISSING\0");
+        }
+    }
 
     // OFFLINE and back: with nothing written meanwhile it is ONLINE again; then the other copy goes, reads come from
     // this one, and the one that missed a write stays out.

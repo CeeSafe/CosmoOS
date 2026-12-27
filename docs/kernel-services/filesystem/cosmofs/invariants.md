@@ -395,7 +395,10 @@ before it); `tools/b3-copystate-probe.py --old` fails it.
 the I/O fails and only it.** A write succeeds when one `ONLINE` copy
 took it; a read is served by any `ONLINE` copy; a copy that is gone
 (`-ENODEV`), offline or faulted is never read, and the last `ONLINE`
-copy is never faulted by a count. A block no copy can supply is `-EIO`
+copy is never faulted by a count. Gone is what the device is, not what its
+driver answers: any error of an unregistered device makes its copy
+`MISSING`, which ends when the disk returns, and not `FAULTED`, which does
+not (`outcome` in `pool.cee`; `pool-copy-states`, `test_pool`). A block no copy can supply is `-EIO`
 to that read; a write no copy took is `-EIO` and abandons the
 transaction (CF17) -- neither panics. Check: `cosmofs-degraded`
 (states, `/proc/mounts`, the threshold, both copies gone).

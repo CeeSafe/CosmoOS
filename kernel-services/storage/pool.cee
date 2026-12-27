@@ -847,13 +847,18 @@ unsafe fn commitDone(p: *mut spool, gen: u64) {
 
 // ---- I/O ----
 
+/// What an operation on `bd` came to: `rc`, but -ENODEV for any error of a device that is gone. A driver says -EIO for
+/// what it still held when its disk was pulled out, and that disk is missing, not broken (BLK-15).
+/// Safety: `bd` is a blkdev the pool holds a reference on.
+unsafe fn outcome(bd: *mut blkdev, rc: i32) -> i32 => if (rc != 0 && goneOf(bd)) -ENODEV else rc;
+
 /// Safety: `p` is a pool the caller serialises; `v` and `c` name a slot with a device; `buf` a pool block.
 unsafe fn readOne(p: *mut spool, v: u32, blk: u64, c: u32, buf: *mut void) -> i32 {
     let cp = copyAt(memberAt(p, v), c);
     let pp = Ptr.toBorrowMut(p);
     pp.reads = pp.reads.wrappingAdd(1);
     let spb = Ptr.toBorrow(cp as *pool_copy).sectors_per_block;
-    let rc = blk_read(devOf(cp), blk.wrappingMul(spb as u64), spb, buf);
+    let rc = outcome(devOf(cp), blk_read(devOf(cp), blk.wrappingMul(spb as u64), spb, buf));
     if (rc != 0) {
         let k = Ptr.toBorrowMut(cp);
         k.read_errors = k.read_errors.wrappingAdd(1);
@@ -904,13 +909,14 @@ unsafe fn writeOne(p: *mut spool, v: u32, blk: u64, c: u32, buf: *void, flags: u
     }
     let spb = Ptr.toBorrow(cp as *pool_copy).sectors_per_block;
     let sector = blk.wrappingMul(spb as u64);
-    let rc = if (flags != 0) blk_write_flags(
+    let said = if (flags != 0) blk_write_flags(
         devOf(cp),
         sector,
         spb,
         buf,
         flags,
     ) else blk_write(devOf(cp), sector, spb, buf);
+    let rc = outcome(devOf(cp), said);
     if (rc != 0) {
         let k = Ptr.toBorrowMut(cp);
         k.write_errors = k.write_errors.wrappingAdd(1);
@@ -1058,7 +1064,7 @@ unsafe fn flush(p: *mut spool) -> i32 {
             let wasOnline = stateOf(cp) == ONLINE;
             let pp = Ptr.toBorrowMut(p);
             pp.flushes = pp.flushes.wrappingAdd(1);
-            let rc = blk_flush(devOf(cp));
+            let rc = outcome(devOf(cp), blk_flush(devOf(cp)));
             if (rc == 0) {
                 flushed = flushed || wasOnline;
                 continue;
