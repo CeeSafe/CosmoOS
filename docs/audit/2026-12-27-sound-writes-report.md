@@ -28,6 +28,9 @@ most of that has been played. What the test asks of the recording is as strict a
 
 ## Tests
 
+- `tools/sound-writes-probe.py` runs the sound test with a player that is always 40 ms late with its second write. With
+  `--old` its first write holds 4 KiB, as `cat`'s: on both architectures the test hears a gap and fails (12 and 13 sounds
+  instead of 11). With 64 KiB it passes on both.
 - `make test-sound`'s test, four times on each architecture beside other work: it passes each time.
 
 ## Gaps
