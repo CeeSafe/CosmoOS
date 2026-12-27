@@ -1,7 +1,6 @@
-/*
- * process.c - Process lifecycle.
- */
+/* process.c - Process lifecycle. */
 
+#include <kernel/cgroup_types.h>
 #include <kernel/compiler.h>
 #include <kernel/domain_types.h>
 #include <kernel/elf.h>
@@ -25,6 +24,7 @@
 #include <kernel/sched.h>
 #include <kernel/signal.h>
 #include <kernel/string.h>
+#include <kernel/swap.h>
 #include <kernel/thread.h>
 #include <kernel/tty.h>
 #include <kernel/timer.h>
@@ -69,6 +69,7 @@ static void put_view(struct process *p)
     domain_put(p->domain);
     domain_put(p->child_domain);
     domain_put(p->ipcns);
+    cgroup_put(p->cgroupns);
 }
 
 static void process_release(struct kobject *obj)
@@ -129,6 +130,7 @@ static void hook_fatal(uint64_t addr, unsigned fault_flags, struct arch_trap_fra
 {
     struct process *p = process_current();
     KASSERT(p != NULL);
+    process_check_kill();   /* its group ran out of memory, and it was the one to go */
     kdebug("process: pid %u '%s' fault: %s %s at %p (%s)%s", p->pid, p->name,
            (fault_flags & VM_FAULT_USER) ? "user" : "kernel",
            (fault_flags & VM_FAULT_EXEC) ? "execute" : (fault_flags & VM_FAULT_WRITE) ? "write" : "read",
@@ -594,7 +596,7 @@ static int image_build(struct process *p, const struct process_image *exe, const
         goto fail;
     for (unsigned i = 1; i <= npages; i++) {
         /* Populate the top pages so the initial frame can be written. */
-        struct page *pg = pmm_alloc_page(PMM_FLAGS_ZERO);
+        struct page *pg = vm_page_charged(process_current() ? process_current()->space : NULL);
         if (pg == NULL) {
             rc = -ENOMEM;
             goto fail;
@@ -853,8 +855,7 @@ static int process_first_thread(struct process *p, struct thread **out)
     int rc = arch_fpu_alloc(t);
     if (rc == 0) {
         t->sig_info = kzalloc((size_t)SIG_MAX * sizeof(struct signal_info));
-        if (t->sig_info == NULL)
-            rc = -ENOMEM;
+        rc = t->sig_info != NULL ? cgroup_join(p, t, true) : -ENOMEM;
     }
     if (rc) {
         t->state = THREAD_EXITED;   /* never ran: release both creation references */
@@ -958,11 +959,8 @@ int process_create_from_images(const struct process_image *exe, const struct pro
             vnode_get(p->root);
         spin_unlock_irqrestore(&parent->lock, ps);
     }
-    /*
-     * The mount namespace: the request's, else the parent's. A child
-     * shares its parent's view of the filesystems unless the spawn
-     * asked for a copy, and the copy was taken when it asked.
-     */
+    /* The mount namespace: the request's, else the parent's. A child shares its parent's view of the filesystems
+     * unless the spawn asked for a copy, and the copy was taken when it asked. */
     if (attr && attr->mntns)
         p->mntns = mountns_get(attr->mntns);
     if (parent) {
@@ -972,16 +970,14 @@ int process_create_from_images(const struct process_image *exe, const struct pro
         if (p->domain == 0)
             p->domain = domain_get(parent->child_domain);
         p->ipcns = domain_get(parent->ipcns);
+        p->cgroupns = cgroup_get(parent->cgroupns);
         spin_unlock_irqrestore(&parent->lock, ns);
     }
     p->child_domain = domain_get(p->domain);
 
-    /*
-     * The syscall filter: everything allowed until one is installed,
-     * and a child starts with its parent's. A child that could shed it
-     * would make the filter one spawn away from meaningless
-     * (docs/kernel/security/design.md §1f).
-     */
+    /* The syscall filter: everything allowed until one is installed, and a child starts with its parent's. A
+     * child that could shed it would make the filter one spawn away from meaningless
+     * (docs/kernel/security/design.md §1f). */
     process_inherit_syscall_mask(p, parent);
 
     /* And the name it reads for the machine, the same way. */
@@ -1093,17 +1089,14 @@ int process_create_from_images(const struct process_image *exe, const struct pro
         }
     }
 
-    /* COSMO_SPAWN_FOREGROUND: a shell's job takes the terminal before its
-     * first instruction, as the getty case above does. Handed over after
-     * the spawn, by the shell's tcsetpgrp, the job could run first: an
-     * interactive ash asks tcgetpgrp at its start, finds the shell's
-     * group and stops itself with SIGTTIN (docs/testing/flakes.md,
-     * "ash history: the nested shell stopped"). Only from a caller that
-     * is the foreground now; any other still asks with tcsetpgrp. The
-     * groups are read, and the terminal handed over, under the table
-     * lock setpgid takes: a group changed by another of the caller's
-     * threads lands wholly before or wholly after. Nothing can fail past
-     * here, so the terminal is never left with a child that did not start. */
+    /* COSMO_SPAWN_FOREGROUND: a shell's job takes the terminal before its first instruction, as the getty case
+     * above does. Handed over after the spawn, by the shell's tcsetpgrp, the job could run first: an interactive
+     * ash asks tcgetpgrp at its start, finds the shell's group and stops itself with SIGTTIN
+     * (docs/testing/flakes.md, "ash history: the nested shell stopped"). Only from a caller that is the
+     * foreground now; any other still asks with tcsetpgrp. The groups are read, and the terminal handed over,
+     * under the table lock setpgid takes: a group changed by another of the caller's threads lands wholly before
+     * or wholly after. Nothing can fail past here, so the terminal is never left with a child that did not
+     * start. */
     if (attr && attr->foreground && attr->parent != NULL) {
         struct tty *tt = tty_controlling(p->sid);   /* the child's session cannot change before it runs */
         if (tt != NULL) {
@@ -1161,6 +1154,7 @@ static void fork_inherit(struct process *p, struct process *parent)
     p->domain = domain_get(parent->child_domain);
     p->child_domain = domain_get(parent->child_domain);
     p->ipcns = domain_get(parent->ipcns);
+    p->cgroupns = cgroup_get(parent->cgroupns);
     p->root = parent->root;
     if (p->root)
         vnode_get(p->root);
@@ -1298,15 +1292,11 @@ static bool exec_alone_or_dying(struct process *p)
            __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) != PROCESS_RUNNING;
 }
 
-/*
- * Every other thread of `p` ends (Linux de_thread): each sees exec_thread
- * at its next return to user mode or killable wait and leaves alone, and
- * this waits until the reaper has released them all -- so none is left to
- * touch the old space (a CHILD_CLEARTID word, a fault) once it is gone.
- * The wait is not interrupted by an ordinary signal, which stays pending
- * for the new image; only the process's own death ends it (-EINTR). A
- * second thread exec'ing at once is refused -EAGAIN and is itself ended.
- */
+/* Every other thread of `p` ends (Linux de_thread): each sees exec_thread at its next return to user mode or
+ * killable wait and leaves alone, and this waits until the reaper has released them all -- so none is left to
+ * touch the old space (a CHILD_CLEARTID word, a fault) once it is gone. The wait is not interrupted by an
+ * ordinary signal, which stays pending for the new image; only the process's own death ends it (-EINTR). A
+ * second thread exec'ing at once is refused -EAGAIN and is itself ended. */
 static int exec_single_thread(struct process *p, struct thread *self)
 {
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
@@ -1363,12 +1353,10 @@ int process_exec_images(const struct process_image *exe, const struct process_im
         kfree(ib);
         return rc;
     }
-    /* Alone now. The vector's ids were read before the other threads
-     * were gone; one of them may have changed the credentials since, and
-     * then the vector (AT_SECURE among it) describes ids the image will
-     * not run with. Past the point of no return -- the other threads have
-     * exited -- so the process ends, as Linux ends one whose exec fails
-     * after de_thread. */
+    /* Alone now. The vector's ids were read before the other threads were gone; one of them may have changed the
+     * credentials since, and then the vector (AT_SECURE among it) describes ids the image will not run with.
+     * Past the point of no return -- the other threads have exited -- so the process ends, as Linux ends one
+     * whose exec fails after de_thread. */
     uint32_t now[4];
     cred_ids_snapshot(p, now);
     if (memcmp(now, ib->ids, sizeof(now)) != 0) {
@@ -1450,6 +1438,7 @@ static void leaving_locked(struct process *p, struct thread *self)
     seccomp_free(thread_current());
     if (p->nr_live > 0)
         p->nr_live--;
+    cgroup_leave(p, p->nr_live == 0);
     uint64_t left = p->sig_shared_pending & ~self->sig_blocked;
     self->sig_blocked = ~0ull;
     struct thread *t;
@@ -1487,15 +1476,11 @@ void process_exit(int status)
     thread_exit(status);
 }
 
-/*
- * The contract of thread.clear_child_tid, for whoever set it: the word is
- * zeroed and one waiter woken when the thread exits, which is the whole of
- * joining -- read the word, and wait on it while it is non-zero. Both
- * doors set the field (SYS_thread_create's clear_tid, and Linux's
- * CLONE_CHILD_CLEARTID and set_tid_address), so the work is generic; it
- * lived in the Linux personality's thread_exit hook until a native thread
- * needed it and no one woke its joiner.
- */
+/* The contract of thread.clear_child_tid, for whoever set it: the word is zeroed and one waiter woken when the
+ * thread exits, which is the whole of joining -- read the word, and wait on it while it is non-zero. Both doors
+ * set the field (SYS_thread_create's clear_tid, and Linux's CLONE_CHILD_CLEARTID and set_tid_address), so the
+ * work is generic; it lived in the Linux personality's thread_exit hook until a native thread needed it and no
+ * one woke its joiner. */
 static void thread_clear_tid(struct thread *t)
 {
     uint64_t addr = t->clear_child_tid;
@@ -1567,7 +1552,8 @@ int process_add_thread(struct process *p, const struct arch_user_regs *regs, uin
     process_get(p);
     t->user_tid = PROCESS_TID_FIRST + t->tid;   /* past every pid, so the two spaces cannot collide */
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    if (p->state != PROCESS_RUNNING || p->nr_live >= PROCESS_MAX_THREADS || p->exec_thread != NULL) {
+    if (p->state != PROCESS_RUNNING || p->nr_live >= PROCESS_MAX_THREADS || p->exec_thread != NULL ||
+        cgroup_join(p, t, false) != 0) {
         spin_unlock_irqrestore(&p->lock, s);
         process_put(p);
         t->proc = NULL;
@@ -1957,13 +1943,15 @@ void process_check_kill(void)
 void process_return_to_user(struct arch_trap_frame *frame)
 {
     struct process *p = process_current();
-    if (p == NULL || !signal_pending())
+    if (p == NULL || (!signal_pending() && p->cgroup == 0))
         return;
     /* The trap tail runs with interrupts off; a user frame had them on.
      * Delivery may fault on user memory or end the process; it gets them
      * back off before the tail swaps GS and returns. */
     arch_irq_enable();
-    signal_deliver(frame, false);
+    cgroup_gate();
+    if (signal_pending())
+        signal_deliver(frame, false);
     arch_irq_disable();
 }
 
@@ -2722,7 +2710,7 @@ int process_setsid(pid_t *out)
 
 /* The member of the set `in` names (a group or a user) with the smallest
  * pid above `after`: process_group_next and process_user_next. */
-static struct process *process_set_next(bool (*in)(const struct process *p, uint32_t id), uint32_t id, pid_t after)
+struct process *process_set_next(bool (*in)(const struct process *p, uint32_t id), uint32_t id, pid_t after)
 {
     arch_irq_state_t s = spin_lock_irqsave(&g_process_table_lock);
     for (;;) {
@@ -2753,7 +2741,6 @@ static bool in_group(const struct process *p, uint32_t pgid) { return p->pgid ==
  * it: setresuid writes it under the process's own, so a walk racing a uid
  * change sees the process under either id. */
 static bool of_user(const struct process *p, uint32_t ruid) { return p->cred.ruid == ruid; }
-static bool in_domain(const struct process *p, uint32_t domain) { return domain_sees(domain, p->domain); }
 
 struct process *process_group_next(pid_t pgid, pid_t after)
 {
@@ -2763,11 +2750,6 @@ struct process *process_group_next(pid_t pgid, pid_t after)
 struct process *process_user_next(uint32_t ruid, pid_t after)
 {
     return process_set_next(of_user, ruid, after);
-}
-
-struct process *process_domain_next(uint32_t domain, pid_t after)
-{
-    return process_set_next(in_domain, domain, after);
 }
 
 /*

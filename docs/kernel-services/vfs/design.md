@@ -408,8 +408,8 @@ Linux's. `setns` takes one (`docs/compat/linux/design.md`, "Namespaces").
 
 They are on a mount of their own that no namespace shows. Each open
 makes a vnode of its own, which is not hashed, because what it holds is
-all that there is to it. `user`, `net` and `cgroup` are there too, of the
-machine's one each.
+all that there is to it. `user` and `net` are there too, of the machine's
+one each; a `cgroup` namespace is the control group that it starts at.
 
 ### Over a file system that keeps no nodes
 

@@ -27,6 +27,7 @@ off one.
 | `/proc/<pid>/maps` | file, 0444, opened only under P5 | Linux's line per region, by address: range, `rwx` and `p` or `s`, offset, device, inode, and `[stack]`, `[heap]` or `[sigpage]`; no file's path |
 | `/proc/<pid>/smaps` | file, 0444, opened only under P5 | each line of `maps`, with what of the region is in memory under it: `Size`, `Rss`, `Pss`, `Shared_Clean`, `Shared_Dirty`, `Private_Clean`, `Private_Dirty`, `Referenced`, `Anonymous` in kB, and `VmFlags` |
 | `/proc/<pid>/statm` | file, 0444 | the pages mapped and resident, then five zeros |
+| `/proc/<pid>/cgroup` | file, 0444 | `0::` and the path of its control group, from where the reader's cgroup namespace starts (`docs/kernel/process/cgroups.md`) |
 | `/proc/<pid>/comm` | file, 0644, the process's own | the process's name, which is its first thread's; a thread of the process writes a new one, cut at 15 bytes, and anyone else's write is `EINVAL` |
 | `/proc/<pid>/mem` | file, 0666, opened only under P5 | the first thread's memory by address, read and written: for the process itself, and for a tracer while the thread is stopped (`EIO` for anyone else, and where nothing is mapped) |
 | `/proc/<pid>/task` | dir, the process's own | a directory for each of its threads, by the number `gettid` gives |

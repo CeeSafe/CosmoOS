@@ -37,7 +37,9 @@ extern "C" {
         sig_restore_blocked: bool;
         seccomp: u64;
         trace: u64;
+        cgroup: u64;
     }
+    fn cgroup_gate();
     // syscall.h's (uapi), errno.h's.
     const COSMO_SYSCALL_MASK_WORDS: u32 = 8;
     const COSMO_SIGSYS: i32 = 31;
@@ -252,6 +254,9 @@ unsafe fn isTraced(t: *mut thread) -> bool =>
 /// Safety: the caller's thread, at the end of a call; `frame` is its saved registers.
 unsafe fn afterCall(frame: *mut void, was: i64) -> i64 {
     var result = was;
+    if (Ptr.toBorrow(thread_current() as *thread).cgroup != 0) {
+        cgroup_gate(); // it waits here while its group is stopped
+    }
     if (isTraced(thread_current())) {
         result = trace_call_end(thread_current(), frame, result);
         arch_user_regs_set_result_in_frame(frame, result);

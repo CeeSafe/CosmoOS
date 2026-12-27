@@ -1,0 +1,878 @@
+// cgroupfs.cee - The control groups (kernel/process/cgroup.cee) as files, as Linux's cgroup2 has them
+// (docs/kernel/process/cgroups.md, "The files"): what programs that run containers and services set limits by.
+//
+// A directory is a group, and to make or remove one is to make or remove the group. The files in it are a fixed list
+// (NAMES), each there when its controller is on for the group, which its parent's cgroup.subtree_control says. Texts
+// are made at each read and nothing is kept: a node holds a group's number and a reference on it. A mount starts at the
+// group that the mounter's cgroup namespace starts at, and what limits that group cannot be written from inside.
+
+@header(
+    "kernel/cgroup_types.h", "kernel/domain_types.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/process.h",
+    "kernel/spinlock.h", "kernel/thread.h", "kernel/vfs.h",
+)
+extern "C" {
+    enum vnode_type: u32;
+    struct blkdev;
+    struct file;
+    struct vnode_ops {
+        lookup: extern "C" fn(*mut vnode, *CChar, usize, *mut *mut vnode) -> i32;
+        mkdir: extern "C" fn(*mut vnode, *CChar, usize, u32, *mut *mut vnode) -> i32;
+        rmdir: extern "C" fn(*mut vnode, *CChar, usize, *mut vnode) -> i32;
+        readdir: extern "C" fn(*mut vnode, *mut u64, extern "C" fn(*mut void, *CChar, usize, u64, vnode_type) -> i32, *mut void) -> i32;
+        truncate: extern "C" fn(*mut vnode, u64) -> i32;
+        evict: extern "C" fn(*mut vnode);
+        read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
+        write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
+        setattr: extern "C" fn(*mut vnode) -> i32;
+    }
+    struct fs_type {
+        name: *CChar;
+        magic: u32;
+        mount: extern "C" fn(*mut fs_type, *mut blkdev, u32, *mut mount) -> i32;
+        unmount: extern "C" fn(*mut mount) -> i32;
+    }
+    struct mount {
+        root: *mut vnode;
+        fs_priv: *mut void;
+    }
+    struct vnode {
+        mnt: *mut mount;
+        @cname("type") kind: u32;
+        mode: u32;
+        uid: u32;
+        gid: u32;
+        nlink: u32;
+        ops: *vnode_ops;
+        fs_priv: *mut void;
+        flags: u32;
+    }
+    struct process {
+        lock: spinlock_t;
+        pid: u32;
+        cgroup: u32;
+        cgroupns: u32;
+        threads: list_node;
+    }
+    struct thread {
+        proc_link: list_node;
+        user_tid: u32;
+    }
+    struct credentials {
+        euid: u32;
+        egid: u32;
+    }
+    const VNODE_REG: u32 = 1;
+    const VNODE_DIR: u32 = 2;
+    const VNODE_PINNED: u32 = 1;
+    const EINVAL: i32 = 22;
+    const ENOENT: i32 = 2;
+    const ENOMEM: i32 = 12;
+    const ENODEV: i32 = 19;
+    const EPERM: i32 = 1;
+    const ERANGE: i32 = 34;
+    const EOPNOTSUPP: i32 = 95;
+    const ESRCH: i32 = 3;
+
+    fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
+    fn vfs_register_fs(fs: *mut fs_type) -> i32;
+    fn vnode_alloc(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vnode_hash_insert(vn: *mut vnode);
+    fn vnode_lookup_cached(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vnode_get(vn: *mut vnode);
+    fn cred_current() -> *credentials;
+    fn process_current() -> *mut process;
+    fn process_lookup(pid: u32) -> *mut process;
+    fn process_put(p: *mut process);
+
+    fn cgroup_ask(id: u32, what: u32) -> u64;
+    fn cgroup_tell(id: u32, what: u32, value: u64);
+    fn cgroup_enable(id: u32, more: u32, less: u32) -> i32;
+    fn cgroup_make(parent: u32, name: *CChar, len: usize, owner: u64, out: *mut u32) -> i32;
+    fn cgroup_remove(id: u32) -> i32;
+    fn cgroup_child(parent: u32, name: *CChar, len: usize) -> u32;
+    fn cgroup_child_after(parent: u32, after: u64, name: *mut u8) -> u64;
+    fn cgroup_get(id: u32) -> u32;
+    fn cgroup_put(id: u32);
+    fn cgroup_kill(id: u32);
+    fn cgroup_move(p: *mut process, id: u32) -> i32;
+    fn cgroup_within(id: u32, top: u32) -> bool;
+    fn cgroup_next(id: u32, deep: bool, after: u32) -> *mut process;
+    // domain.cee's
+    fn domain_current() -> u32;
+    fn pid_meant(number: u32) -> u32;
+    fn process_number_in(viewer: u32, p: *process) -> u32;
+}
+
+extern "C" {
+    /// notify.cee: file `ino` of `mnt` has changed.
+    fn notify_number(mnt: *mut mount, ino: u64, mask: u32);
+}
+
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+const PAGE: u64 = 4096;
+/// notify.cee's.
+const NOTIFY_MODIFY: u32 = 2;
+/// What a group has (cgroup_ask) and is set to (cgroup_tell), by cgroup.cee's numbers.
+const PAGES: u32 = 0;
+const PAGES_PEAK: u32 = 1;
+const PAGES_FILE: u32 = 2;
+const SWAPPED: u32 = 3;
+const EV_MAX: u32 = 4;
+const EV_OOM: u32 = 5;
+const EV_OOM_KILL: u32 = 6;
+const TASKS: u32 = 7;
+const TASKS_PEAK: u32 = 8;
+const TASKS_REFUSED: u32 = 9;
+const CPU_NS: u32 = 10;
+const CPU_USER: u32 = 11;
+const CPU_SYSTEM: u32 = 12;
+const CPU_PERIODS: u32 = 13;
+const CPU_STOPPED: u32 = 14;
+const CPU_STOPPED_NS: u32 = 15;
+const POPULATED: u32 = 16;
+const THERE: u32 = 17;
+const DESCENDANTS: u32 = 18;
+const ENABLED: u32 = 19;
+const PARENT: u32 = 20;
+const SERIAL: u32 = 21;
+const OWNER: u32 = 22;
+const STILL: u32 = 23;
+const SET_PAGES_MAX: u32 = 32;
+const SET_SWAP_MAX: u32 = 33;
+const SET_OOM_GROUP: u32 = 34;
+const SET_TASKS_MAX: u32 = 35;
+const SET_CPU_WEIGHT: u32 = 36;
+const SET_CPU_QUOTA: u32 = 37;
+const SET_CPU_PERIOD: u32 = 38;
+const SET_FROZEN: u32 = 39;
+const SET_GROUPS_MAX: u32 = 40;
+const SET_DEPTH_MAX: u32 = 41;
+
+// ---- The files ----
+
+/// The controllers, a bit each, and their names in Linux's order.
+const CPU: u32 = 1;
+const MEMORY: u32 = 2;
+const PIDS: u32 = 4;
+const ALL: u32 = 7;
+const CONTROLLERS: [StringView; 3] = ["cpu", "memory", "pids"];
+
+const F_CONTROLLERS: u32 = 0;
+const F_EVENTS: u32 = 1;
+const F_FREEZE: u32 = 2;
+const F_KILL: u32 = 3;
+const F_PROCS: u32 = 4;
+const F_STAT: u32 = 5;
+const F_SUBTREE: u32 = 6;
+const F_THREADS: u32 = 7;
+const F_TYPE: u32 = 8;
+const F_CPU_MAX: u32 = 9;
+const F_CPU_STAT: u32 = 10;
+const F_CPU_WEIGHT: u32 = 11;
+const F_MEMORY_CURRENT: u32 = 12;
+const F_MEMORY_EVENTS: u32 = 13;
+const F_MEMORY_MAX: u32 = 14;
+const F_MEMORY_OOM_GROUP: u32 = 15;
+const F_MEMORY_PEAK: u32 = 16;
+const F_MEMORY_STAT: u32 = 17;
+const F_SWAP_CURRENT: u32 = 18;
+const F_SWAP_MAX: u32 = 19;
+const F_PIDS_CURRENT: u32 = 20;
+const F_PIDS_EVENTS: u32 = 21;
+const F_PIDS_MAX: u32 = 22;
+const F_PIDS_PEAK: u32 = 23;
+const F_MAX_DEPTH: u32 = 24;
+const F_MAX_DESCENDANTS: u32 = 25;
+const FILE_COUNT: u32 = 26;
+
+const NAMES: [StringView; 26] = [
+    "cgroup.controllers", "cgroup.events", "cgroup.freeze", "cgroup.kill", "cgroup.procs", "cgroup.stat",
+    "cgroup.subtree_control", "cgroup.threads", "cgroup.type", "cpu.max", "cpu.stat", "cpu.weight",
+    "memory.current", "memory.events", "memory.max", "memory.oom.group", "memory.peak", "memory.stat",
+    "memory.swap.current", "memory.swap.max", "pids.current", "pids.events", "pids.max", "pids.peak",
+    "cgroup.max.depth", "cgroup.max.descendants",
+];
+/// The controller that each is there with; 0: always.
+const NEEDS: [u32; 26] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, CPU, 0, CPU, MEMORY, MEMORY, MEMORY, MEMORY, MEMORY, MEMORY, MEMORY, MEMORY, PIDS,
+    PIDS, PIDS, PIDS, 0, 0,
+];
+const MODES: [u32; 26] = [
+    0o444, 0o444, 0o644, 0o200, 0o644, 0o444, 0o644, 0o644, 0o644, 0o644, 0o444, 0o644, 0o444, 0o444, 0o644, 0o644,
+    0o444, 0o444, 0o444, 0o644, 0o444, 0o444, 0o644, 0o444, 0o644, 0o644,
+];
+/// The machine's root group has these alone.
+fn inRoot(i: u32) -> bool =>
+    i == F_CONTROLLERS || i == F_PROCS || i == F_STAT || i == F_SUBTREE || i == F_THREADS;
+
+/// The controllers that `group` has: those that its parent hands on.
+/// Safety: the caller holds the group.
+unsafe fn has(group: u32) -> u32 =>
+    if (group == 0) ALL else truncate<u32>(cgroup_ask(truncate<u32>(cgroup_ask(group, PARENT)), ENABLED));
+
+/// Safety: as has; `i` is below FILE_COUNT.
+unsafe fn shows(group: u32, i: u32) -> bool {
+    let needs = NEEDS[i as usize];
+    return if (group == 0) inRoot(i) else needs == 0 || (needs & has(group)) != 0;
+}
+
+// ---- Nodes ----
+
+/// What a vnode is of: a group, which it holds, and which of its files; DIRECTORY: the group itself.
+struct Node {
+    group: u32;
+    file: u32;
+}
+
+const DIRECTORY: u32 = 0xFFFFFFFF;
+
+static mut DIR_OPS: vnode_ops = vnode_ops {
+    lookup: lookup, mkdir: mkdir, rmdir: rmdir, readdir: readdir, evict: evict, setattr: setattr,
+};
+static mut FILE_OPS: vnode_ops = vnode_ops {
+    evict: evict, truncate: truncate_, read_file: readFile, write_file: writeFile, setattr: setattr,
+};
+static mut FS: fs_type = fs_type {
+    name: "cgroup2\0".ptr as *CChar, magic: 0x63677270, mount: mountFs, unmount: unmountFs,
+};
+
+/// The mounts there are, for those that watch a file.
+struct Mounted {
+    next: *mut Mounted;
+    mnt: *mut mount;
+}
+static mut MOUNTS: *mut Mounted = 0 as *mut Mounted;
+static mut LOCK: spinlock_t = SPINLOCK_INIT("cgroupfs\0".ptr as *CChar);
+
+/// Safety: called once, at boot.
+@export("cgroupfs_init")
+unsafe fn init() -> i32 => vfs_register_fs(borrow mut FS as *mut fs_type);
+
+/// A group's serial number is never another's, so neither is a file's number: the root directory's is 1.
+/// Safety: as has.
+unsafe fn numberOf(group: u32, file: u32) -> u64 =>
+    cgroup_ask(group, SERIAL) * 64 + (if (file == DIRECTORY) 1 else 2 + file) as u64;
+
+/// Safety: `vn` is a vnode of this file system.
+unsafe fn nodeOf(vn: *mut vnode) -> Node => (Ptr.toBorrow(vn as *vnode).fs_priv as *Node).read();
+
+/// The vnode of `file` in `group`, whose reference it takes, also when it fails.
+/// Safety: `mnt` is this file system's; `out` is writable.
+unsafe fn make(mnt: *mut mount, group: u32, file: u32, out: *mut *mut vnode) -> i32 {
+    let number = numberOf(group, file);
+    let old = vnode_lookup_cached(mnt, number);
+    if (!old.isNull()) {
+        cgroup_put(group);
+        out.write(old);
+        return 0;
+    }
+    let keep = kmalloc(layoutOf<Node>().size, 0) as *mut Node;
+    let vn = if (keep.isNull()) 0 as *mut vnode else vnode_alloc(mnt, number);
+    if (vn.isNull()) {
+        kfree(keep as *mut void);
+        cgroup_put(group);
+        return -ENOMEM;
+    }
+    keep.write(Node { group: group, file: file });
+    let dir = file == DIRECTORY;
+    let v = Ptr.toBorrowMut(vn);
+    let owner = cgroup_ask(group, OWNER);
+    v.kind = if (dir) VNODE_DIR else VNODE_REG;
+    v.mode = if (dir) 0o755 else MODES[file as usize];
+    v.uid = truncate<u32>(owner & 0xFFFFFFFF);
+    v.gid = truncate<u32>(owner >> 32);
+    v.ops = (if (dir) borrow mut DIR_OPS as *mut vnode_ops else borrow mut FILE_OPS as *mut vnode_ops) as *vnode_ops;
+    v.fs_priv = keep as *mut void;
+    vnode_hash_insert(vn);
+    out.write(vn);
+    return 0;
+}
+
+/// Safety: `vn` is one of these, at its last reference.
+@callback
+unsafe fn evict(vn: *mut vnode) {
+    let v = Ptr.toBorrowMut(vn);
+    if (!v.fs_priv.isNull()) {
+        cgroup_put(nodeOf(vn).group);
+        kfree(v.fs_priv);
+        v.fs_priv = 0 as *mut void;
+    }
+}
+
+/// Whose a group is does not change, nor who may write to it.
+/// Safety: the VFS's.
+@callback
+unsafe fn setattr(vn: *mut vnode) -> i32 => -EPERM;
+
+/// A shell's `>` opens a file so.
+/// Safety: the VFS's.
+@callback
+unsafe fn truncate_(vn: *mut vnode, size: u64) -> i32 => 0;
+
+/// Safety: `mnt` is the mount being made.
+@callback
+unsafe fn mountFs(fs: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mount) -> i32 {
+    if (!bdev.isNull()) {
+        return -EINVAL;
+    }
+    let m = kmalloc(layoutOf<Mounted>().size, 0) as *mut Mounted;
+    if (m.isNull()) {
+        return -ENOMEM;
+    }
+    let top = cgroup_get(Ptr.toBorrow(process_current() as *process).cgroupns);
+    var root = 0 as *mut vnode;
+    let rc = make(mnt, top, DIRECTORY, borrow mut root as *mut *mut vnode);
+    if (rc != 0) {
+        kfree(m as *mut void);
+        return rc;
+    }
+    let r = Ptr.toBorrowMut(root);
+    r.flags = r.flags | VNODE_PINNED; // the mount's reference on its root
+    let at = Ptr.toBorrowMut(mnt);
+    at.root = root;
+    at.fs_priv = m as *mut void;
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    m.write(Mounted { next: MOUNTS, mnt: mnt });
+    MOUNTS = m;
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    return 0;
+}
+
+/// Safety: `mnt` is a mount of this file system.
+@callback
+unsafe fn unmountFs(mnt: *mut mount) -> i32 {
+    let at = Ptr.toBorrowMut(mnt);
+    let m = at.fs_priv as *mut Mounted;
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    var link = borrow mut MOUNTS as *mut *mut Mounted;
+    while (link.read() != m) {
+        link = borrow mut Ptr.toBorrowMut(link.read()).next as *mut *mut Mounted;
+    }
+    link.write(Ptr.toBorrow(m as *Mounted).next);
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    kfree(m as *mut void);
+    let r = Ptr.toBorrowMut(at.root);
+    r.flags = r.flags & (VNODE_PINNED ^ 0xFFFFFFFF);
+    return 0;
+}
+
+/// Group `id` is empty now, or stands still, or (`memory`) has met its limit: whoever watches the file that says so
+/// hears it, and for the groups above too, whose files count it.
+/// Safety: thread context, no lock held; the caller holds the group or was in it.
+@export("cgroupfs_event")
+unsafe fn event(id: u32, memory: bool) {
+    var g = id;
+    while (g != 0) {
+        let number = numberOf(g, if (memory) F_MEMORY_EVENTS else F_EVENTS);
+        let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+        var m = MOUNTS;
+        while (!m.isNull()) {
+            notify_number(Ptr.toBorrow(m as *Mounted).mnt, number, NOTIFY_MODIFY);
+            m = Ptr.toBorrow(m as *Mounted).next;
+        }
+        spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+        g = truncate<u32>(cgroup_ask(g, PARENT));
+    }
+}
+
+// ---- Directories ----
+
+/// Safety: `dir` is a directory of this file system, locked; `name` has `len` bytes; `out` is writable.
+@callback
+unsafe fn lookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vnode) -> i32 {
+    let mnt = Ptr.toBorrow(dir as *vnode).mnt;
+    let here = nodeOf(dir).group;
+    let s = Slice.fromRaw(name as *u8, len);
+    if (len == 2 && s[0] == 46 && s[1] == 46) {
+        let root = Ptr.toBorrow(mnt as *mount).root;
+        if (root == dir) {
+            vnode_get(root);
+            out.write(root);
+            return 0;
+        }
+        return make(mnt, cgroup_get(truncate<u32>(cgroup_ask(here, PARENT))), DIRECTORY, out);
+    }
+    if (cgroup_ask(here, THERE) == 0) {
+        return -ENOENT;
+    }
+    for (i in 0..FILE_COUNT) {
+        if (NAMES[i as usize].bytes() == s && shows(here, i)) {
+            return make(mnt, cgroup_get(here), i, out);
+        }
+    }
+    let child = cgroup_child(here, name, len);
+    return if (child == 0) -ENOENT else make(mnt, child, DIRECTORY, out);
+}
+
+/// Safety: as lookup, for a name that is not there.
+@callback
+unsafe fn mkdir(dir: *mut vnode, name: *CChar, len: usize, mode: u32, out: *mut *mut vnode) -> i32 {
+    let s = Slice.fromRaw(name as *u8, len);
+    for (i in 0..len) {
+        if (s[i] == 10) {
+            return -EINVAL; // /proc/PID/cgroup has a line for each
+        }
+    }
+    let c = Ptr.toBorrow(cred_current());
+    var id: u32 = 0;
+    let rc = cgroup_make(
+        nodeOf(dir).group, name, len, (c.egid as u64) << 32 | c.euid as u64, borrow mut id as *mut u32,
+    );
+    return if (rc != 0) rc else make(Ptr.toBorrow(dir as *vnode).mnt, id, DIRECTORY, out);
+}
+
+/// Safety: as lookup; `victim` is what `name` is.
+@callback
+unsafe fn rmdir(dir: *mut vnode, name: *CChar, len: usize, victim: *mut vnode) -> i32 {
+    let rc = cgroup_remove(nodeOf(victim).group);
+    if (rc == 0) {
+        let v = Ptr.toBorrowMut(victim);
+        v.nlink = 0;
+    }
+    return rc;
+}
+
+const GROUPS: u64 = 64;
+
+/// Positions: 0 is ".", 1 "..", then the files, then the groups by their serial numbers.
+/// Safety: `dir` is a directory of this file system; `pos` is writable; `cb` a vfs_dirent_cb.
+@callback
+unsafe fn readdir(
+    dir: *mut vnode,
+    pos: *mut u64,
+    cb: extern "C" fn(*mut void, *CChar, usize, u64, vnode_type) -> i32,
+    arg: *mut void,
+) -> i32 {
+    let here = nodeOf(dir).group;
+    loop {
+        let place = pos.read();
+        var name = [0u8; 256];
+        var len: usize = 0;
+        var number: u64 = 0;
+        var next = place + 1;
+        var dirs = true;
+        if (place < 2) {
+            name[0] = 46;
+            name[1] = 46;
+            len = truncate<usize>(place) + 1;
+            name[len] = 0;
+            let top = Ptr.toBorrow(Ptr.toBorrow(dir as *vnode).mnt as *mount).root == dir;
+            number = numberOf(if (place == 0 || top) here else truncate<u32>(cgroup_ask(here, PARENT)), DIRECTORY);
+        } else if (cgroup_ask(here, THERE) == 0) {
+            return 0;
+        } else if (place < 2 + FILE_COUNT as u64) {
+            let i = truncate<u32>(place - 2);
+            if (shows(here, i)) {
+                let text = NAMES[i as usize].bytes();
+                len = text.length;
+                name[..len].copyFrom(text);
+                number = numberOf(here, i);
+                dirs = false;
+            }
+        } else {
+            let serial = cgroup_child_after(
+                here, if (place < GROUPS) 0 else place - GROUPS, borrow mut name as *mut [u8; 256] as *mut u8,
+            );
+            if (serial == 0) {
+                return 0;
+            }
+            while (name[len] != 0) {
+                len += 1;
+            }
+            number = serial * 64 + 1;
+            next = GROUPS + serial;
+        }
+        if (len != 0) {
+            let rc = cb(
+                arg, borrow name as *[u8; 256] as *CChar, len, number,
+                (if (dirs) VNODE_DIR else VNODE_REG) as vnode_type,
+            );
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        pos.write(next);
+    }
+}
+
+// ---- Reading ----
+
+/// The part of a text that a read wants: what is before it is skipped, what is after it is not kept.
+struct Window {
+    skip: u64;
+    out: *mut u8;
+    room: usize;
+    got: usize;
+}
+
+/// Safety: `w.out` holds `w.room` bytes.
+unsafe fn add(w: borrow mut Window, bytes: Slice<u8>) {
+    for (i in 0..bytes.length) {
+        if (w.skip != 0) {
+            w.skip -= 1;
+        } else if (w.got < w.room) {
+            w.out.add(w.got).write(bytes[i]);
+            w.got += 1;
+        }
+    }
+}
+
+/// Safety: as add.
+unsafe fn addText(w: borrow mut Window, text: StringView) {
+    add(mut w, text.bytes());
+}
+
+/// Safety: as add. `v` as text; NONE is "max".
+unsafe fn addNumber(w: borrow mut Window, v: u64) {
+    if (v == NONE) {
+        addText(mut w, "max");
+        return;
+    }
+    var buffer = [0u8; 24];
+    var line = TextWriter.create(mut buffer[..]);
+    line.decimal(v);
+    let n = line.wanted();
+    add(mut w, buffer[..n]);
+}
+
+/// Safety: as add. A line of a name and a number.
+unsafe fn addLine(w: borrow mut Window, name: StringView, v: u64) {
+    addText(mut w, name);
+    addText(mut w, " ");
+    addNumber(mut w, v);
+    addText(mut w, "\n");
+}
+
+/// Safety: as add. The controllers of `mask`, on a line.
+unsafe fn addNames(w: borrow mut Window, mask: u32) {
+    var any = false;
+    for (i in 0..3u32) {
+        if ((mask & 1u32 << i) != 0) {
+            if (any) {
+                addText(mut w, " ");
+            }
+            addText(mut w, CONTROLLERS[i as usize]);
+            any = true;
+        }
+    }
+    addText(mut w, "\n");
+}
+
+fn bytesOf(pages: u64) -> u64 => if (pages == NONE) NONE else pages * PAGE;
+
+/// The processes in `group`, or with `threads` their threads, by the numbers the reader knows them by, a line each: 0
+/// for one that it cannot see.
+/// Safety: as add; the caller holds the group.
+unsafe fn members(w: borrow mut Window, group: u32, threads: bool) {
+    let viewer = domain_current();
+    var after: u32 = 0;
+    loop {
+        let p = cgroup_next(group, false, after);
+        if (p.isNull()) {
+            return;
+        }
+        after = Ptr.toBorrow(p as *process).pid;
+        let number = process_number_in(viewer, p as *process);
+        if (!threads) {
+            addNumber(mut w, number as u64);
+            addText(mut w, "\n");
+        } else {
+            let x = Ptr.toBorrowMut(p);
+            let lock = borrow mut x.lock as *mut spinlock_t;
+            let s = spin_lock_irqsave(lock);
+            let head = borrow mut x.threads as *mut list_node as *list_node;
+            var node = List.first(head);
+            while (!node.isNull()) {
+                let tid = Ptr.toBorrow(containerOf(node, offsetOf<thread>(proc_link)) as *thread).user_tid;
+                addNumber(mut w, (if (tid == after || number == 0) number else tid) as u64);
+                addText(mut w, "\n");
+                node = List.next(head, node);
+            }
+            spin_unlock_irqrestore(lock, s);
+        }
+        process_put(p);
+    }
+}
+
+/// `whole` microseconds divided as `part` is of `part` + `rest`, by the ticks.
+fn portion(whole: u64, part: u64, rest: u64) -> u64 {
+    let a = part / 1_000_000;
+    let all = a + rest / 1_000_000;
+    return if (all == 0) whole else whole / all * a + whole % all * a / all;
+}
+
+/// Safety: as add; the caller holds the group.
+unsafe fn render(w: borrow mut Window, g: u32, file: u32) {
+    if (file == F_CONTROLLERS) {
+        addNames(mut w, has(g));
+    } else if (file == F_SUBTREE) {
+        addNames(mut w, truncate<u32>(cgroup_ask(g, ENABLED)));
+    } else if (file == F_EVENTS) {
+        addLine(mut w, "populated", cgroup_ask(g, POPULATED));
+        addLine(mut w, "frozen", cgroup_ask(g, STILL));
+    } else if (file == F_PROCS || file == F_THREADS) {
+        members(mut w, g, file == F_THREADS);
+    } else if (file == F_STAT) {
+        addLine(mut w, "nr_descendants", cgroup_ask(g, DESCENDANTS));
+        addLine(mut w, "nr_dying_descendants", 0);
+    } else if (file == F_TYPE) {
+        addText(mut w, "domain\n");
+    } else if (file == F_CPU_MAX) {
+        let quota = cgroup_ask(g, SET_CPU_QUOTA);
+        addNumber(mut w, if (quota == NONE) quota else quota / 1000);
+        addText(mut w, " ");
+        addNumber(mut w, cgroup_ask(g, SET_CPU_PERIOD) / 1000);
+        addText(mut w, "\n");
+    } else if (file == F_CPU_STAT) {
+        let all = cgroup_ask(g, CPU_NS) / 1000;
+        let user = portion(all, cgroup_ask(g, CPU_USER), cgroup_ask(g, CPU_SYSTEM));
+        addLine(mut w, "usage_usec", all);
+        addLine(mut w, "user_usec", user);
+        addLine(mut w, "system_usec", all - user);
+        if ((has(g) & CPU) != 0) {
+            addLine(mut w, "nr_periods", cgroup_ask(g, CPU_PERIODS));
+            addLine(mut w, "nr_throttled", cgroup_ask(g, CPU_STOPPED));
+            addLine(mut w, "throttled_usec", cgroup_ask(g, CPU_STOPPED_NS) / 1000);
+        }
+    } else if (file == F_MEMORY_EVENTS) {
+        addLine(mut w, "low", 0);
+        addLine(mut w, "high", 0);
+        addLine(mut w, "max", cgroup_ask(g, EV_MAX));
+        addLine(mut w, "oom", cgroup_ask(g, EV_OOM));
+        addLine(mut w, "oom_kill", cgroup_ask(g, EV_OOM_KILL));
+    } else if (file == F_MEMORY_STAT) {
+        // A file that a disk has is never counted, so none of it is a cache that could be let go.
+        let files = cgroup_ask(g, PAGES_FILE);
+        let all = cgroup_ask(g, PAGES);
+        addLine(mut w, "anon", bytesOf(if (all > files) all - files else 0));
+        addLine(mut w, "file", bytesOf(files));
+        addLine(mut w, "shmem", bytesOf(files));
+        addLine(mut w, "inactive_file", 0);
+        addLine(mut w, "active_file", 0);
+    } else if (file == F_PIDS_EVENTS) {
+        addLine(mut w, "max", cgroup_ask(g, TASKS_REFUSED));
+    } else {
+        let what = numberIn(file);
+        let v = cgroup_ask(g, what);
+        addNumber(mut w, if (inPages(what)) bytesOf(v) else v);
+        addText(mut w, "\n");
+    }
+}
+
+/// What a file of one number is.
+fn numberIn(file: u32) -> u32 =>
+    if (file == F_FREEZE) SET_FROZEN else if (file == F_CPU_WEIGHT) SET_CPU_WEIGHT
+    else if (file == F_MEMORY_CURRENT) PAGES else if (file == F_MEMORY_MAX) SET_PAGES_MAX
+    else if (file == F_MEMORY_OOM_GROUP) SET_OOM_GROUP else if (file == F_MEMORY_PEAK) PAGES_PEAK
+    else if (file == F_SWAP_CURRENT) SWAPPED else if (file == F_SWAP_MAX) SET_SWAP_MAX
+    else if (file == F_PIDS_CURRENT) TASKS else if (file == F_PIDS_MAX) SET_TASKS_MAX
+    else if (file == F_MAX_DEPTH) SET_DEPTH_MAX else if (file == F_MAX_DESCENDANTS) SET_GROUPS_MAX else TASKS_PEAK;
+
+fn inPages(what: u32) -> bool =>
+    what == PAGES || what == PAGES_PEAK || what == SWAPPED || what == SET_PAGES_MAX || what == SET_SWAP_MAX;
+
+/// Safety: `vn` is a file of this file system; `buf` holds `len` bytes.
+@callback
+unsafe fn readFile(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
+    let n = nodeOf(vn);
+    if (cgroup_ask(n.group, THERE) == 0 || !shows(n.group, n.file)) {
+        return -ENODEV as i64;
+    }
+    if (n.file == F_KILL) {
+        return -EINVAL as i64;
+    }
+    var w = Window { skip: off, out: buf as *mut u8, room: len, got: 0 };
+    render(mut w, n.group, n.file);
+    return truncate<i64>(w.got as u64);
+}
+
+// ---- Writing ----
+
+/// A number with nothing after it, or null.
+fn parse(s: Slice<u8>) -> u64? {
+    if (s.length == 0 || s.length > 19) {
+        return null;
+    }
+    var v: u64 = 0;
+    for (i in 0..s.length) {
+        if (s[i] < 48 || s[i] > 57) {
+            return null;
+        }
+        v = v * 10 + (s[i] - 48) as u64;
+    }
+    return v;
+}
+
+/// The first word of `s`, and what is after it.
+struct Words<region r> {
+    first: Slice<r, u8>;
+    rest: Slice<r, u8>;
+}
+
+fn space(c: u8) -> bool => c == 32 || c == 9 || c == 10 || c == 0;
+
+fn word<region r>(s: Slice<r, u8>) -> Words<r> {
+    var from: usize = 0;
+    while (from < s.length && space(s[from])) {
+        from += 1;
+    }
+    var to = from;
+    while (to < s.length && !space(s[to])) {
+        to += 1;
+    }
+    return Words { first: s[from..to], rest: s[to..] };
+}
+
+/// "max", or bytes, with K, M, G or T, in whole pages.
+fn parsePages(s: Slice<u8>) -> u64? {
+    if (s == "max".bytes()) {
+        return NONE;
+    }
+    if (s.length == 0) {
+        return null;
+    }
+    let last = s[s.length - 1] | 32;
+    let shift: u32 = if (last == 107) 10 else if (last == 109) 20 else if (last == 103) 30 else if (last == 116) 40 else 0;
+    let n = parse(if (shift != 0) s[..s.length - 1] else s);
+    if (n == null) {
+        return null;
+    }
+    let v = n!;
+    return if (v > NONE >> shift) NONE else (v << shift) / PAGE;
+}
+
+/// "+cpu -memory": what is handed on to the groups below.
+/// Safety: the caller holds `g`.
+unsafe fn writeControllers(g: u32, text: Slice<u8>) -> i32 {
+    var more: u32 = 0;
+    var less: u32 = 0;
+    var left = word(text);
+    while (left.first.length != 0) {
+        let sign = left.first[0];
+        var bit: u32 = 0;
+        for (i in 0..3u32) {
+            if (left.first[1..] == CONTROLLERS[i as usize].bytes()) {
+                bit = 1u32 << i;
+            }
+        }
+        if (bit == 0 || (sign != 43 && sign != 45)) {
+            return -EINVAL;
+        }
+        // The last word on one counts.
+        more = if (sign == 43) more | bit else more & ~bit;
+        less = if (sign == 45) less | bit else less & ~bit;
+        left = word(left.rest);
+    }
+    if ((more & ~has(g)) != 0) {
+        return -ENOENT;
+    }
+    return cgroup_enable(g, more, less);
+}
+
+/// The process with the number in `text`, the writer's own with 0, goes to `g`.
+/// Safety: the caller holds `g`.
+unsafe fn writeProcess(g: u32, text: Slice<u8>) -> i32 {
+    let number = parse(text);
+    if (number == null || number! > 0x7FFFFFFF) {
+        return -EINVAL;
+    }
+    let n = truncate<u32>(number!);
+    let me = process_current();
+    let mine = Ptr.toBorrow(me as *process).cgroupns;
+    // From inside a namespace no group outside it can be left or joined, also by a mount that shows more.
+    if (!cgroup_within(g, mine) || !cgroup_within(Ptr.toBorrow(me as *process).cgroup, mine) && n == 0) {
+        return -ENOENT;
+    }
+    if (n == 0) {
+        return cgroup_move(me, g);
+    }
+    let p = process_lookup(pid_meant(n));
+    if (p.isNull()) {
+        return -ESRCH;
+    }
+    let rc = if (process_number_in(domain_current(), p as *process) == 0) -ESRCH
+        // One from outside the namespace is not there to be moved.
+        else if (!cgroup_within(Ptr.toBorrow(p as *process).cgroup, mine)) -ENOENT
+        else cgroup_move(p, g);
+    process_put(p);
+    return rc;
+}
+
+/// "max 100000" or "50000 100000", in microseconds; the period may be left out.
+/// Safety: the caller holds `g`.
+unsafe fn writeQuota(g: u32, text: Slice<u8>) -> i32 {
+    let a = word(text);
+    let b = word(a.rest);
+    let all = a.first == "max".bytes();
+    let quota: u64? = if (all) NONE else parse(a.first);
+    let period: u64? = if (b.first.length == 0) cgroup_ask(g, SET_CPU_PERIOD) / 1000 else parse(b.first);
+    if (quota == null || period == null || word(b.rest).first.length != 0 || period! < 1000 || period! > 1_000_000 ||
+        (!all && (quota! < 1000 || quota! > 1_000_000_000_000))) {
+        return -EINVAL;
+    }
+    cgroup_tell(g, SET_CPU_PERIOD, period! * 1000);
+    cgroup_tell(g, SET_CPU_QUOTA, if (all) NONE else quota! * 1000);
+    return 0;
+}
+
+/// Safety: the caller holds `g`; `text` is one word.
+unsafe fn writeNumber(g: u32, file: u32, text: Slice<u8>) -> i32 {
+    let what = numberIn(file);
+    let v: u64? = if (inPages(what)) parsePages(text)
+        else if ((what == SET_TASKS_MAX || what == SET_GROUPS_MAX || what == SET_DEPTH_MAX) && text == "max".bytes()) NONE else parse(text);
+    if (v == null) {
+        return -EINVAL;
+    }
+    if (what == SET_CPU_WEIGHT && (v! < 1 || v! > 10000) || what == SET_FROZEN && v! > 1) {
+        return -ERANGE;
+    }
+    if (what == SET_OOM_GROUP && v! > 1) {
+        return -EINVAL;
+    }
+    cgroup_tell(g, what, v!);
+    return 0;
+}
+
+/// Safety: `vn` is a file of this file system; `buf` holds `len` bytes; thread context.
+@callback
+unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
+    let n = nodeOf(vn);
+    let g = n.group;
+    let file = n.file;
+    if (cgroup_ask(g, THERE) == 0 || !shows(g, file)) { // removed, or its controller was taken away since it was opened
+        return -ENODEV as i64;
+    }
+    if ((MODES[file as usize] & 0o222) == 0) {
+        return -EINVAL as i64; // whoever may open anything may open this one too
+    }
+    var text = [0u8; 128];
+    if (len >= 128) {
+        return -EINVAL as i64;
+    }
+    memcpy(borrow mut text as *mut [u8; 128] as *mut void, buf, len);
+    let one = word(text[..len]);
+    let top = Ptr.toBorrow(process_current() as *process).cgroupns;
+    var rc: i32 = 0;
+    if (file == F_SUBTREE) {
+        rc = writeControllers(g, text[..len]);
+    } else if (file == F_PROCS) {
+        rc = writeProcess(g, one.first);
+    } else if (file == F_THREADS || file == F_TYPE) {
+        rc = -EOPNOTSUPP; // a process's threads are all in one group
+    } else if (g == top) {
+        rc = -EPERM; // from inside, a container's own limits stand (Linux's nsdelegate)
+    } else if (file == F_CPU_MAX) {
+        rc = writeQuota(g, text[..len]);
+    } else if (word(one.rest).first.length != 0) {
+        rc = -EINVAL;
+    } else if (file == F_KILL) {
+        if (one.first == "1".bytes()) {
+            cgroup_kill(g);
+        } else {
+            rc = -ERANGE;
+        }
+    } else {
+        rc = writeNumber(g, file, one.first);
+    }
+    return if (rc != 0) rc as i64 else truncate<i64>(len as u64);
+}

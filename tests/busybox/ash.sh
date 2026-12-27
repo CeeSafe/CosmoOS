@@ -274,9 +274,12 @@ mt=$(mktemp)
 expect mktemp 1 "$( [ -f "$mt" ] && case "$mt" in /tmp/tmp.*) echo 1;; esac)"
 rm -f "$mt"
 expect setsid 1 "$(setsid sh -c 'ps_sid=$(cut -d" " -f6 /proc/$$/stat); [ "$ps_sid" = "$$" ] && echo 1')"
-# pgrep, pkill, killall and pidof find a background sleep through /proc.
+# pgrep, pkill, killall and pidof find a background sleep through /proc, once it is one: a child is the shell's copy
+# at first, by the shell's name.
+is_sleep() { for i in $(seq 100); do [ "$(cat /proc/$1/comm)" = sleep ] && return; sleep 0.1; done; }
 sleep 61 &
 sp=$!
+is_sleep $sp
 expect pgrep "$sp" "$(pgrep -f 'sleep 61')"
 expect pidof 1 "$(pidof sleep | tr ' ' '\n' | grep -c "^$sp\$")"
 pkill -f 'sleep 61'
@@ -284,6 +287,7 @@ wait $sp
 expect pkill 143 "$?"
 sleep 62 &
 sp=$!
+is_sleep $sp
 killall sleep
 wait $sp
 expect killall 143 "$?"

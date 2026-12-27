@@ -7,6 +7,7 @@
  * context switch; whoever runs next releases it in sched_finish_switch().
  */
 
+#include <kernel/cgroup_types.h>
 #include <kernel/ipi.h>
 #include <kernel/lockdep.h>
 #include <kernel/lockup.h>
@@ -418,6 +419,8 @@ static void schedule_pass(bool preempt)
     if (preempt && prev != rq->idle)
         prev->flags |= THREAD_FLAG_PREEMPTED;
 
+    if (prev->cgroup != 0 && (prev->state == THREAD_EXITED || (!preempt && prev->state == THREAD_BLOCKED)))
+        cgroup_runs(prev, false);
     if (prev->state == THREAD_EXITED) {
         KASSERT(!preempt);
         rq->prev_exited = prev;

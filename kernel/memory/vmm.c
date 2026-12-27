@@ -783,7 +783,7 @@ static int file_fault(struct vm_space *space, vaddr_t va, unsigned fl, struct vn
     if (!shared && write) {
         /* Copy-on-write: the copy is what this mapping owns from here;
          * the cache frame is read under the mutex and not referenced. */
-        copy = pmm_alloc_page(0);
+        copy = pmm_alloc_page(PMM_FLAGS_CHARGE);
         if (copy == NULL) {
             pmm_page_put(cache);
             pagecache_unlock(vn);
@@ -937,7 +937,7 @@ static int cow_write_locked(struct vm_space *space, const struct vm_region *r, v
         __atomic_fetch_add(&g_stats.cow_reuses, 1, __ATOMIC_RELAXED);
         return 0;
     }
-    struct page *copy = pmm_alloc_page(0);
+    struct page *copy = pmm_alloc_page(PMM_FLAGS_CHARGE);
     if (copy == NULL)
         return -ENOMEM;
     pmm_copy_page(copy, pg);
@@ -975,7 +975,7 @@ int vm_user_poke(struct vm_space *space, uint64_t va, const void *src, size_t le
     vaddr_t at = page_align_down((vaddr_t)va);
     if (len > PAGE_SIZE - (va - at))
         return -EFAULT;
-    struct page *copy = pmm_alloc_page(0), *put = NULL;
+    struct page *copy = pmm_alloc_page(PMM_FLAGS_CHARGE), *put = NULL;
     if (copy == NULL)
         return -ENOMEM;
     int rc = -EFAULT;
@@ -1232,7 +1232,7 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
              * below. */
             bool over_limit = space->user && over_anon_limit(space);
             if (!over_limit && !(space->user && faultinject_should_fail(from_user ? FI_DEMAND_PAGE : FI_DEMAND_COPY)))
-                frame_page = pmm_alloc_page(PMM_FLAGS_ZERO);
+                frame_page = pmm_alloc_page(PMM_FLAGS_ZERO | (space->user ? PMM_FLAGS_CHARGE : 0));
             if (frame_page == NULL) {
                 spin_unlock_irqrestore(&space->lock, s);
                 if (vm_swap_wait(space, space->user && arch_trap_frame_irqs_enabled(frame)))
@@ -2056,7 +2056,7 @@ static int map_anon(struct vm_space *space, uint64_t base, uint64_t from, size_t
     uint64_t limit = __atomic_load_n(&space->limit_anon_pages, __ATOMIC_RELAXED);
     uint64_t has = __atomic_load_n(&space->anon_pages, __ATOMIC_RELAXED);
     if ((flags & VM_REGION_POPULATED) && prot != VM_PROT_NONE && has <= limit && size / PAGE_SIZE <= limit - has)
-        pages_clear(&cleared, size / PAGE_SIZE, PMM_FLAGS_ZERO);
+        pages_clear(&cleared, size / PAGE_SIZE, PMM_FLAGS_ZERO | PMM_FLAGS_CHARGE);
     int rc = map_cleared(space, base, from, size, prot, flags, name, placed, &cleared);
     pages_cleared_free(&cleared);
     return rc;

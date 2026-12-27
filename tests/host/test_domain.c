@@ -52,6 +52,7 @@ static uint32_t g_next = 100, g_gone, g_waits, g_stubborn;
 
 struct process *process_current(void) { return g_me; }
 void kobject_put(struct kobject *obj) { (void)obj; }
+void cgroup_left(struct process *p) { (void)p; }
 void shm_namespace_gone(uint32_t ns) { g_gone = ns; }
 struct process *process_lookup(pid_t pid)
 {
@@ -73,11 +74,11 @@ static uint32_t index_of(uint32_t id)
         i++;
     return i;
 }
-struct process *process_domain_next(uint32_t domain, pid_t after)
+struct process *process_set_next(bool (*in)(const struct process *p, uint32_t id), uint32_t domain, pid_t after)
 {
     struct process *best = NULL;
     for (uint32_t i = 0; i < PROCS; i++)
-        if (g_p[i].pid > after && within(g_at[i], index_of(domain)) && (best == NULL || g_p[i].pid < best->pid))
+        if (g_p[i].pid > after && g_p[i].pid != 0 && in(&g_p[i], domain) && (best == NULL || g_p[i].pid < best->pid))
             best = &g_p[i];
     return best;
 }

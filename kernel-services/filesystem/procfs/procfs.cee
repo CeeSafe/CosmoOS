@@ -116,6 +116,8 @@ extern "C" {
         state: u32;
         lock: spinlock_t;
         syscalls: u64;
+        cgroup: u32;
+        cgroupns: u32;
         domain: u32;
         root: *mut vnode;
         mntns: *mut mount_ns;
@@ -154,6 +156,8 @@ extern "C" {
     fn process_visible_to_current(p: *process) -> bool;
     fn process_put(p: *mut process);
     fn process_current() -> *mut process;
+    /// cgroup.cee: the path of group `id` for a namespace that starts at `root`, with a zero: its length, or 0.
+    fn cgroup_path(id: u32, root: u32, out: *mut u8, room: usize) -> usize;
     fn cred_current() -> *credentials;
     fn cred_has(c: *credentials, privilege: u32) -> bool;
     fn process_list_visible(out: *mut u32, max: u32) -> u32;
@@ -227,6 +231,7 @@ extern "C" {
     // The values and layout the C compiler checks (ADR 0080 §3.1), which the floor asserted.
     const ENOENT: i32 = 2;
     const ESRCH: i32 = 3;
+    const ENAMETOOLONG: i32 = 36;
     const ENOMEM: i32 = 12;
     const EIO: i32 = 5;
     const EACCES: i32 = 13;
@@ -391,6 +396,7 @@ const PROC_CPUINFO: u32 = 21;
 // directories and files with the name's number (procmore.cee) where a pid would be.
 const PROC_MAPS: u32 = 22;
 const PROC_SMAPS: u32 = 60;
+const PROC_CGROUP: u32 = 61;
 const PROC_STATM: u32 = 23;
 const PROC_COMM: u32 = 24;
 const PROC_PID_MOUNTS: u32 = 25;
@@ -1014,6 +1020,21 @@ unsafe fn renderStatm(p: *mut process, out: SliceMut<u8>) -> i32 {
     return result(w.wanted());
 }
 
+/// cgroup: "0::" and the path of its control group, from where the reader's namespace starts.
+/// Safety: `p` is a live process.
+unsafe fn renderCgroup(p: *mut process, out: SliceMut<u8>) -> i32 {
+    var w = TextWriter.create(mut out);
+    w.text("0::");
+    let reader = process_current();
+    let start = if (reader.isNull()) 0 else Ptr.toBorrow(reader as *process).cgroupns;
+    let n = cgroup_path(Ptr.toBorrow(p as *process).cgroup, start, out.ptr.add(3), out.length - 4);
+    if (n == 0) {
+        return -ENAMETOOLONG;
+    }
+    out[3 + n] = 10;
+    return result(n + 4);
+}
+
 /// comm: the process's name, or the thread's.
 fn renderComm(whom: borrow Subject, out: SliceMut<u8>) -> i32 {
     var w = TextWriter.create(mut out);
@@ -1371,6 +1392,7 @@ unsafe fn render(pid: u32, tid: u32, kind: u32, out: SliceMut<u8>) -> i32 {
     }
     let len = if (kind == PROC_CMDLINE) renderCmdline(p, mut out)
         else if (kind == PROC_STATM) renderStatm(p, mut out)
+        else if (kind == PROC_CGROUP) renderCgroup(p, mut out)
         else if (kind == PROC_PID_MOUNTS || kind == PROC_MOUNTINFO) renderMounts(p, kind == PROC_MOUNTINFO, mut out)
         else renderLimits(p, mut out);
     process_put(p);
@@ -2217,6 +2239,9 @@ unsafe fn pidFile(mnt: *mut mount, pid: u32, s: Slice<u8>, out: *mut *mut vnode)
     if (equals(s, "statm")) {
         return procFile(mnt, pid, 0, PROC_STATM, out);
     }
+    if (equals(s, "cgroup")) {
+        return procFile(mnt, pid, 0, PROC_CGROUP, out);
+    }
     if (equals(s, "comm")) {
         return procFile(mnt, pid, 0, PROC_COMM, out);
     }
@@ -2235,18 +2260,18 @@ unsafe fn pidFile(mnt: *mut mount, pid: u32, s: Slice<u8>, out: *mut *mut vnode)
     return -ENOENT; // a file appears here only when somebody adds one (P2)
 }
 
-const PID_FILES: [StringView; 19] = [
-    "status", "limits", "fd", "stat", "cmdline", "environ", "cwd", "exe", "root", "maps", "smaps", "statm", "comm",
+const PID_FILES: [StringView; 20] = [
+    "status", "limits", "fd", "stat", "cmdline", "environ", "cwd", "exe", "root", "maps", "smaps", "statm", "cgroup", "comm",
     "mounts", "auxv", "mem", "mountinfo", "ns", "task", // the last is no thread's
 ];
-const PID_KINDS: [u32; 19] = [
+const PID_KINDS: [u32; 20] = [
     PROC_STATUS, PROC_LIMITS, PROC_FD_DIR, PROC_PID_STAT, PROC_CMDLINE, PROC_ENVIRON, PROC_CWD, PROC_EXE, PROC_ROOT_LINK,
-    PROC_MAPS, PROC_SMAPS, PROC_STATM, PROC_COMM, PROC_PID_MOUNTS, PROC_AUXV,
+    PROC_MAPS, PROC_SMAPS, PROC_STATM, PROC_CGROUP, PROC_COMM, PROC_PID_MOUNTS, PROC_AUXV,
     PROC_MEM, PROC_MOUNTINFO, PROC_NS_DIR, PROC_TASK_DIR,
 ];
-const PID_TYPES: [u32; 19] = [
+const PID_TYPES: [u32; 20] = [
     VNODE_REG, VNODE_REG, VNODE_DIR, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_LNK, VNODE_LNK, VNODE_LNK, VNODE_REG,
-    VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_DIR, VNODE_DIR,
+    VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_DIR, VNODE_DIR,
 ];
 
 /// A name of this file's own, zero-terminated, for the reader.

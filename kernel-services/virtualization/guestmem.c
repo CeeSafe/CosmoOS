@@ -107,7 +107,7 @@ int vm_mem_add_from(struct vm *vm, uint64_t gpa, uint64_t len, struct vnode *vn,
     }
     size_t mapped = 0;
     for (size_t i = 0; i < pages; i++) {
-        r->pages[i] = vn ? vm_file_page(vn, off + i * PAGE_SIZE) : pmm_alloc_page(PMM_FLAGS_ZERO);
+        r->pages[i] = vn ? vm_file_page(vn, off + i * PAGE_SIZE) : pmm_alloc_page(PMM_FLAGS_ZERO | PMM_FLAGS_CHARGE);
         if (r->pages[i] == NULL) {
             rc = -ENOMEM;
             break;

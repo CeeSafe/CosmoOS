@@ -234,6 +234,24 @@ another reads on),
 without the privilege); then `lxns: ok`. The boot test asks for each
 line. It ends whole domains, so it is run inside the system only.
 
+`lxcgroup` (`tests/linux/lxcgroup.c`) limits sets of processes
+(`docs/kernel/process/cgroups.md`), in seven parts: `tree` (groups as
+directories, controllers handed on, what is busy, what cannot be written,
+and no more of them than may be), `number` (a third
+fork refused), `memory` (a program that takes 32 MiB of 8 ended, one that
+takes 4 not, and 2 MiB in a file counted until it is unlinked; four that
+take and give back more than there is, of which none ends by a fault; and
+all of a group ended at the limit of the one above it), `time` (a
+fifth of a processor for one that never rests; three programs of one
+group against one of another with three times its weight), `stop` (a
+counter that stands still while frozen, a frozen group ended, and twenty
+times one whose processes make others all the time),
+`watch` (inotify hears that a group is empty, and that one whose process
+sleeps in the kernel stands still) and `view` (a cgroup
+namespace, whose own limits cannot be raised from inside, and which cannot
+be left by a mount that shows more); then
+`lxcgroup: ok`. It ends groups, so it is run inside the system only.
+
 `lxtrace` (`tests/linux/lxtrace.c`) traces its own children: `calls` (seen
 going in and out, a result changed, one not made), `memory` (words, vectors
 that end early, a breakpoint in code the child may not write and its parent
