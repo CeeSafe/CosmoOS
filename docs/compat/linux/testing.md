@@ -313,9 +313,18 @@ the port it holds in both, as a client, with datagrams; one of IPv6 alone) and
 `SO_REUSEADDR`; a listener's port while its connections live), `marks`
 (`IP_TTL` and `IP_TOS` as a raw socket finds them, in an echo and in the header
 an error quotes; every option's range and length) and `queue` (a datagram
-socket's `SO_RCVBUF` and `SO_SNDBUF`, and how many datagrams wait), then
+socket's `SO_RCVBUF` and `SO_SNDBUF`, and how many datagrams wait) and `room`
+(room for descriptors, and a receive that brings none or is refused), then
 `lxmsg: ok`; on Linux too.
 `tools/lx-msg-flags-probe.py` proves the first two against the old answers.
+
+`lxfuzz` (`tests/linux/lxfuzz.c`) makes random calls: each seed is a child
+with descriptors of every kind and memory full of numbers and structures, and
+the same seed makes the same calls; several threads of it can do so at once. It is no part of a boot's test: it says
+only how many children ended, and what counts is that the kernel lives.
+`tools/call-fuzz-probe.py` runs it in a virtual machine, on either
+architecture, as a user or as root. Never run it elsewhere: as root it damages
+the system it runs on.
 
 `lxlow` (`tests/linux/lxlow.c`) is linked at 2 MiB, where lld puts a program
 that is not position-independent when nothing says otherwise: `runs`, and

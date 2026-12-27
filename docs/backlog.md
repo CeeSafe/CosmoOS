@@ -421,6 +421,7 @@ Open lines (struck lines are not counted):
 - **SEC-23** nice-to-have, M. Namespaces but the network's and (since 2026-12-24, `thread-views`) the mounts' are a process's and not a thread's: `unshare` and `setns` are `-EINVAL` to a program with more than one thread, where Linux allows some; and the numbers of a PID namespace skip when something starts outside it, which tells that the machine is busy.
 - **SEC-24** nice-to-have, M. Control groups do not count what the kernel allocates for a program (page tables, handles, socket buffers); a group's weight is spread over the machine's processors and not moved to where it runs; `memory.high`, `io` and `cpuset` are not there.
 - ~~**SEC-26** security, S. Where the firmware had left CR4.PGE set, the kernel's global translations outlived the way to a program's own page tables on a processor with Meltdown.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-kernel-report.md).
+- ~~**SEC-27** security, S. `recvmsg` on a unix socket, with room for descriptors, stopped the kernel when the receive brought none: with `MSG_OOB` or `MSG_ERRQUEUE`, or on a socket with no connection. Any program could.~~ Found by random calls and fixed 2026-12-27 ([report](audit/2026-12-27-call-fuzz-report.md)).
 
 ## Testing and CI
 
@@ -432,7 +433,7 @@ Open lines (struck lines are not counted):
 - **TEST-6** correctness, S. Unexplained: AArch64 `syscall-fuzz` over its budget (8,240 ms of 8,000); the AArch64 virtio-console file missing its last line.
 - **TEST-7** correctness, S. Test timing that stands in for durations: `cwdtest --held`'s 200,000-yield bound, remaining `thrtest`/`cwdtest` waits.
 - **TEST-8** correctness, S. `net-bench`: a loopback TCP flow's 200 ms RTO with no drop, and an earlier test's connection still retransmitting during it.
-- **TEST-9** nice-to-have, M. Fuzzing for PCI configuration, ACPI tables, VFS paths and the NIC descriptor/tap/worker paths; property-based tests.
+- **TEST-9** nice-to-have, M. Fuzzing for PCI configuration, ACPI tables, VFS paths and the NIC descriptor/tap/worker paths; property-based tests. Random Linux calls since 2026-12-27: `lxfuzz` and `tools/call-fuzz-probe.py`, run by hand; what is missing there is a guide by coverage, and a run in CI.
 - **TEST-10** nice-to-have, M. Fault injection: CPU starvation, device-reset faults, VM-exit storms; injection in interrupt context.
 - **TEST-11** nice-to-have, S. CI boots 2 and 4 CPUs only; one firmware build; no documented minimum EDK2/AAVMF; PSCI variations untested.
 - **TEST-12** nice-to-have, L. A physical hardware matrix (AMD, Intel, Apple Silicon).
@@ -511,6 +512,7 @@ Open lines (struck lines are not counted):
 - ~~**VFS-20** correctness, S. A directory on a `ramfs` (`/tmp`, the live system) that a program changed while it listed it was told with holes: each entry removed hid one of those not told yet. `rm -r` removed a buffer of names, missed as many and ended with "Directory not empty", from some 60 files on.~~ Found and fixed 2026-12-26 ([report](audit/2026-12-26-tmp-listing-report.md)).
 - ~~**VFS-21** correctness, S. A rename, or a `mkdir`, whose look at the new name failed for another reason than that nothing is there (no memory, a read error) went on as if nothing were: a file system was told that nothing is replaced, and `RENAME_NOREPLACE` was not asked.~~ Found 2026-12-26 by `test_overlay`, where a directory took a full one's place, and fixed by the `overlay-mounts` unit: the call says the error.
 - ~~**VFS-22** security, S. `chown` with neither an owner nor a group (`-1, -1`) was anybody's on any file, and took its set-id bits off: a user could make a root program lose them, though not gain anything.~~ Found 2026-12-27 in review and fixed by the `overlay-mounts` unit: only the owner and root may, as on Linux.
+- ~~**VFS-23** security, S. A write-back went over every page that a file's length has room for: one page in a file of 2^40 bytes kept a processor, and the file, for the better part of a minute.~~ Found by random calls and fixed 2026-12-27 ([report](audit/2026-12-27-call-fuzz-report.md)).
 
 ## Virtualisation
 

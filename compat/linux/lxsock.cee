@@ -1430,7 +1430,7 @@ unsafe fn recvmsg(a: *mut syscall_args) -> i64 {
     let un = isUnix(s);
     let want = if (total < cap) total else cap;
     let discard = isStream(s) && (flags & LX_MSG_TRUNC) != 0;
-    if (!un) {
+    if (!un || n != 0) { // no receive makes the room for handles their number
         hs.nr = 0;
     }
     var came = [0u64; 9]; // a struct net_info

@@ -951,7 +951,7 @@ static void take_handles(struct umsg *m, struct unix_handles *h, unsigned room, 
 }
 
 static int64_t stream_recv(struct socket *s, void *buf, size_t len, struct unix_handles *h, unsigned *flags,
-                           unsigned how)
+                           unsigned how, unsigned room)
 {
     struct unix_sock *u = s->un;
     struct unix_conn *c = u->conn;
@@ -961,9 +961,6 @@ static int64_t stream_recv(struct socket *s, void *buf, size_t len, struct unix_
     bool nonblock = (how & KSOCK_DONTWAIT) || io_nonblocking(s->nonblock);
     uint64_t until = sock_deadline(s, false);
     struct unix_handles dropped = { .nr = 0 };
-    unsigned room = h ? h->nr : 0;
-    if (h)
-        h->nr = 0;
     for (;;) {
         arch_irq_state_t st = spin_lock_irqsave(&c->lock);
         if (!list_empty(&q->msgs) && !(s->shut & 1)) {
@@ -1021,7 +1018,7 @@ static int64_t stream_recv(struct socket *s, void *buf, size_t len, struct unix_
 
 /* The next message, whole: a datagram socket's, or one of a SOCK_SEQPACKET connection. */
 static int64_t message_recv(struct socket *s, void *buf, size_t len, struct unix_addr *from, struct unix_handles *h,
-                            unsigned *flags, unsigned how)
+                            unsigned *flags, unsigned how, unsigned room)
 {
     struct unix_sock *u = s->un;
     struct unix_conn *c = u->conn;
@@ -1031,9 +1028,6 @@ static int64_t message_recv(struct socket *s, void *buf, size_t len, struct unix
     spinlock_t *lock = c ? &c->lock : &u->qlock;
     bool nonblock = (how & KSOCK_DONTWAIT) || io_nonblocking(s->nonblock);
     uint64_t until = sock_deadline(s, false);
-    unsigned room = h ? h->nr : 0;
-    if (h)
-        h->nr = 0;
     for (;;) {
         arch_irq_state_t st = spin_lock_irqsave(lock);
         if (!list_empty(&q->msgs) && !(s->shut & 1)) {
@@ -1083,10 +1077,14 @@ int64_t unix_recv(struct socket *s, void *buf, size_t len, struct unix_addr *fro
     int64_t rc;
     if (from)
         memset(from, 0, sizeof(*from));
+    /* What was the room for handles is from here on their number, whatever is refused. */
+    unsigned room = h ? h->nr : 0;
+    if (h)
+        h->nr = 0;
     if (s->type == COSMO_SOCK_STREAM)
-        rc = stream_recv(s, buf, len, h, &f, how);
+        rc = stream_recv(s, buf, len, h, &f, how, room);
     else
-        rc = message_recv(s, buf, len, from, h, &f, how);
+        rc = message_recv(s, buf, len, from, h, &f, how, room);
     if (from && rc >= 0 && connects(s))
         *from = s->un->peer_name;
     if (flags)

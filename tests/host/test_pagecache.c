@@ -809,12 +809,72 @@ static void test_evict_cost(void)
     host_arena_destroy();
 }
 
+static uint64_t g_wrote[512];
+static unsigned g_nwrote;
+
+static int ordered_pages(struct vnode *vn, uint64_t index, void *const *pages, unsigned n, unsigned *done)
+{
+    (void)vn;
+    (void)pages;
+    for (unsigned i = 0; i < n; i++)
+        g_wrote[g_nwrote++ % 512] = index + i;
+    *done = n;
+    return 0;
+}
+
+static int ordered_page(struct vnode *vn, uint64_t index, const void *buf)
+{
+    (void)buf;
+    unsigned done;
+    return ordered_pages(vn, index, NULL, 1, &done);
+}
+
+/* A file that is nearly all hole, 64 TiB long: what is dirty is written in order, and the hole costs nothing. It cost a
+ * step for each of its pages, with the file locked, and any program could make one. */
+static void test_sparse_sync(void)
+{
+    static const struct vnode_ops ops = { .readpage = fake_readpage, .writepage = ordered_page, .writepages = ordered_pages };
+    static const uint64_t last = (1ull << 34) - 1;
+    struct vnode *vn = &g_vn[1];
+    g_faults = false;
+    host_arena_init((size_t)1024 * PAGE_SIZE);
+    pagecache_set_limit(0);
+    setup();
+    vn->ops = &ops;
+    vn->size = 0;
+    unsigned n = 0;
+    uint64_t at[256];
+    for (unsigned i = 0; i < 100; i++) {
+        /* Alone, in pairs, and one that ends where the table is walked again. */
+        uint64_t index = i < 5 ? i : i < 50 ? (uint64_t)i * i * 7919 + i % 3 * 32 : last - (99 - i) * (uint64_t)(i * 65537 + 33);
+        for (unsigned k = 0; k <= i % 2 && index + k <= last; k++)
+            if (n == 0 || index + k > at[n - 1])
+                at[n++] = index + k;
+    }
+    for (unsigned i = n; i-- > 0;)
+        EXPECT(pagecache_write(vn, at[i] * PAGE_SIZE, "x", 1) == 1);
+    EXPECT(vn->size == last * PAGE_SIZE + 1 && vn->pc.nr_dirty == n && n > 100);
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    g_nwrote = 0;
+    EXPECT(pagecache_sync(vn) == 0);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    EXPECT(vn->pc.nr_dirty == 0 && g_nwrote == n && b.tv_sec - a.tv_sec < 5);
+    for (unsigned i = 0; i < n; i++)
+        EXPECT(g_wrote[i] == at[i]);
+    pagecache_drop(vn, false);
+    vn->size = 0;
+    EXPECT(g_live == 0);
+    host_arena_destroy();
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "pagecache_sessions", test_pagecache_sessions },
         { "busy_victim", test_busy_victim },
         { "evict_cost", test_evict_cost },
+        { "sparse_sync", test_sparse_sync },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

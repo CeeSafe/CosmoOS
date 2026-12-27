@@ -646,6 +646,7 @@ LINUXTEST_MARKERS = [
     r"^lxmsg: marks ok$",
     r"^lxmsg: pings ok$",
     r"^lxmsg: queue ok$",
+    r"^lxmsg: room ok$",
     r"^lxmsg: share ok$",
     r"^lxmsg: ok$",
     # lxtask: a program's threads and memory by name, and /proc with many processes.
