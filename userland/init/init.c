@@ -6038,9 +6038,14 @@ static const char *const g_shell_env[] = { "PATH=/bin:/sbin:/usr/bin:/usr/sbin",
  * so a shell with job control -- BusyBox ash -- finds the terminal its own
  * from the start (roadmap M4). /etc/rc does not: what it starts in the
  * background must not hear the console hang up when rc exits. */
-static int run_and_wait(const char *what, const char *path, const char *const argv[], bool session)
+int signedfile_command(const char *argv[], const char **why);   /* userland/lib/signedfile.cee: a script's descriptor */
+static int run_and_wait(const char *what, const char *path, const char *argv[], bool session)
 {
-    pid_t pid = session ? spawnve_session(path, argv, g_shell_env, NULL, 0) : spawnve(path, argv, g_shell_env, NULL, 0);
+    const char *why;
+    const struct spawn_handle h[] = { { 0 }, { 1, 1, 0, 0 }, { 2, 2, 0, 0 }, { 9, signedfile_command(argv, &why), 0, 0 } };
+    if (why)
+        return fprintf(stderr, "init: %s does not run: %s\n", what, why), -1;
+    pid_t pid = (session ? spawnve_session : spawnve)(path, argv, g_shell_env, h, h[3].parent < 0 ? 3 : 4);
     if (pid < 0) {
         fprintf(stderr, "init: cannot start %s: %s\n", what, strerror(errno));
         return -1;
@@ -6056,7 +6061,6 @@ static int run_and_wait(const char *what, const char *path, const char *const ar
             return status;
     }
 }
-
 
 /* --- the guest syscall fuzzer (docs/verification/design.md) ----------------
  *
@@ -6889,6 +6893,8 @@ int main(int argc, char **argv)
     }
     const char *sh_argv[] = { "sh", access("/sbin/cosmo-console", R_OK) ? NULL : "/sbin/cosmo-console", NULL };
     int status = run_and_wait("the shell", sh_argv[1] ? "/bin/sh" : shell, sh_argv, true);   /* a script: ash runs it */
+    if (status < 0 && disk_root)   /* a console session that was changed: the login alone */
+        status = run_and_wait("login", "/bin/login", (const char *[]){ "login", NULL }, true);
     if (status < 0)
         return 1;
     printf("init: shell exited with status %d\n", status);

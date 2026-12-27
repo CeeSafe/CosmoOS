@@ -213,7 +213,8 @@ script and a changed program run, and `cosmo-programs signed` asks. From the nex
 package's, one that is installed then, and a dynamic one; not the others, nor what the dynamic loader maps, nor a copy
 that was changed since it ran; a program that runs cannot be written to. A signed set without a list is refused by
 `cosmo-upgrade`, and a newer one comes in, whose programs run at once. With `\cosmo.run` wiped the setting
-stays, and the program that the upgrade replaced no longer runs. `cosmo-programs any` changes nothing while nobody
+stays, and the program that the upgrade replaced no longer runs. Then `/etc/rc`, the ssh server's script and the
+console's session are changed: at the next start none of them runs, and the console asks for a login. `cosmo-programs any` changes nothing while nobody
 answers, and everything runs after a Y. At last the loader refuses a disk whose archive has no list.
 
 On the host `test_start_programs` meets every state of the firmware's variable with every wish and answer: absent, set,

@@ -288,3 +288,9 @@ answering the password and login prompts (`test-install` among them);
 `/etc/shadow`'s mode. Gap: the serial console is the same console, so
 anyone at it is at the login screen too, as on other systems; ssh is
 unchanged (key only).
+
+**U18. Where only signed programs run, no script starts the system or a service that is in no signed list.** init asks
+for `/etc/rc` and the console's session, `svc` for each definition before it uses a line of it and for the script that it
+gives a shell. What is read is the file that was looked at, by its descriptor, and not what has its name by then or at
+a later start of the service; it is held until it was read. Check: `make test-programs`, stages `signed`, `asked` and
+`alone`.

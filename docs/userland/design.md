@@ -1364,6 +1364,30 @@ kernel before it changes to the installed root, and says which were refused. `co
 the kernel the new system's before the first file changes, and keeps both, the old one as `cosmoos-before`, until
 the last has: a machine that stops half way starts with files of both.
 
+### The scripts that start the system
+
+A root session with few privileges can write to `/etc`, and init runs what is there with all of them at the next start.
+Where only signed programs run, these files must be in a signed list too (`userland/lib/signedfile.cee`):
+
+| File | Who looks | When it is in no list |
+|---|---|---|
+| `/etc/rc` | init | it does not run: no service and no network, and the console is there to repair it |
+| `/sbin/cosmo-console` | init | an installed system's console is `/bin/login` alone |
+| each `/etc/svc/NAME` | `svc`, as it reads it | that service does not start, nor what comes after it |
+| the script in a definition's `exec /bin/sh FILE` | `svc`, when the supervisor starts | the same |
+| `/etc/rc.test`, which the self-test image has | `/etc/rc` | it never runs there, signed or not |
+
+What counts is the content, not the name: a copy of a signed file is as good. So a service is switched on as before
+(`cp /usr/share/svc/crond /etc/svc/`), and the installer's `/etc/svc/dropbear` is a copy of
+`/usr/share/svc/dropbear`. A service of one's own comes in a signed package, with its definition under `/usr/share/svc`.
+
+Each is looked at and then held: until its reader is done, nobody writes to the file. Another file can still be given
+its name, so the reader gets the one that was looked at by its descriptor: the shell is told to run `/proc/self/fd/9`,
+at each start of the service. A service with a `root` of its own that runs a script needs a `/proc` in there for that,
+and the script is looked for outside. Not looked at are the
+tables of `crond`, `/etc/profile` and root's own dot files, which the login shell reads, and settings
+such as `/etc/fstab`: they name what runs or how, and what they name must be signed.
+
 ## Updating (`userland/system/cosmo-upgrade.c`; shell completeness S7)
 
 `cosmo-upgrade` moves an installed system to another release without

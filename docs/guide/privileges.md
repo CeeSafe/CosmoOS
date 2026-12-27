@@ -102,6 +102,11 @@ cosmo$ /root/mine
 on the machine, scripts started by their name and the programs of ordinary container images
 do not run. `sh FILE` still does: this checks programs, not what they read.
 
+The files that start the system are checked as well: `/etc/rc`, the services in `/etc/svc` and
+their scripts. If you have changed one of them, or added a service of your own, it no longer starts, and the
+console says so. Look for such files before you switch this on. Services you copy from
+`/usr/share/svc` are fine, and your own can come in a package that you sign.
+
 Taking it back needs somebody at the machine: `cosmo-programs any`, and at the next start press Y
 when the loader asks, within ten seconds. No program can do that for you, which is
 the point. On a machine without a screen the serial port does as well. Set a firmware password and
@@ -111,7 +116,7 @@ use Secure Boot ([Installing](installing.md), "Secure Boot") if somebody could c
 
 The console is where the machine is administered. Note that a root
 session with fewer privileges can still edit files in `/etc` that a
-later boot runs with all of them ([Known limitations](limitations.md)).
+later boot runs with all of them, unless only signed programs run.
 Power off:
 
 <!-- test: console -->

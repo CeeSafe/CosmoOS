@@ -5602,3 +5602,9 @@ See the [history index](README.md).
     (`tools/sound-writes-probe.py`).
   - Backlog TEST-47 closed.
   - Report: `docs/audit/2026-12-27-sound-writes-report.md`.
+- **The scripts that start the system** (2026-12-25, `start-scripts`):
+  - Where only signed programs run, init and `svc` ask for `/etc/rc`, the console's
+    session, each service's definition and its script: `userland/lib/signedfile.cee`.
+  - The ssh server's definition comes from the archive; a changed console session leaves the login.
+  - `make test-programs`, two stages more.
+  - Backlog SEC-1 closed. Report: `docs/audit/2026-12-25-start-scripts-report.md`.
