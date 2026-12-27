@@ -27,6 +27,35 @@ aarch64_spec_set_entry:
     ret
     .size aarch64_spec_set_entry, . - aarch64_spec_set_entry
 
+    /* void aarch64_spec_guest_left(void): what an entry from EL0 begins
+     * with (vectors.S, clear_history), for the return from a guest: its
+     * branches are in the history too, and the kernel's next indirect one
+     * has not come yet. Leaf, no stack; x0-x3 are the firmware call's. */
+    .globl aarch64_spec_guest_left
+    .type aarch64_spec_guest_left, @function
+aarch64_spec_guest_left:
+    adrp x9, aarch64_spec_entry
+    ldr w9, [x9, :lo12:aarch64_spec_entry]
+    cbz w9, 5f
+    tbnz w9, #31, 2f
+    tbnz w9, #30, 3f
+1:  b . + 4
+    subs w9, w9, #1
+    b.ne 1b
+    dsb nsh
+    b 4f
+2:  hint #22                    /* CLRBHB */
+    b 4f
+3:  mov w0, #0x3FFF             /* SMCCC_ARCH_WORKAROUND_3 */
+    movk w0, #0x8000, lsl #16
+    tbnz w9, #29, 6f
+    hvc #0
+    b 4f
+6:  smc #0
+4:  isb
+5:  ret
+    .size aarch64_spec_guest_left, . - aarch64_spec_guest_left
+
     /* void aarch64_spec_read_ids(uint64_t ids[4]) */
     .globl aarch64_spec_read_ids
     .type aarch64_spec_read_ids, @function

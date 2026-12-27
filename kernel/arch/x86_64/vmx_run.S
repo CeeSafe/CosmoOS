@@ -65,7 +65,10 @@ vmx_run:
     mov  96(%rdi), %r13
     mov 104(%rdi), %r14
     mov 112(%rdi), %r15
-    test %ebx, %ebx
+    cmpb $0, x86_spec_clear(%rip)   /* the processor's internal buffers, as on the way to user mode (spec_ops.S) */
+    je 5f
+    verw x86_spec_selector(%rip)
+5:  test %ebx, %ebx
     mov   8(%rdi), %rbx         /* guest rbx, after the test that used it */
     mov  40(%rdi), %rdi         /* guest rdi, last */
     jnz 1f
@@ -96,6 +99,7 @@ vmx_run:
     mov %rax, 120(%rdi)
     pop %rax                    /* the guest's rdi, pushed on arrival */
     mov %rax,  40(%rdi)
+    call x86_spec_refill_returns /* the guest's calls are not what this kernel's returns are guessed from */
     xor %eax, %eax              /* 0: a normal exit */
     jmp 4f
 

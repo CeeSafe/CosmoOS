@@ -1183,7 +1183,7 @@ static int el2_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     }
     bool owner = aarch64_fpu_save_current();
     aarch64_fpu_area_restore(&v->fpu);
-    int64_t rc = el2_run(v->ctx_pa);
+    aarch64_spec_guest(this_cpu()->cpu_id, v->ctx_pa); int64_t rc = el2_run(v->ctx_pa); aarch64_spec_guest_left();
     if (v->kick)
         hv_kick_left(v->kick);
     /* The host's CNTV_CTL as the switch left it, captured before

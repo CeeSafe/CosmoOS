@@ -24,16 +24,22 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Both files are the arch_hardening_report of a kernel of their own; one of
- * them comes in here under another name. */
+/* Both files are the arch_* of a kernel of their own; one of them comes in
+ * here under other names. */
 void aarch64_hardening_report(void);
+void aarch64_spec_program(void);
 #define arch_hardening_report aarch64_hardening_report
+#define arch_spec_program aarch64_spec_program
 #include "kernel/arch/aarch64/spec.c"
 #undef arch_hardening_report
+#undef arch_spec_program
 
 void x86_spec_init(void);
 void x86_spec_cpu_start(void);
 void x86_spec_run(uint32_t cpu, int32_t pid, uint64_t root);
+void x86_spec_guest(uint32_t cpu, uint64_t page);
+void x86_spec_after_guest(uint32_t cpu);
+void arch_spec_program(void);
 void arch_hardening_report(void);
 
 #define BIT(n) (1ull << (n))
@@ -62,13 +68,14 @@ struct x86_sim {
     /* what the policy must come to */
     uint64_t spec_ctrl;
     bool auto_ibrs, ibpb, clear;
+    bool flush;             /* the first cache is emptied before a guest runs */
     bool tables;            /* programs get page tables without the kernel */
     const char *open;       /* the line after "open on this processor: " */
 };
 
 static const struct x86_sim *g_x86;
 static uint64_t g_spec_ctrl, g_efer;
-static unsigned g_ibpbs, g_refills;
+static unsigned g_ibpbs, g_refills, g_flushes;
 static int g_clear, g_tables, g_starts;
 
 void x86_spec_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *w)
@@ -133,6 +140,9 @@ void hv_wrmsr(uint32_t msr, uint64_t v)
     } else if (msr == 0x49u && v == 1 && ((g_x86->leaf7_edx & BIT(26)) || (g_x86->ext8_ebx & BIT(12)))) {
         g_ibpbs++;
         return;
+    } else if (msr == 0x10Bu && v == 1 && (g_x86->leaf7_edx & BIT(28))) {
+        g_flushes++;
+        return;
     }
     fprintf(stderr, "%s: #GP: wrmsr 0x%x 0x%llx\n", g_x86->name, msr, (unsigned long long)v);
     abort();
@@ -173,11 +183,11 @@ void x86_spec_refill_returns(void)
 
 static const struct x86_sim x86_processors[] = {
     { .name = "Core i7-6700 (Skylake), microcode of 2019", .vendor = INTEL, .signature = 0x506E3, .leaf7_ebx = BIT(11),
-      .leaf7_edx = SPEC_EDX, .spec_ctrl = 2, .ibpb = true, .clear = true,
+      .leaf7_edx = SPEC_EDX | BIT(28), .spec_ctrl = 2, .ibpb = true, .clear = true, .flush = true,
       .tables = true, .open = "returns (Retbleed, SRSO), store bypass" },
     { .name = "Core i7-4770 (Haswell) as it was sold", .vendor = INTEL, .signature = 0x306C3, .leaf7_ebx = BIT(11),
       .tables = true, .open = "internal buffers (microcode without MD_CLEAR), "
-              "branches between programs (no IBPB), store bypass" },
+              "branches between programs (no IBPB), the L1 cache to guests, store bypass" },
     /* RDCL_NO, IBRS_ALL, SKIP_L1DFL_VMENTRY and MDS_NO, but TSX, whose abort reads the same buffers */
     { .name = "Xeon Gold 6230 (Cascade Lake)", .vendor = INTEL, .signature = 0x50657, .leaf7_ebx = BIT(11),
       .leaf7_edx = SPEC_EDX | ARCH_CAPS, .arch_caps = 0x2B, .spec_ctrl = 1, .ibpb = true, .clear = true,
@@ -213,7 +223,7 @@ static const struct x86_sim x86_processors[] = {
     /* a maker this file does not know gets the cautious reading */
     { .name = "an unknown maker", .vendor = "CentaurHauls", .signature = 0x006FE,
       .tables = true, .open = "internal buffers (microcode without MD_CLEAR), "
-              "branches between programs (no IBPB), store bypass" },
+              "branches between programs (no IBPB), the L1 cache to guests, store bypass" },
 };
 
 /* The plan itself, for what a debug build does not let through: it clears the
@@ -270,6 +280,44 @@ static void the_guard_boots_line_stands_alone(void)
     EXPECT(strstr(g_log, "hardening: absent") == NULL);
 }
 
+/* A guest is nobody's friend: what it teaches a CPU is forgotten before any
+ * program or other guest runs there, and what a program did before it. */
+static void a_guest_is_kept_apart(void)
+{
+    for (size_t i = 0; i < sizeof(x86_processors) / sizeof(x86_processors[0]); i++) {
+        const struct x86_sim *p = g_x86 = &x86_processors[i];
+        const unsigned one = p->ibpb;
+        x86_spec_init();
+        x86_spec_run(5, 7, 0x9000);
+        x86_spec_run(6, 7, 0x9000);
+        g_ibpbs = g_flushes = 0;
+        x86_spec_guest(5, 0x123000);
+        EXPECT(g_ibpbs == one && g_flushes == p->flush);
+        x86_spec_guest(5, 0x123000);        /* an exit that the kernel answered itself */
+        x86_spec_guest(5, 0x123000);
+        EXPECT(g_ibpbs == one && g_flushes == 3u * p->flush);
+        x86_spec_after_guest(5);               /* back to the program that runs it */
+        EXPECT(g_ibpbs == 2 * one);
+        x86_spec_after_guest(5);               /* a call that ran no guest */
+        x86_spec_run(5, 7, 0x9000);
+        EXPECT(g_ibpbs == 2 * one);
+        x86_spec_guest(5, 0x123000);
+        x86_spec_guest(5, 0x456000);        /* another guest */
+        EXPECT(g_ibpbs == 4 * one);
+        x86_spec_run(5, 8, 0xA000);         /* another program, while the guest's waits */
+        x86_spec_run(5, 7, 0x9000);
+        EXPECT(g_ibpbs == 6 * one);
+        x86_spec_guest(5, 0x456000);
+        x86_spec_run(5, 7, 0x9000);         /* the same program's other thread */
+        EXPECT(g_ibpbs == 8 * one);
+        x86_spec_after_guest(5);
+        x86_spec_run(6, 7, 0x9000);         /* on another CPU */
+        x86_spec_guest(6, 0x456000);
+        x86_spec_after_guest(6);
+        EXPECT(g_ibpbs == 10 * one && g_flushes == 7u * p->flush);
+    }
+}
+
 /* Whatever a processor or a hypervisor announces, in any combination, no
  * register or bit is touched that was not announced (hv_wrmsr aborts), and
  * nothing that could be done is left undone without being named. */
@@ -296,6 +344,8 @@ static void no_combination_of_announcements_faults_or_hides(void)
         x86_spec_init();
         x86_spec_cpu_start();
         x86_spec_run(n % 64, (int)n, x & 0xFFFFFFF000);
+        x86_spec_guest(n % 64, x & 0xFFFFFFF000);
+        x86_spec_after_guest(n % 64);
 
         struct x86_spec_plan p = plan_of(&s);
         EXPECT(!(p.ibpb && p.open_programs));
@@ -306,6 +356,7 @@ static void no_combination_of_announcements_faults_or_hides(void)
             atom = m == 0x1C || m == 0x26 || m == 0x27 || m == 0x35 || m == 0x36;
         if ((n & 1) && !atom) {
             EXPECT(p.own_tables == !(s.arch_caps & 1));
+            EXPECT((s.arch_caps & (BIT(0) | BIT(3))) != 0 || p.flush_l1 != p.open_guests);
             EXPECT((s.arch_caps & BIT(5)) || p.clear_buffers || p.open_buffers);
         }
     }
@@ -431,6 +482,14 @@ static void a_machine_that_mixes_cores_serves_the_neediest(void)
     EXPECT(g_calls[0] == 3);
     aarch64_spec_run(1, 3, 0x3000);         /* on another CPU, which last ran something else */
     EXPECT(g_calls[0] == 4);
+    aarch64_spec_guest(1, 0x7000);          /* a guest */
+    aarch64_spec_guest(1, 0x7000);
+    EXPECT(g_calls[0] == 5);
+    aarch64_spec_after_guest(1);
+    aarch64_spec_after_guest(1);
+    EXPECT(g_calls[0] == 6);
+    aarch64_spec_run(1, 3, 0x3000);
+    EXPECT(g_calls[0] == 6);
     g_ids[0] = 0x410FD034;                  /* and another A53 does not take it back */
     aarch64_spec_cpu_start();
     EXPECT(g_entry == 8);
@@ -450,6 +509,7 @@ static void firmware_that_does_not_know_the_calls_is_not_given_them(void)
 static const struct host_test tests[] = {
     { "spec every x86 processor gets what it offers and no more", every_x86_processor_gets_what_it_offers_and_no_more },
     { "spec the guard boots line stands alone", the_guard_boots_line_stands_alone },
+    { "spec a guest is kept apart", a_guest_is_kept_apart },
     { "spec no combination of announcements faults or hides", no_combination_of_announcements_faults_or_hides },
     { "spec every arm core gets what it needs", every_arm_core_gets_what_it_needs },
     { "spec a machine that mixes cores serves the neediest", a_machine_that_mixes_cores_serves_the_neediest },

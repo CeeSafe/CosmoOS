@@ -57,7 +57,10 @@ svm_run:
     mov 0x60(%r14), %r14
 
     vmload %rax
-    vmrun %rax
+    cmpb $0, x86_spec_clear(%rip)   /* the processor's internal buffers, as on the way to user mode (spec_ops.S) */
+    je 1f
+    verw x86_spec_selector(%rip)
+1:  vmrun %rax
     vmsave %rax                 /* guest FS/GS/TR/LDTR bases and MSRs into its VMCB */
 
     /* rax = VMCB pa, rsp = host stack; everything else is the guest's. */
@@ -82,6 +85,7 @@ svm_run:
     pop %r14                    /* gprs (unused now) */
     pop %rax                    /* host VMCB pa */
     vmload %rax
+    call x86_spec_refill_returns   /* the guest's calls are not what this kernel's returns are guessed from */
     cli                         /* the caller restores its interrupt state */
     stgi
 
