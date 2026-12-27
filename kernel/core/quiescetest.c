@@ -1198,14 +1198,16 @@ struct timer_probe {
     volatile unsigned done;
     unsigned hold_ms;
     uint64_t arm_delay_ns;
-    unsigned fires;
-    unsigned bad;
+    unsigned fires, bad;
     bool rearm;
-    bool take_callback_lock;
-    volatile unsigned stop;
-    volatile unsigned arm_go;
+    bool take_callback_lock, until_awaited;   /* held until a cancel waits, for a host that keeps its CPU */
+    volatile unsigned stop, arm_go;
 };
 
+#if !CONFIG_DEBUG   /* the test is built, never run */
+#define timer_test_cancel_spins() 1u
+#define timer_test_reset_cancel_spins() ((void)0)
+#endif
 static void timer_probe_fn(struct timer *t, void *arg)
 {
     struct timer_probe *p = arg;
@@ -1220,14 +1222,13 @@ static void timer_probe_fn(struct timer *t, void *arg)
         spin_unlock_irqrestore(&p->callback_lock, s);
     }
     uint64_t end = clock_now_ns() + MS(p->hold_ms);
-    while (clock_now_ns() < end)
+    while (clock_now_ns() < end || (p->until_awaited && timer_test_cancel_spins() == 0 && clock_now_ns() < end + MS(400)))
         arch_cpu_relax();
     if (p->rearm && !__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE))
         timer_start(&p->t, MS(1));
     __atomic_store_n(&p->done, 1u, __ATOMIC_RELEASE);
 }
 
-/* Arms the probe's timer on the CPU this thread is pinned to. */
 static void timer_arm_main(void *arg)
 {
     struct timer_probe *p = arg;
@@ -1283,22 +1284,21 @@ static bool selftest_timer_cancel_sync_pinned(const char **reason)
     }
 
     /* 2. Running on another CPU: the wait spans the callback. */
-    p->take_callback_lock = true;
+    p->take_callback_lock = p->until_awaited = true;
+    timer_test_reset_cancel_spins();
     struct thread *t = thread_create_on(timer_arm_main, p, "qtimer", SCHED_PRIO_DEFAULT, CPUMASK_OF(cpu));
     CHECK(t != NULL);
     thread_join(t);
     CHECK(wait_flag(&p->entered, 1000));
     bool was_pending = timer_cancel_sync(&p->t);
-    /* From the callback's own entry stamp, as irq-sync: a host holding
-     * this vCPU between `entered` and the cancel lengthens the span, never
-     * shortens it (docs/testing/flakes.md). */
+    /* From the callback's own entry stamp, as irq-sync: a host that holds this vCPU lengthens it (docs/testing/flakes.md). */
     uint64_t sync_ns = clock_since_ns(p->entered_ns);   /* two CPUs' clocks, as irq-sync: relies on the monotonic clock agreeing across CPUs */
     CHECK(!was_pending);
     CHECK(__atomic_load_n(&p->done, __ATOMIC_ACQUIRE) == 1);
     CHECK(sync_ns >= MS(10));
     quiesce_get_stats(&after);
-    CHECK(after.timer_sync_waits == before.timer_sync_waits + 1);
-
+    CHECK(after.timer_sync_waits > before.timer_sync_waits);   /* every CPU's: another timer's may count too */
+    p->until_awaited = false;
 #if CONFIG_LOCKDEP
     /* Hold the callback lock while a second callback starts and blocks on
      * it. The synchronous cancel must report and return rather than wait

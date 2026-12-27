@@ -13,6 +13,9 @@ This probe builds a temporary clone, inserts a 15 ms spin at exactly that
 point in both tests, and boots to a panic that carries both results:
   python3 tools/sync-lower-bound-probe.py --arch x86_64 --old   # must FAIL both, on `sync_ns >= MS(10)`
   python3 tools/sync-lower-bound-probe.py --arch x86_64         # must PASS both
+  python3 tools/sync-lower-bound-probe.py --arch x86_64 --delay-ms 40             # must PASS both
+  python3 tools/sync-lower-bound-probe.py --arch x86_64 --delay-ms 40 --no-hold   # timer-cancel-sync must FAIL: the
+                                       # callback doesn't wait for the cancel, which finds it over and counts no wait
 AArch64 is the same with --arch aarch64. Four CPUs; never edits the
 working tree; logs under out/sync-lower-bound-<arch>-{old,fixed}/.
 """
@@ -32,9 +35,9 @@ def replace_once(source, before, after):
     return source.replace(before, after)
 
 
-DELAY = '''        {   /* SYNCPROBE: the host holds this vCPU for 15 of the callback's 20 ms */
+DELAY = '''        {   /* SYNCPROBE: the host holds this vCPU for DELAY_MS, 15 of the callback's 20 ms by default */
             uint64_t probe_t = clock_now_ns();
-            while (clock_since_ns(probe_t) < MS(15))
+            while (clock_since_ns(probe_t) < MS(DELAY_MS))
                 arch_cpu_relax();
         }
 '''
@@ -44,13 +47,19 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--arch', choices=['x86_64', 'aarch64'], default='x86_64')
     ap.add_argument('--old', action='store_true', help='time from the point this thread reaches, as before the fix')
+    ap.add_argument('--delay-ms', type=int, default=15, help='how long the host holds the CPU of the thread that cancels')
+    ap.add_argument('--no-hold', action='store_true', help="the callback ends after its 20 ms, as before TEST-41's fix")
     args = ap.parse_args()
     root = Path(__file__).resolve().parents[1]
-    tag = 'sync-lower-bound-' + args.arch + ('-old' if args.old else '-fixed')
+    tag = 'sync-lower-bound-' + args.arch + ('-old' if args.old else '-no-hold' if args.no_hold else '-fixed')
     out = root / 'out' / tag
     shutil.rmtree(out, ignore_errors=True)   # a previous run's dependency files name a temporary clone that is gone
     out.mkdir(parents=True, exist_ok=True)
     src = (root / 'kernel/core/quiescetest.c').read_text()
+    if args.no_hold:
+        src = replace_once(src, 'p->take_callback_lock = p->until_awaited = true;', 'p->take_callback_lock = true;')
+    global DELAY
+    DELAY = DELAY.replace('DELAY_MS', str(args.delay_ms))
 
     # irq-sync: the delay goes between wait_flag(&entered) and the sync.
     irq_anchor = '''        CHECK(wait_flag(&p->entered, 1000));
@@ -66,8 +75,8 @@ def main():
 '''
     src = replace_once(src, irq_anchor, irq_old if args.old else irq_fixed)
     if args.old:
-        src = replace_once(src, '        uint64_t sync_ns = clock_since_ns(p->entered_ns);\n        CHECK(__atomic_load_n(&p->done, __ATOMIC_ACQUIRE) == 1);   /* returned only after the handler */',
-                           '        uint64_t sync_ns = clock_since_ns(probe_t0);\n        CHECK(__atomic_load_n(&p->done, __ATOMIC_ACQUIRE) == 1);   /* returned only after the handler */')
+        src = replace_once(src, '\n        uint64_t sync_ns = clock_since_ns(p->entered_ns);',
+                           '\n        uint64_t sync_ns = clock_since_ns(probe_t0);')
 
     # timer-cancel-sync, step 2: the same point.
     timer_anchor = '''    CHECK(wait_flag(&p->entered, 1000));
@@ -83,8 +92,8 @@ def main():
 '''
     src = replace_once(src, timer_anchor, timer_old if args.old else timer_fixed)
     if args.old:
-        src = replace_once(src, '    uint64_t sync_ns = clock_since_ns(p->entered_ns);\n    CHECK(!was_pending);',
-                           '    uint64_t sync_ns = clock_since_ns(probe_t0);\n    CHECK(!was_pending);')
+        src = replace_once(src, '\n    uint64_t sync_ns = clock_since_ns(p->entered_ns);',
+                           '\n    uint64_t sync_ns = clock_since_ns(probe_t0);')
 
     # Carry both verdicts out in one panic line, right after the second test.
     src = replace_once(src, '''bool selftest_irq_sync(const char **reason)
@@ -131,6 +140,9 @@ bool selftest_irq_sync(const char **reason)
         if args.old:
             outcome = (r'irq-sync=0 timer-cancel-sync=0 irq-reason=check failed: sync_ns >= MS\(10\) at line \d+ '
                        r'timer-reason=check failed: sync_ns >= MS\(10\) at line \d+')
+        elif args.no_hold:
+            outcome = (r'irq-sync=1 timer-cancel-sync=0 irq-reason= timer-reason=check failed: '
+                       r'after\.timer_sync_waits > before\.timer_sync_waits at line \d+')
         else:
             outcome = r'irq-sync=1 timer-cancel-sync=1 irq-reason= timer-reason='
         harness.PANIC_REQUIRED_MARKERS = [r'^KERNEL PANIC: SYNCPROBE: ' + outcome + '$']

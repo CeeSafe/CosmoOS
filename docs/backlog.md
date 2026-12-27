@@ -463,6 +463,8 @@ Open lines (struck lines are not counted):
 - ~~**TEST-38** correctness, S. `cosmofs-replay` and three more self-tests compare the number of vnodes with an earlier one, and a disk's node in `/dev` comes and goes a moment after the disk: on a busy host the count could be one off (seen once, 2026-12-26).~~ Fixed 2026-12-26: they wait for the nodes first ([report](audit/2026-12-26-vnode-count-report.md)).
 - ~~**TEST-39** correctness, S. `init`'s test of a refused non-blocking connection wants the second `connect` to tell the first one's end, also when the first call has told it (seen once, 2026-12-26).~~ Fixed 2026-12-26: it takes both answers ([report](audit/2026-12-24-usb-mouse-report.md)).
 - ~~**TEST-40** correctness, S. `lockup-hard` fails when the host keeps a virtual CPU waiting for 5 ms at the wrong moment (Hyper-V, 2026-12-26).~~ Fixed 2026-12-26 (docs/audit/2026-12-26-review-kernel-report.md).
+- ~~**TEST-41** correctness, S. `timer-cancel-sync` fails when the host keeps the cancelling CPU waiting for as long as the callback runs, 20 ms (seen once, 2026-12-27).~~ Fixed 2026-12-27: the callback holds on until the cancel waits for it ([report](audit/2026-12-27-timer-sync-wait-report.md)).
+- ~~**TEST-42** correctness, S. `waitqueue` gave its two waiters 5 ms to start and to wait: on a busy host it failed, and the kernel stopped, since the waiters went on with a queue that was gone (seen once, 2026-12-27).~~ Fixed 2026-12-27: it looks at their state ([report](audit/2026-12-27-timer-sync-wait-report.md)).
 
 ## Commands
 

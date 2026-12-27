@@ -5437,3 +5437,9 @@ See the [history index](README.md).
     kernel: `sched_wake` asserted that the thread was on a processor's queue.
   - `sched-wake-unstarted`, `tools/unstarted-wake-probe.py`.
   - Backlog SMP-11. Report: `docs/audit/2026-12-27-unstarted-wake-report.md`.
+- **Two tests that a busy host failed** (2026-12-27, `timer-sync-wait`):
+  - The self-test `timer-cancel-sync` failed when the host held the cancelling CPU for the 20 ms
+    that the callback runs. The callback holds on until the cancel waits.
+  - `waitqueue` gave its waiters 5 ms to wait. It looks at their state now.
+  - `tools/sync-lower-bound-probe.py --delay-ms 40`, and `--no-hold`; `tools/late-waiter-probe.py`.
+  - Backlog TEST-41 and TEST-42. Report: `docs/audit/2026-12-27-timer-sync-wait-report.md`.
