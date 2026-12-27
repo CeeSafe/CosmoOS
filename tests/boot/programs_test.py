@@ -10,9 +10,11 @@ One disk and one variable store for every boot, as one machine has.
   signed    from this start the system's programs run, and the package's, and one that is installed now; the others do
             not, nor does a library that was changed, and a file that was changed is not let in because it was good
             before. What runs cannot be changed. An older system, which would run anything, is refused by the upgrader,
-            and a newer one is brought in, whose programs run at once;
+            and a newer one is brought in, whose programs run at once. The services run, but the one of somebody's own;
   asked     \\cosmo.run is gone from the ESP: the firmware has kept the setting. The newer system's programs run, and
             the one before's no longer do. Now `any` is asked for;
+  scripts   before that start somebody changed the scripts that start the system: none of them runs, and the console
+            still asks who is there;
   alone     nobody answers the loader's question: the setting stays;
   agreed    somebody presses Y: everything runs again;
   older     asked for once more, with a system on the disk from before there was the setting: the loader refuses it.
@@ -171,6 +173,8 @@ def main():
         b.run("mkdir /root/turned /root/copy && cp /bin/true /root/turned/ && /root/turned/true")
         runs(b, "a program that was changed", "echo more >> /root/turned/true && /root/turned/true && echo turned", r"^turned\r?$")
         own(b)
+        b.run("printf 'exec /bin/sh /root/script\\nrestart never\\n' > /etc/svc/mine")
+        need(b.status("svc start mine", "svc"), r"^svc=0\r?$", "a service of one's own")
         need(b.run("cosmo-programs"), r"^any\r?$", "what may run")
         need(b.status("cosmo-programs signed", "on"), r"^on=0\r?$", "asking for the setting")
         setting(b, "any")
@@ -182,10 +186,22 @@ def main():
         does_not(b, "a script", "/root/script", not_listed.format("/root/script"))
         runs(b, "a package's program", "fortune", r"\S")
 
+    def services(b, run):
+        """The ssh server's service, which is a copy of a signed one, and somebody's own."""
+        out = b.run("svc status")
+        need(out, rf"^dropbear +{'running' if run else 'stopped'}", "the ssh server")
+        return out
+
     def signed(b):
         need(b.text(), r"^programs: from now on this machine runs only signed ones\r?$", "the firmware keeps it")
         need(b.text(), r"programs: only signed ones run: \d+ files of the system are known", "the kernel's word")
         strict(b)
+        services(b, True)
+        refusal = r"^svc: /etc/svc/mine: it is in no signed list\r?$"
+        need(b.text(), refusal, "somebody's own service, at the start")
+        out = b.status("svc start mine", "svc")
+        need(out, refusal, "somebody's own service")
+        need(out, r"^svc=[1-9]\d*\r?$", "somebody's own service")
         does_not(b, "a program that was changed", "/root/turned/true", not_listed.format("/root/turned/true"))
         runs(b, "a dynamic program", "busybox-dyn echo dynamic", r"^dynamic\r?$")
         does_not(b, "what the dynamic loader maps", "/lib/libc.so /root/lib/busybox-dyn echo dynamic",
@@ -221,16 +237,43 @@ def main():
         need(b.run("tail -c 5 /sbin/cosmo-programs | od -c"), r"n +e +w +e +r\r?$", "the newer program")
         runs(b, "the newer program", "cosmo-programs", r"^signed: \d+ files known, \d+ refused\r?$")
         need(b.run("ls /var/lib/programs"), r"^busybox-dyn +cosmoos +fortune +fortunes\r?$", "the lists after the upgrade")
+        # What the test image's start would run, if both of these are there.
+        need(b.status("mkdir -p /boot/tests && echo 'echo left behind' > /etc/rc.test", "test"), r"^test=0\r?$", "a test script")
 
     def asked(b):
+        if "left behind" in b.text():
+            raise Fail("/etc/rc.test ran")
+        need(b.status("rm /etc/rc.test && rmdir /boot/tests", "gone"), r"^gone=0\r?$", "without the test script")
         strict(b)
         does_not(b, "the program that the upgrade replaced", "/root/before", not_listed.format("/root/before"))
         need(b.status("cosmo-programs any", "off"), r"^off=0\r?$", "asking for any")
         need(b.run("cosmo-programs"), r"^from the next start: any, if somebody at the machine agrees\r?$", "what may run next")
+        services(b, True)
+        need(b.run("echo 'echo left behind' >> /etc/dropbear/start"), r"Text file busy\r?$", "a script that is held")
+        need(b.status("mkdir /root/good && for f in /etc/rc /etc/dropbear/start /sbin/cosmo-console; do cp $f /root/good/ && "
+                      "cp $f $f.new && sed -i '2i echo left behind' $f.new && mv $f.new $f; done", "changed"),
+             r"^changed=0\r?$", "changing the scripts")
+        # The server ends and is started again, by the script that was looked at and not by the one that has its name now.
+        log = "/var/log/svc/dropbear"
+        out = b.status(f"n=$(grep -c started, {log}); kill $(cat /run/svc/dropbear.child); for i in 1 2 3 4 5 6 7 8 9 10; do "
+                       f"sleep 1; [ $(grep -c started, {log}) -gt $n ] && break; done; [ $i -lt 10 ]", "again")
+        need(out, r"^again=0\r?$", "the ssh server's second start")
+        need(b.run(f"sleep 1; grep -c 'left behind' {log}"), r"^0\r?$", "what the second start runs")
+        services(b, True)
 
     def alone(b):
         need(b.text(), r"agree: no answer\r?$", "the question")
+        need(b.text(), r"^init: /etc/rc does not run: it is in no signed list\r?$", "the start's script")
+        need(b.text(), r"^init: the shell does not run: it is in no signed list\r?$", "the console's script")
+        need(b.text(), r"login: root\r?$", "the console's login")
         strict(b)
+        b.run("mkdir -p /run/svc; svc start dropbear")
+        need(b.run("tail -n 1 /var/log/svc/dropbear"),
+             r"^svc: dropbear: not started: /etc/dropbear/start: it is in no signed list\r?$", "the ssh server's script")
+        if "left behind" in b.text():
+            raise Fail("a script that was changed ran")
+        need(b.status("cp /root/good/rc /etc/rc && cp /root/good/start /etc/dropbear/start && "
+                      "cp /root/good/cosmo-console /sbin/cosmo-console", "back"), r"^back=0\r?$", "the scripts, as they were")
 
     def agreed(b):
         need(b.text(), r"^programs: any may run on this machine again\r?$", "the firmware forgets it")
