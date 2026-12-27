@@ -116,14 +116,14 @@ extern "C" {
     fn tcp_get_stats(out: *mut tcp_stats);
     fn tcp_state_of(pcb: *mut tcp_pcb) -> u32;
     fn tcp_accept_ready(pcb: *mut tcp_pcb) -> bool;
-    fn tcp_path_mss(family: u16, remote: *netaddr) -> u16;
+    fn tcp_path_mss(net: u32, family: u16, remote: *netaddr) -> u16;
     fn ipv4_get_stats(out: *mut ip_stats);
     fn ipv4_output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32;
-    fn ipv4_path_mtu(dst: u32) -> u32;
+    fn ipv4_path_mtu(net: u32, dst: u32) -> u32;
     fn ipv4_pmtu_flush();
     fn icmp_send_echo(dst: u32, id: u16, seq: u16, payload: *void, len: usize) -> i32;
     fn raw_get_stats(out: *mut raw_stats);
-    fn netif_loopback() -> *mut netif;
+    fn netif_loopback(net: u32) -> *mut netif;
     fn netif_put(nif: *mut netif);
     fn netif_rx(nif: *mut netif, m: *mut mbuf);
     fn m_getcl() -> *mut mbuf;
@@ -928,7 +928,7 @@ unsafe fn reorderFilter(m: *mut mbuf, arg: *mut void) -> bool {
 @export("selftest_net_tcp_reorder")
 unsafe fn tcpReorder(reason: *mut *CChar) -> bool {
     let t0 = tcpNow();
-    let lo = netif_loopback();
+    let lo = netif_loopback(0);
     if (lo.isNull()) {
         return failed(reason, "check failed: net-tcp-reorder: the loopback interface\0");
     }
@@ -1251,7 +1251,7 @@ unsafe fn icmpLimit(reason: *mut *CChar) -> bool {
     if (ksock_getsockname(c, naMut(mut me)) != 0) {
         return failed(reason, "check failed: net-icmp-limit: its name\0");
     }
-    if (pcbOf(c).mss != TCP_MSS_LO || ipv4_path_mtu(LOOPBACK_N) != 65535) {
+    if (pcbOf(c).mss != TCP_MSS_LO || ipv4_path_mtu(0, LOOPBACK_N) != 65535) {
         return failed(reason, "check failed: net-icmp-limit: loopback's MSS and path MTU to begin with\0");
     }
     GUARD_PORT.storeWith(6026, StoreOrdering.Relaxed);
@@ -1297,7 +1297,7 @@ unsafe fn icmpLimit(reason: *mut *CChar) -> bool {
         return failed(reason, "check failed: net-icmp-limit: the forged quote changed no connection\0");
     }
     // A forged quote poisons nothing: the cache is untouched too.
-    if (ipv4_path_mtu(LOOPBACK_N) != 65535 || i1.pmtuUpdates != i0.pmtuUpdates) {
+    if (ipv4_path_mtu(0, LOOPBACK_N) != 65535 || i1.pmtuUpdates != i0.pmtuUpdates) {
         return failed(reason, "check failed: net-icmp-limit: nor the path MTU cache\0");
     }
     requote(good, seq);
@@ -1316,14 +1316,14 @@ unsafe fn icmpLimit(reason: *mut *CChar) -> bool {
     if (t1.pmtuUpdates != t0.pmtuUpdates + 1 || i1.pmtuUpdates != i0.pmtuUpdates + 1) {
         return failed(reason, "check failed: net-icmp-limit: one update each\0");
     }
-    if (ipv4_path_mtu(LOOPBACK_N) != 1500) {
+    if (ipv4_path_mtu(0, LOOPBACK_N) != 1500) {
         return failed(reason, "check failed: net-icmp-limit: recorded once the connection confirmed it\0");
     }
     let p = pcbOf(c);
     if (p.mss != 1460 || p.pathMss != 1460) {
         return failed(reason, "check failed: net-icmp-limit: the MSS is 1460\0");
     }
-    if (tcp_path_mss(AF_INET, serverAddr(srv)) != 1460) {
+    if (tcp_path_mss(0, AF_INET, serverAddr(srv)) != 1460) {
         return failed(reason, "check failed: net-icmp-limit: new connections start there\0");
     }
     nettest_loopback_set_filter(noFilter(), 0 as *mut void);
@@ -1336,7 +1336,7 @@ unsafe fn icmpLimit(reason: *mut *CChar) -> bool {
         return failed(reason, "check failed: net-icmp-limit: and acknowledged\0");
     }
     ipv4_pmtu_flush();
-    if (tcp_path_mss(AF_INET, serverAddr(srv)) != TCP_MSS_LO) {
+    if (tcp_path_mss(0, AF_INET, serverAddr(srv)) != TCP_MSS_LO) {
         return failed(reason, "check failed: net-icmp-limit: the flush restores loopback's MSS\0");
     }
     nettest_ksock_put(c);

@@ -76,7 +76,7 @@ struct net_use {
     uint8_t dual, addr, port;
     uint8_t tos, tclass, pmtu, pmtu6;   /* what its packets carry: IP_TOS and IPV6_TCLASS, how a large one is treated, */
     uint32_t group;                     /* IP_MULTICAST_IF: where from, to a group, what is bound to no address; 0 for the way's */
-    uint32_t ttl, hops, wants; /* and 1 + IP_TTL and IPV6_UNICAST_HOPS, 0 for the default; what its program asked to be told (netinfo.cee) */
+    uint32_t ttl, hops, wants, net; /* and 1 + IP_TTL and IPV6_UNICAST_HOPS, 0 for the default; what its program asked to be told (netinfo.cee); its network (netns.cee) */
 };
 /* Those four options; -ENOPROTOOPT for another, -EINVAL for a value out of range. And the marks onto a packet. */
 int net_use_setopt(struct net_use *use, int level, int opt, int64_t value);
@@ -84,7 +84,7 @@ int64_t net_use_getopt(const struct net_use *use, int level, int opt);
 void net_use_mark(const struct net_use *use, struct mbuf *m, bool v6);
 uint32_t net_use_group(const struct net_use *use, uint32_t dst);   /* that `group` if `dst` is one, else 0 */
 /* May one port not be held at both addresses at once? `share` false: `want` would
- * share it with nobody; `want_use` NULL: nor is it a socket's. */
+ * share it with nobody; `want_use` NULL: nor is it a socket's, and the port is of the machine's own network. */
 bool net_use_conflict(const struct netaddr *held, const struct net_use *held_use, const struct netaddr *want,
                       const struct net_use *want_use, bool share);
 /* How well a socket at `held` fits what arrives for `dst`: 0 not at all, 1 dual, 2 the wildcard, 3 the address. */

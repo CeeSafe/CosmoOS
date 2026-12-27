@@ -84,7 +84,7 @@ extern "C" {
     fn faultinject_clear(kind: u32);
     fn faultinject_stats(kind: u32, out: *mut fi_stats);
     fn socket_count() -> u32;
-    fn netif_default() -> *mut netif;
+    fn netif_default(net: u32) -> *mut netif;
     fn netif_put(nif: *mut netif);
     fn netif_rx(nif: *mut netif, m: *mut mbuf);
     fn m_getcl() -> *mut mbuf;
@@ -441,7 +441,7 @@ struct ArpPhase {
 /// Safety: thread context, the injection armed for this thread.
 unsafe fn arpPhase() -> ArpPhase {
     var r = ArpPhase { present: false, doubled: false, oneEntry: false };
-    let nif = netif_default();
+    let nif = netif_default(0);
     if (nif.isNull()) {
         return r;
     }

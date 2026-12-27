@@ -95,7 +95,7 @@ extern "C" {
     fn file_write(f: *mut file, buf: *void, len: usize) -> i64;
     fn netif_find(name: *CChar) -> *mut netif;
     fn netif_put(nif: *mut netif);
-    fn netif_owns_ipv4(addr: u32) -> bool;
+    fn netif_owns_ipv4(net: u32, addr: u32) -> bool;
     fn ipv4_get_stats(out: *mut ip_stats);
     fn nat_flush();
     fn fw_flush();
@@ -133,7 +133,7 @@ const FW_DIR_ANY: u8 = 0;
 const FW_DIR_TO_HOST: u8 = 3;
 const FW_ICMP_TYPE_ANY: u16 = 0xffff;
 const FW_RULES_PER_GUEST: u32 = 32;
-const NETCTL_VERSION: u16 = 10;
+const NETCTL_VERSION: u16 = 11;
 const NETCTL_FILTER_ADD: u16 = 3;
 const NETCTL_FILTER_DEL: u16 = 4;
 const NETCTL_FILTER_POLICY: u16 = 5;
@@ -581,7 +581,7 @@ unsafe fn inputBody(reason: *mut *CChar) -> bool {
     // A datagram to the host's *uplink* address is not this tap's to deliver: the off-link invariant drops it before
     // any chain (the host chain's unit), so INPUT's default is not what closes it any more.
     let uplink = ip4(10, 0, 2, 15);
-    if (netif_owns_ipv4(uplink)) {
+    if (netif_owns_ipv4(0, uplink)) {
         base = now(Counter.InDropDefault);
         ipBase = now(Counter.RxOfflink);
         if (!sendUdp(FA, t0, am, ga, uplink, 4002, 7000) || !rises(Counter.RxOfflink, ipBase)) {

@@ -221,28 +221,64 @@ int harness_run(const struct host_test *tests, size_t count)
 }
 
 /* What udp.c, raw.c and ipv4.c ask of files that not every test of theirs has: nothing known, nothing in the way. */
-bool netif_known(uint32_t index);
-bool ipv4_goes_by(uint32_t dst, uint32_t index);
-bool ipv6_goes_by(const struct in6_addr *dst, uint32_t index);
-uint32_t ipv4_width(uint32_t dst, bool learnt);
-uint32_t ipv6_width(const struct in6_addr *dst, bool learnt);
-bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote);
-int net_via_refused(const struct net_via *via, const struct netaddr *to);
-__attribute__((weak)) bool netif_known(uint32_t index) { (void)index; return true; }
-__attribute__((weak)) bool ipv4_goes_by(uint32_t dst, uint32_t index) { (void)dst, (void)index; return true; }
-__attribute__((weak)) bool ipv6_goes_by(const struct in6_addr *dst, uint32_t index) { (void)dst, (void)index; return true; }
-__attribute__((weak)) uint32_t ipv4_width(uint32_t dst, bool learnt) { (void)dst, (void)learnt; return 1500; }
-__attribute__((weak)) uint32_t ipv6_width(const struct in6_addr *dst, bool learnt) { (void)dst, (void)learnt; return 1500; }
-__attribute__((weak)) bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote)
+bool netif_known(uint32_t net, uint32_t index);
+bool ipv4_goes_by(uint32_t net, uint32_t dst, uint32_t index);
+bool ipv6_goes_by(uint32_t net, const struct in6_addr *dst, uint32_t index);
+uint32_t ipv4_width(uint32_t net, uint32_t dst, bool learnt);
+uint32_t ipv6_width(uint32_t net, const struct in6_addr *dst, bool learnt);
+bool udp_has_socket(uint32_t net, const struct netaddr *local, const struct netaddr *remote);
+int net_via_refused(uint32_t net, const struct net_via *via, const struct netaddr *to);
+__attribute__((weak)) bool netif_known(uint32_t net, uint32_t index) { (void)net, (void)index; return true; }
+__attribute__((weak)) bool ipv4_goes_by(uint32_t net, uint32_t dst, uint32_t index) { (void)net; (void)dst, (void)index; return true; }
+__attribute__((weak)) bool ipv6_goes_by(uint32_t net, const struct in6_addr *dst, uint32_t index) { (void)net; (void)dst, (void)index; return true; }
+__attribute__((weak)) uint32_t ipv4_width(uint32_t net, uint32_t dst, bool learnt) { (void)net; (void)dst, (void)learnt; return 1500; }
+__attribute__((weak)) uint32_t ipv6_width(uint32_t net, const struct in6_addr *dst, bool learnt) { (void)net; (void)dst, (void)learnt; return 1500; }
+__attribute__((weak)) bool udp_has_socket(uint32_t net, const struct netaddr *local, const struct netaddr *remote)
 {
+    (void)net;
     (void)local, (void)remote;
     return false;
 }
-__attribute__((weak)) int net_via_refused(const struct net_via *via, const struct netaddr *to)
+__attribute__((weak)) int net_via_refused(uint32_t net, const struct net_via *via, const struct netaddr *to)
 {
+    (void)net;
     (void)via, (void)to;
     return 0;
 }
+
+/* netns.c's and netdev.c's: one network, the machine's, unless a test says another, and no interface of software. */
+struct netif;
+struct mbuf;
+uint32_t harness_net;
+uint32_t netns_here(void);
+uint32_t netns_act(uint32_t net);
+uint32_t netns_get(uint32_t net);
+void netns_put(uint32_t net);
+void netns_init(void);
+void netdev_init(void);
+void netdev_addressed(struct netif *nif);
+void netdev_facts(const struct netif *nif, uint32_t *kind, uint32_t *peer, uint32_t *there, uint32_t *master);
+void bridge_input(struct netif *nif, struct mbuf *m);
+void bridge_leave(struct netif *nif);
+__attribute__((weak)) uint32_t netns_here(void) { return harness_net; }
+__attribute__((weak)) uint32_t netns_act(uint32_t net)
+{
+    uint32_t was = harness_net;
+    harness_net = net;
+    return was;
+}
+__attribute__((weak)) uint32_t netns_get(uint32_t net) { return net; }
+__attribute__((weak)) void netns_put(uint32_t net) { (void)net; }
+__attribute__((weak)) void netns_init(void) {}
+__attribute__((weak)) void netdev_init(void) {}
+__attribute__((weak)) void netdev_addressed(struct netif *nif) { (void)nif; }
+__attribute__((weak)) void netdev_facts(const struct netif *nif, uint32_t *kind, uint32_t *peer, uint32_t *there,
+                                        uint32_t *master)
+{
+    (void)nif, (void)kind, (void)peer, (void)there, (void)master;
+}
+__attribute__((weak)) void bridge_input(struct netif *nif, struct mbuf *m) { (void)nif, (void)m; }
+__attribute__((weak)) void bridge_leave(struct netif *nif) { (void)nif; }
 
 /* rtnetlink.c's, for a test of what calls it and not of what it tells. */
 void rtnetlink_changed(void);

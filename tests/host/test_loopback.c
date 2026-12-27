@@ -11,6 +11,7 @@
 
 #include "harness.h"
 
+#include <kernel/errno.h>
 #include <kernel/kmalloc.h>
 #include <kernel/mbuf.h>
 #include <kernel/net/ether.h>
@@ -77,9 +78,12 @@ void kmem_cache_free(struct kmem_cache *c, void *p)
 /* The interface layer: registration records the interface, receive folds in the packet and frees it. */
 static struct netif *g_registered;
 static unsigned g_released, g_received;
+static bool g_refuses;
 
 int netif_register(struct netif *nif)
 {
+    if (g_refuses)
+        return -ENOSPC;
     g_registered = nif;
     return 0;
 }
@@ -117,7 +121,7 @@ static void test_digest(void)
     loopback_init();
     struct netif *lo = g_registered;
     EXPECT(lo != NULL);
-    mix(lo->name, sizeof(lo->name));
+    mix(lo->name, 8);
     mix32(lo->mtu);
     mix32(lo->flags);
     mix32(lo->caps);
@@ -159,8 +163,36 @@ static void test_digest(void)
     EXPECT(g_live == 0);
 }
 
+/* Another network's: its own memory, down, sent through the same way, and gone when that network ends. */
+int loopback_make(uint32_t net);
+static long g_kmem;
+void *kmalloc(size_t size, unsigned flags) { g_kmem++; return flags & KMEM_ZERO ? calloc(1, size) : malloc(size); }
+void kfree(void *p) { g_kmem -= p != NULL; free(p); }
+static struct netif *g_gone;
+void netif_unregister(struct netif *nif) { g_gone = nif; }
+void kobject_put(struct kobject *obj)
+{
+    struct netif *nif = container_of(obj, struct netif, obj);
+    EXPECT(nif == g_gone);
+    nif->ops->release(nif);
+}
+
+static void test_another(void)
+{
+    struct netif *first = g_registered;
+    EXPECT(loopback_make(9) == 0 && g_registered != first && g_kmem == 1);
+    struct netif *lo = g_registered;
+    EXPECT(strcmp(lo->name, "lo") == 0 && lo->net == 9 && lo->mtu == 65535 && lo->flags == (NETIF_LOOPBACK | NETIF_NOARP));
+    EXPECT(lo->ip4.addr == first->ip4.addr && lo->ops != first->ops && lo->ops->transmit == first->ops->transmit);
+    lo->ops->remove(lo);
+    EXPECT(g_gone == lo && g_kmem == 0);
+    g_refuses = true;
+    EXPECT(loopback_make(9) == -ENOSPC && g_kmem == 0);
+}
+
 static const struct host_test tests[] = {
     { "loopback digest", test_digest },
+    { "another network's", test_another },
 };
 
 int main(void)

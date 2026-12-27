@@ -34,6 +34,7 @@ extern "C" {
         tos: u8;
         rx_ns: u64;
         rxif: u32;
+        net: u32;
         src: netaddr;
         dst: netaddr;
     }
@@ -56,6 +57,7 @@ extern "C" {
         ttl: AtomicU32;
         hops: AtomicU32;
         wants: AtomicU32;
+        net: u32;
     }
     /// netinfo.cee's: what was said of a datagram that failed, and what one is to be sent with.
     struct net_info {
@@ -145,12 +147,12 @@ extern "C" {
     fn net_use_rank(held: *netaddr, how: *net_use, dst: *netaddr) -> u32;
     fn net_use_mark(u: *net_use, m: *mut mbuf, v6: bool);
     fn net_use_group(u: *net_use, dst: u32) -> u32;
-    fn ipv4_source_for(dst: u32) -> u32;
     fn net_use_hash(local: *netaddr, remote: *netaddr) -> u32;
     fn netaddr_is_unspecified(a: *netaddr) -> bool;
-    fn netif_owns_ipv4(addr: u32) -> bool;
-    fn netif_owns_ipv6(a: *in6_addr) -> bool;
-    fn ipv6_source_for(dst: *in6_addr, src: *mut in6_addr);
+    fn netif_owns_ipv4(net: u32, addr: u32) -> bool;
+    fn netif_owns_ipv6(net: u32, a: *in6_addr) -> bool;
+    fn ipv4_source_for(net: u32, dst: u32) -> u32;
+    fn ipv6_source_for(net: u32, dst: *in6_addr, src: *mut in6_addr);
     fn ipv4_output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32;
     fn ipv6_output(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, hoplimit: u8) -> i32;
     fn icmp_send_unreach(orig: *mut mbuf, iph: *ipv4_hdr, code: u8);
@@ -165,13 +167,14 @@ extern "C" {
     /// icmp6.cee: an error about a packet with its fixed header in the first mbuf, which stays the caller's.
     fn icmpv6_send_error(nif: *mut netif, orig: *mut mbuf, kind: u8, code: u8, last: u32);
     /// netif.cee: whether there is an interface of this number.
-    fn netif_known(index: u32) -> bool;
+    fn netns_here() -> u32;
+    fn netif_known(net: u32, index: u32) -> bool;
     /// ipv4.cee's and ipv6.cee's: whether what goes to `dst` leaves by that interface, or stays here; and what one
     /// packet there may carry, by the interface alone or by what has been learnt of the way too.
-    fn ipv4_goes_by(dst: u32, index: u32) -> bool;
-    fn ipv6_goes_by(dst: *in6_addr, index: u32) -> bool;
-    fn ipv4_width(dst: u32, learnt: bool) -> u32;
-    fn ipv6_width(dst: *in6_addr, learnt: bool) -> u32;
+    fn ipv4_goes_by(net: u32, dst: u32, index: u32) -> bool;
+    fn ipv6_goes_by(net: u32, dst: *in6_addr, index: u32) -> bool;
+    fn ipv4_width(net: u32, dst: u32, learnt: bool) -> u32;
+    fn ipv6_width(net: u32, dst: *in6_addr, learnt: bool) -> u32;
 }
 
 // ---- Constants (the C headers') ----
@@ -308,6 +311,7 @@ unsafe fn pcbInit(pcb: *mut udp_pcb, family: u16) -> i32 {
     p.sock = 0 as *mut socket;
     p.rx_dropped = 0;
     p.use_.uid = 0;
+    p.use_.net = netns_here();
     p.use_.dual.storeWith(0, StoreOrdering.Relaxed);
     p.use_.addr.storeWith(0, StoreOrdering.Relaxed);
     p.use_.port.storeWith(0, StoreOrdering.Relaxed);
@@ -390,7 +394,8 @@ unsafe fn bind(pcb: *mut udp_pcb, local: *netaddr) -> i32 {
     }
     let how = borrow p.use_ as *net_use;
     if (!netaddr_is_unspecified(local)) {
-        let ours = if (l.family == AF_INET) netif_owns_ipv4(l.v4) else netif_owns_ipv6(borrow l.v6 as *in6_addr);
+        let ours = if (l.family == AF_INET) netif_owns_ipv4(p.use_.net, l.v4)
+            else netif_owns_ipv6(p.use_.net, borrow l.v6 as *in6_addr);
         if (!ours) {
             return -EADDRNOTAVAIL;
         }
@@ -458,9 +463,10 @@ unsafe fn sourceOf(pcb: *udp_pcb, to: *netaddr, out: *mut netaddr) -> i32 {
         o.family = Ptr.toBorrow(to).family;
         if (o.family == AF_INET) {
             let told = net_use_group(borrow Ptr.toBorrow(pcb).use_ as *net_use, Ptr.toBorrow(to).v4);
-            o.v4 = if (told != 0) told else ipv4_source_for(Ptr.toBorrow(to).v4);
+            o.v4 = if (told != 0) told else ipv4_source_for(Ptr.toBorrow(pcb).use_.net, Ptr.toBorrow(to).v4);
         } else {
-            ipv6_source_for(borrow Ptr.toBorrow(to).v6 as *in6_addr, borrow mut o.v6 as *mut in6_addr);
+            let there = borrow Ptr.toBorrow(to).v6 as *in6_addr;
+            ipv6_source_for(Ptr.toBorrow(pcb).use_.net, there, borrow mut o.v6 as *mut in6_addr);
         }
     }
     return if (netaddr_is_unspecified(out as *netaddr)) -ENETUNREACH else 0;
@@ -540,27 +546,27 @@ unsafe fn sendTo(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr) -> i3
 /// which is the one way out there is for it.
 /// Safety: both are live.
 @export("net_via_refused")
-unsafe fn mayGo(via: *net_via, to: *netaddr) -> i32 {
+unsafe fn mayGo(net: u32, via: *net_via, to: *netaddr) -> i32 {
     let v = Ptr.toBorrow(via);
     let t = Ptr.toBorrow(to);
     let four = t.family == AF_INET;
     let src = Ptr.toBorrow(borrow v.src as *[u32; 5] as *netaddr);
-    if (v.ifindex != 0 && !netif_known(v.ifindex)) {
+    if (v.ifindex != 0 && !netif_known(net, v.ifindex)) {
         return -ENODEV;
     }
     if (src.family != 0) {
         if (src.family != t.family) {
             return -EINVAL;
         }
-        if (four && !netif_owns_ipv4(src.v4)) {
+        if (four && !netif_owns_ipv4(net, src.v4)) {
             return -ENETUNREACH;
         }
-        if (!four && !netif_owns_ipv6(borrow src.v6 as *in6_addr)) {
+        if (!four && !netif_owns_ipv6(net, borrow src.v6 as *in6_addr)) {
             return -EINVAL;
         }
     }
     let goes = v.ifindex == 0 ||
-        (if (four) ipv4_goes_by(t.v4, v.ifindex) else ipv6_goes_by(borrow t.v6 as *in6_addr, v.ifindex));
+        (if (four) ipv4_goes_by(net, t.v4, v.ifindex) else ipv6_goes_by(net, borrow t.v6 as *in6_addr, v.ifindex));
     return if (goes) 0 else -ENETUNREACH;
 }
 
@@ -583,7 +589,7 @@ unsafe fn sendVia(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr, via:
         return -EMSGSIZE;
     }
     if (!via.isNull()) {
-        let may = mayGo(via, to);
+        let may = mayGo(Ptr.toBorrow(pcb as *udp_pcb).use_.net, via, to);
         if (may != 0) {
             return may;
         }
@@ -624,7 +630,7 @@ unsafe fn sendVia(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr, via:
     if (t.family == AF_INET) {
         let told = net_use_group(borrow Ptr.toBorrow(pcb as *udp_pcb).use_ as *net_use, t.v4);
         let src = if (!netaddr_is_unspecified(local)) Ptr.toBorrow(local).v4 else if (told != 0) told
-            else ipv4_source_for(t.v4);
+            else ipv4_source_for(mb.pkt.net, t.v4);
         if (src == 0) {
             m_freem(m);
             return -ENETUNREACH;
@@ -642,7 +648,7 @@ unsafe fn sendVia(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr, via:
     var chosen: [u8; 16] = [0; 16];
     let srcAt = borrow mut chosen as *mut [u8; 16] as *mut in6_addr;
     if (netaddr_is_unspecified(local)) {
-        ipv6_source_for(borrow t.v6 as *in6_addr, srcAt);
+        ipv6_source_for(mb.pkt.net, borrow t.v6 as *in6_addr, srcAt);
     } else {
         chosen = Ptr.toBorrow(local).v6.s6_addr;
     }
@@ -681,7 +687,7 @@ unsafe fn isWildcard(pcb: *mut udp_pcb) -> bool =>
 /// SO_REUSEPORT has it each flow has its own, and otherwise the last one bound gets all. `connectedOnly` (an M_FW_QUIET datagram) admits only a pcb connected to the sender: a
 /// listener or an unconnected socket does not exist for it.
 /// Safety: `dst` and `src` point to netaddrs.
-unsafe fn lookup(dst: *netaddr, src: *netaddr, connectedOnly: bool) -> *mut udp_pcb {
+unsafe fn lookup(net: u32, dst: *netaddr, src: *netaddr, connectedOnly: bool) -> *mut udp_pcb {
     let dport = Ptr.toBorrow(dst).port;
     var best = 0 as *mut udp_pcb;
     var bestRank: u32 = 1; // a fit is more
@@ -692,7 +698,7 @@ unsafe fn lookup(dst: *netaddr, src: *netaddr, connectedOnly: bool) -> *mut udp_
         let p = Ptr.toBorrow(pcb as *udp_pcb);
         let connected = p.remote.port != 0;
         var rank: u32 = 0;
-        if (p.local.port == dport && (if (connected) netaddr_equal(borrow p.remote as *netaddr, src)
+        if (p.local.port == dport && p.use_.net == net && (if (connected) netaddr_equal(borrow p.remote as *netaddr, src)
             else !connectedOnly)) {
             rank = 2 * net_use_rank(borrow p.local as *netaddr, borrow p.use_ as *net_use, dst);
             rank += if (rank != 0 && connected) 8 else 0;
@@ -756,13 +762,21 @@ unsafe fn staysWhole(pcb: *mut udp_pcb, remote: *netaddr) -> bool {
 /// are not to be cut.
 /// Safety: `local` and `remote` point to netaddrs; `what` is live; `m` is a packet.
 @export("udp_error_notify")
-unsafe fn errorNotify(local: *netaddr, remote: *netaddr, err: i32, what: *mut net_info, m: *mbuf, at: u32) -> bool {
+unsafe fn errorNotify(
+    net: u32,
+    local: *netaddr,
+    remote: *netaddr,
+    err: i32,
+    what: *mut net_info,
+    m: *mbuf,
+    at: u32,
+) -> bool {
     copyAddr(borrow mut Ptr.toBorrowMut(what).dst as *mut [u32; 5] as *mut netaddr, remote);
     let e = faultPacket(what as *net_info, m, at); // before the lock, though few need it
     var given = false;
     var word: i32 = 0;
     let s = spin_lock_irqsave(pcbsLock());
-    let pcb = lookup(local, remote, false);
+    let pcb = lookup(net, local, remote, false);
     if (!pcb.isNull()) {
         if (asked(pcb, remote)) {
             word = 0 - truncate<i32>(Ptr.toBorrow(what as *net_info).err);
@@ -806,7 +820,7 @@ unsafe fn noted(pcb: *mut udp_pcb, to: *netaddr, rc: i32) -> i32 {
     let what = borrow mut words as *mut [u64; 9] as *mut net_info;
     let w = Ptr.toBorrowMut(what);
     w.err = truncate<u32>(EMSGSIZE);
-    w.info = if (t.family == AF_INET) ipv4_width(t.v4, learnt) else ipv6_width(borrow t.v6 as *in6_addr, learnt);
+    w.info = if (t.family == AF_INET) ipv4_width(u.net, t.v4, learnt) else ipv6_width(u.net, borrow t.v6 as *in6_addr, learnt);
     w.origin = ORIGIN_LOCAL;
     copyAddr(borrow mut w.dst as *mut [u32; 5] as *mut netaddr, to);
     let e = faultPacket(what as *net_info, 0 as *mbuf, 0);
@@ -839,9 +853,9 @@ unsafe fn recvError(pcb: *mut udp_pcb, token: *mut u64) -> *mut mbuf {
 /// datagram must name before it is believed (icmp6.cee).
 /// Safety: `local` and `remote` point to netaddrs.
 @export("udp_has_socket")
-unsafe fn hasSocket(local: *netaddr, remote: *netaddr) -> bool {
+unsafe fn hasSocket(net: u32, local: *netaddr, remote: *netaddr) -> bool {
     let s = spin_lock_irqsave(pcbsLock());
-    let found = !lookup(local, remote, false).isNull();
+    let found = !lookup(net, local, remote, false).isNull();
     spin_unlock_irqrestore(pcbsLock(), s);
     return found;
 }
@@ -923,7 +937,7 @@ unsafe fn input(nif: *mut netif, packet: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_h
     let flags = mb.flags;
     let quiet = (flags & M_FW_QUIET) != 0;
     let s = spin_lock_irqsave(pcbsLock());
-    let pcb = lookup(dst as *netaddr, src as *netaddr, quiet);
+    let pcb = lookup(mb.pkt.net, dst as *netaddr, src as *netaddr, quiet);
     var sock = 0 as *mut socket;
     if (!pcb.isNull()) {
         let p = Ptr.toBorrowMut(pcb);
@@ -1004,16 +1018,17 @@ unsafe fn getStats(out: *mut udp_stats) {
     o.quiet_dropped = QUIET_DROPPED.loadWith(LoadOrdering.Relaxed);
 }
 
-/// udp.h's udp_list: every bound pcb of `family`, chosen under the lock; writes at most `max`, returns how many.
+/// udp.h's udp_list: every bound pcb of `family` in the caller's network, chosen under the lock; writes at most `max`, returns how many.
 /// Safety: `out` has room for `max`.
 @export("udp_list")
 unsafe fn list(out: *mut udp_sock_info, max: u32, family: u16) -> u32 {
     var n: u32 = 0;
+    let net = netns_here();
     let s = spin_lock_irqsave(pcbsLock());
     var node = linkAfter(pcbs());
     while (node != pcbs()) {
         let p = Ptr.toBorrowMut(ofLink(node));
-        if (p.local.family == family) {
+        if (p.local.family == family && p.use_.net == net) {
             if (n < max) {
                 let o = Ptr.toBorrowMut(out.add(n as usize));
                 copyAddr(borrow mut o.local as *mut netaddr, borrow p.local as *netaddr);

@@ -102,8 +102,8 @@ extern "C" {
     fn udp_get_stats(out: *mut udp_stats);
     fn tcp_get_stats(out: *mut tcp_stats);
     fn tcp_send_space(pcb: *mut tcp_pcb) -> u32;
-    fn tcp_path_mss(family: u16, remote: *netaddr) -> u16;
-    fn netif_default() -> *mut netif;
+    fn tcp_path_mss(net: u32, family: u16, remote: *netaddr) -> u16;
+    fn netif_default(net: u32) -> *mut netif;
     fn netif_put(nif: *mut netif);
     fn clock_now_ns() -> u64;
     fn thread_sleep_ns(ns: u64);
@@ -1159,25 +1159,25 @@ unsafe fn tcpMss(reason: *mut *CChar) -> bool {
     // pcb->path_mss is consulted. Every mutex_lock now asserts preempt_count == 0, so the loopback handshake below
     // would panic if that rule were broken.
     var a = v4addr(LOOPBACK_N, 1);
-    if (tcp_path_mss(AF_INET, na(borrow a)) != TCP_MSS_LO) {
+    if (tcp_path_mss(0, AF_INET, na(borrow a)) != TCP_MSS_LO) {
         return failed(reason, "check failed: net-tcp-mss: loopback's is TCP_MSS_LO\0");
     }
-    let eth = netif_default();
+    let eth = netif_default(0);
     if (!eth.isNull()) {
         netif_put(eth); // see net-arp: eth0 outlives the tests
     }
     if (!eth.isNull() && Ptr.toBorrow(eth as *netif).ip4.addr != 0) {
         a.words[0] = Ptr.toBorrow(eth as *netif).ip4.addr;
-        if (tcp_path_mss(AF_INET, na(borrow a)) != TCP_MSS_LO) {
+        if (tcp_path_mss(0, AF_INET, na(borrow a)) != TCP_MSS_LO) {
             return failed(reason, "check failed: net-tcp-mss: our own address is local delivery\0");
         }
         a.words[0] = Ptr.toBorrow(eth as *netif).ip4.gateway;
-        if (tcp_path_mss(AF_INET, na(borrow a)) != TCP_MSS_V4) {
+        if (tcp_path_mss(0, AF_INET, na(borrow a)) != TCP_MSS_V4) {
             return failed(reason, "check failed: net-tcp-mss: the gateway's is TCP_MSS_V4\0");
         }
     }
     var b = v6loop(1);
-    if (tcp_path_mss(AF_INET6, na(borrow b)) != TCP_MSS_LO) {
+    if (tcp_path_mss(0, AF_INET6, na(borrow b)) != TCP_MSS_LO) {
         return failed(reason, "check failed: net-tcp-mss: ::1's is TCP_MSS_LO\0");
     }
     b.words = [0; 4];
@@ -1188,7 +1188,7 @@ unsafe fn tcpMss(reason: *mut *CChar) -> bool {
         v6[15] = 0x77;
     }
     if (eth.isNull() || !sameV6(borrow b, borrow Ptr.toBorrow(eth as *netif).ip6_ll as *in6_addr)) {
-        if (tcp_path_mss(AF_INET6, na(borrow b)) != TCP_MSS_V6) {
+        if (tcp_path_mss(0, AF_INET6, na(borrow b)) != TCP_MSS_V6) {
             return failed(reason, "check failed: net-tcp-mss: a link-local peer's is TCP_MSS_V6\0");
         }
     }

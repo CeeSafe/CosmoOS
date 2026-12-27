@@ -238,6 +238,8 @@ extern "C" {
     ) -> i64;
     /// lxcmsg.cee: a program's control messages read, and what it is told written as them.
     fn lx_via_read(control: u64, length: u64, four: bool, six: bool, asks: bool, via: *mut net_via) -> i32;
+    fn ksock_net(s: *mut socket) -> u32;
+    fn netns_act(net: u32) -> u32;
     fn lx_info_write(control: u64, room: u64, six: bool, wants: u32, what: *net_info, flags: *mut u32) -> i64;
     /// inet.cee: ::ffff:a.b.c.d.
     fn netaddr_is_mapped(a: *netaddr) -> bool;
@@ -1526,6 +1528,7 @@ unsafe fn recvmsg(a: *mut syscall_args) -> i64 {
     }
     if (n >= 0 && told) {
         // What the program asked to be told of a datagram, or of one that failed.
+        let was = netns_act(ksock_net(s));
         let used = lx_info_write(
             m.control,
             m.controllen,
@@ -1534,6 +1537,7 @@ unsafe fn recvmsg(a: *mut syscall_args) -> i64 {
             info as *net_info,
             borrow mut mflags as *mut u32,
         );
+        netns_act(was);
         controllen = if (used > 0) truncate<u64>(used) else 0;
         n = if (used < 0) used else n;
         mflags = mflags | (if ((flags & LX_MSG_ERRQUEUE) != 0) LX_MSG_ERRQUEUE else 0);

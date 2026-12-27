@@ -52,7 +52,7 @@ extern "C" {
         mask: AtomicU32;
     }
     struct netif {
-        name: [u8; 8];
+        name: [u8; 16];
         ip4: netif_ip4;
     }
     struct tap;

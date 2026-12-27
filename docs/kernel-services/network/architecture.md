@@ -25,6 +25,8 @@ IPv4, IPv6, UDP, TCP, sockets.
         arp.c         ARP table and resolution
         ether.c       frame parsing and output with address resolution
         netif.c       interfaces, the receive queue, deferred work and the network worker thread
+        netns.cee     networks of their own (netns.md)
+        netdev.cee    pairs of interfaces and bridges, which are only software
         mbuf.c        packet buffers: reference counted, chained, external clusters
         cksum.c       the Internet checksum
         inet.c        address helpers and the UAPI address conversion

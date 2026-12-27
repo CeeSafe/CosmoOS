@@ -63,8 +63,9 @@ unsigned procfs_texts_live(void);
  * 0xdad8dbd7c1a9eb00 still. And for /proc/PID/mountinfo, with a process's mounts read under its lock: it was
  * 0x8d0aa478e6cee59c. And for /proc/PID/ns, with mountinfo listed before task: without both it is
  * 0xb7b670408c428120 still. And for smaps and cgroup in a process's list: without the two it is
- * 0xa3c3e9faf4f61c5f still. */
-#define PROCFS_DIGEST 0x7cd196c95ff0cd9bull
+ * 0xa3c3e9faf4f61c5f still. And for the ns in a thread's directory, where it had none, and net/ipv4/ip_forward
+ * under /proc/sys: it was 0x7cd196c95ff0cd9b. */
+#define PROCFS_DIGEST 0x247fbb585e72fc34ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -288,13 +289,19 @@ size_t cgroup_path(uint32_t id, uint32_t root, uint8_t *out, size_t room)
     int n = ksnprintf((char *)out, room, id == root ? "/" : "/%u/%u", root, id);
     return (size_t)n < room ? (size_t)n : 0;
 }
-uint64_t nsfs_number(struct process *p, uint32_t i) { return 4026531840u + p->pid * 8u + i; }
-int nsfs_file(struct process *p, uint32_t i, struct vnode **out)
+/* A thread other than the first has namespaces that say so. */
+uint64_t nsfs_number(struct process *p, uint32_t tid, uint32_t i) { return 4026531840u + p->pid * 8u + i + (tid != (uint32_t)p->pid ? tid * 1000ull : 0); }
+int nsfs_file(struct process *p, uint32_t tid, uint32_t i, struct vnode **out)
 {
-    g_ns_file.ino = nsfs_number(p, i);
+    g_ns_file.ino = nsfs_number(p, tid, i);
     *out = &g_ns_file;
     return 0;
 }
+/* netns.c's and netdev.c's, and who may: for /proc/sys/net/ipv4/ip_forward. */
+static bool g_forwards, g_may;
+bool cred_use(uint32_t priv, const char *what, const char *on) { (void)what, (void)on; EXPECT(priv == PRIV_NET); return g_may; }
+bool netdev_forwards(void) { return g_forwards; }
+void netdev_set_forwards(bool on) { g_forwards = on; }
 struct mount *mountns_root(const struct mount_ns *ns)
 {
     (void)ns;
@@ -1294,6 +1301,37 @@ static void test_numbers(void)
     EXPECT(link->ops->follow(link, &file) == -ENOENT && link->ops->readlink(link, buf, sizeof(buf)) == -ENOENT);
     vnode_put(dir);
     vnode_put(link);
+
+    /* A thread's own, which may be others. */
+    g_procs[0]->visible = true;
+    link = at_path("40/task/69999/ns/mnt");
+    EXPECT(link != NULL && at_path("40/task/69999/ns/uts") == NULL);
+    EXPECT(link->ops->follow(link, &file) == 0 && file->ino == 4026531840u + 320 + 69999000u);
+    vnode_put(link);
+    end_world();
+}
+
+/* The one setting that can be written: who may, what it takes, and in which network. */
+static void test_settings(void)
+{
+    small_world();
+    static const char at[] = "sys/net/ipv4/ip_forward";
+    struct vnode *v = at_path(at);
+    EXPECT(v != NULL && (v->mode & 0777) == 0644);
+    vnode_put(v);
+    v = at_path("sys/kernel/osrelease");
+    EXPECT(v != NULL && (v->mode & 0777) == 0444);
+    vnode_put(v);
+    EXPECT(strcmp(text_at(at), "0\n") == 0);
+    EXPECT(write_at(at, "1\n") == -EPERM && !g_forwards);
+    g_may = true;
+    EXPECT(write_at(at, "1\n") == 2 && g_forwards && strcmp(text_at(at), "1\n") == 0);
+    EXPECT(write_at(at, "x") == -EINVAL && write_at(at, "10") == -EINVAL && g_forwards);
+    harness_net = 3;   /* a network of its own forwards nothing, and says so */
+    EXPECT(strcmp(text_at(at), "0\n") == 0 && write_at(at, "1") == -EPERM && write_at(at, "0") == 1 && g_forwards);
+    harness_net = 0;
+    EXPECT(write_at(at, "0") == 1 && !g_forwards);
+    g_may = false;
     end_world();
 }
 
@@ -1474,6 +1512,7 @@ int main(void)
         { "procfs_smaps", test_smaps },
         { "procfs_threads", test_threads },
         { "procfs_numbers", test_numbers },
+        { "procfs_settings", test_settings },
         { "procfs_names", test_names },
         { "procfs_memory", test_memory },
         { "procfs_crowd", test_crowd },

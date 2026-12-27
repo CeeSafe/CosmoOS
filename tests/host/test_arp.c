@@ -277,7 +277,7 @@ static void op_list(void)
         mix32(out[i].ip);
         mix(out[i].mac, ETH_ALEN);
         mix32(out[i].complete);
-        mix(out[i].ifname, sizeof(out[i].ifname));
+        mix(out[i].ifname, 8);
     }
 }
 

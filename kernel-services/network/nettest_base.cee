@@ -74,7 +74,7 @@ extern "C" {
     fn cksum_partial(data: *void, len: usize, sum: u32) -> u32;
     fn cksum_fold(sum: u32) -> u16;
     fn m_cksum_partial(m: *mbuf, off: u32, len: u32, sum: u32) -> u32;
-    fn netif_default() -> *mut netif;
+    fn netif_default(net: u32) -> *mut netif;
     fn netif_dump();
     fn arp_lookup(nif: *netif, ip: u32, mac: *mut u8) -> bool;
     fn arp_resolve(nif: *mut netif, ip: u32, mac: *mut u8, m: *mut mbuf) -> i32;
@@ -494,7 +494,7 @@ unsafe fn arpTest(reason: *mut *CChar) -> bool {
     var mac: [u8; 6] = [0; 6];
     let macp = borrow mut mac as *mut [u8; 6] as *mut u8;
     let ip = ipv4(10, 99, 0, 7);
-    let nif = netif_default();
+    let nif = netif_default(0);
     if (nif.isNull()) {
         var buffer: [u8; 80] = [0; 80];
         var line = TextWriter.create(mut buffer[..]);

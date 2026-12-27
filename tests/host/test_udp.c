@@ -138,28 +138,32 @@ static const struct in6_addr V6_OTHER = { { 0x20, 0x01, 0x0d, 0xb8, [15] = 5 } }
 static const struct in6_addr V6_PEER = { { 0x20, 0x01, 0x0d, 0xb8, [15] = 7 } };
 static const struct in6_addr V6_PEER2 = { { 0x20, 0x01, 0x0d, 0xb8, [15] = 8 } };
 
-bool netif_owns_ipv4(uint32_t addr)
+bool netif_owns_ipv4(uint32_t net, uint32_t addr)
 {
+    EXPECT(net == 0);
     bool owns = addr == A(10, 0, 2, 15) || addr == A(127, 0, 0, 1);
     note(1, owns);
     return owns;
 }
 
-bool netif_owns_ipv6(const struct in6_addr *a)
+bool netif_owns_ipv6(uint32_t net, const struct in6_addr *a)
 {
+    EXPECT(net == 0);
     bool owns = in6_equal(a, &V6_OURS) || in6_equal(a, &V6_LOOP);
     note(2, owns);
     return owns;
 }
 
-uint32_t ipv4_source_for(uint32_t dst)
+uint32_t ipv4_source_for(uint32_t net, uint32_t dst)
 {
+    EXPECT(net == 0);
     note(3, dst);
     return refuses(0) ? 0 : A(10, 0, 2, 15);
 }
 
-void ipv6_source_for(const struct in6_addr *dst, struct in6_addr *src)
+void ipv6_source_for(uint32_t net, const struct in6_addr *dst, struct in6_addr *src)
 {
+    EXPECT(net == 0);
     if (!g_benching)
         mix(dst, sizeof(*dst));
     note(4, 0);
@@ -233,19 +237,19 @@ void icmpv6_send_error(struct netif *nif, struct mbuf *orig, uint8_t kind, uint8
     g_unreach6++;
 }
 
-bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote);   /* udp.cee, for icmp6.cee */
+bool udp_has_socket(uint32_t net, const struct netaddr *local, const struct netaddr *remote);   /* udp.cee, for icmp6.cee */
 
 /* Two interfaces, 1 and 2; everything goes out by the first. */
-bool netif_known(uint32_t index);
-bool netif_known(uint32_t index) { return index == 1 || index == 2; }
-bool ipv4_goes_by(uint32_t dst, uint32_t index);
-bool ipv4_goes_by(uint32_t dst, uint32_t index) { (void)dst; return index == 1; }
-bool ipv6_goes_by(const struct in6_addr *dst, uint32_t index);
-bool ipv6_goes_by(const struct in6_addr *dst, uint32_t index) { (void)dst; return index == 1; }
-uint32_t ipv4_width(uint32_t dst, bool learnt);
-uint32_t ipv4_width(uint32_t dst, bool learnt) { (void)dst; return learnt ? 1400 : 1500; }
-uint32_t ipv6_width(const struct in6_addr *dst, bool learnt);
-uint32_t ipv6_width(const struct in6_addr *dst, bool learnt) { (void)dst; return learnt ? 1300 : 1500; }
+bool netif_known(uint32_t net, uint32_t index);
+bool netif_known(uint32_t net, uint32_t index) { EXPECT(net == 0); return index == 1 || index == 2; }
+bool ipv4_goes_by(uint32_t net, uint32_t dst, uint32_t index);
+bool ipv4_goes_by(uint32_t net, uint32_t dst, uint32_t index) { EXPECT(net == 0); (void)dst; return index == 1; }
+bool ipv6_goes_by(uint32_t net, const struct in6_addr *dst, uint32_t index);
+bool ipv6_goes_by(uint32_t net, const struct in6_addr *dst, uint32_t index) { EXPECT(net == 0); (void)dst; return index == 1; }
+uint32_t ipv4_width(uint32_t net, uint32_t dst, bool learnt);
+uint32_t ipv4_width(uint32_t net, uint32_t dst, bool learnt) { EXPECT(net == 0); (void)dst; return learnt ? 1400 : 1500; }
+uint32_t ipv6_width(uint32_t net, const struct in6_addr *dst, bool learnt);
+uint32_t ipv6_width(uint32_t net, const struct in6_addr *dst, bool learnt) { EXPECT(net == 0); (void)dst; return learnt ? 1300 : 1500; }
 
 /* The sockets: one per pcb, some being released (a tryget fails). */
 static struct socket g_socks[NPCB];
@@ -522,7 +526,7 @@ static void op_input(void)
     note(26, ((uint64_t)family << 32) | total);
     struct udp_stats before, after;
     udp_get_stats(&before);
-    bool has = udp_has_socket(&dst, &src);
+    bool has = udp_has_socket(0, &dst, &src);
     g_ip6_in = family == COSMO_AF_INET ? NULL : &ip6;
     g_udp_in = d;
     g_unreach6 = 0;
@@ -596,7 +600,7 @@ static void op_error(void)
     struct mbuf *m = m_getcl();
     for (unsigned k = 0; k < NPCB; k++)
         pcb(k)->use.pmtu = 3;   /* all errors are news, as they were to the C */
-    bool took = udp_error_notify(&local, &remote, err, &what, m, 0);
+    bool took = udp_error_notify(0, &local, &remote, err, &what, m, 0);
     m_freem(m);
     g_dying[i] = false;
     note(27, took);
@@ -999,7 +1003,7 @@ static bool told(const struct netaddr *local, const struct netaddr *remote, int 
     struct mbuf *m = m_getcl();
     m_append(m, "head", 4);
     m_append(m, bytes, (uint32_t)strlen(bytes));
-    bool took = udp_error_notify(local, remote, err, &what, m, 4);
+    bool took = udp_error_notify(0, local, remote, err, &what, m, 4);
     m_freem(m);
     return took;
 }

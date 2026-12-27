@@ -68,7 +68,7 @@ extern "C" {
     fn tcp_get_stats(out: *mut tcp_stats);
     fn tcp_test_reset_rto_backoff_max();
     fn netif_cpu_stats(cpu: u32, out: *mut net_cpu_stats) -> bool;
-    fn netif_loopback() -> *mut netif;
+    fn netif_loopback(net: u32) -> *mut netif;
     fn netif_put(nif: *mut netif);
     fn cpu_count() -> u32;
     fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
@@ -267,7 +267,7 @@ unsafe fn snap() -> Snap {
     for (c in 0..CONFIG_MAX_CPUS) {
         s.cpuDrop[c] = cpuDrops(truncate<u32>(c));
     }
-    let lo = netif_loopback();
+    let lo = netif_loopback(0);
     if (!lo.isNull()) {
         let l = Ptr.toBorrow(lo as *netif);
         s.loDrop = l.stats.rx_dropped + l.stats.tx_dropped;

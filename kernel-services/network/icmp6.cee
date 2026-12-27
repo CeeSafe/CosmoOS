@@ -27,6 +27,7 @@ extern "C" {
     struct mbuf_pkt {
         len: u32;
         rx_ns: u64;
+        net: u32;
     }
     /// netinfo.cee's: what is said of a datagram that failed.
     struct net_info {
@@ -50,6 +51,7 @@ extern "C" {
         obj: kobject;
         mtu: AtomicU32;
         ip6_ll: in6_addr;
+        net: AtomicU32;
     }
     /// ip.h's IPv6 header (packed: 40 bytes), read through a received copy.
     struct ipv6_hdr {
@@ -77,13 +79,14 @@ extern "C" {
     fn m_cksum_partial(m: *mbuf, off: u32, len: u32, sum: u32) -> u32;
     fn cksum_fold(sum: u32) -> u16;
     fn cksum_pseudo6(src: *in6_addr, dst: *in6_addr, proto: u8, len: u32) -> u32;
-    fn netif_owns_ipv6(a: *in6_addr) -> bool;
-    fn ipv6_route(dst: *in6_addr) -> *mut netif;
+    fn netif_owns_ipv6(net: u32, a: *in6_addr) -> bool;
+    fn ipv6_route(net: u32, dst: *in6_addr) -> *mut netif;
     fn icmp_ratelimit_allow() -> bool;
     fn nd_input_ns(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
     fn nd_input_na(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
-    fn tcp_pmtu_notify(local: *netaddr, remote: *netaddr, seq: u32, mtu: u16) -> bool;
+    fn tcp_pmtu_notify(net: u32, local: *netaddr, remote: *netaddr, seq: u32, mtu: u16) -> bool;
     fn udp_error_notify(
+        net: u32,
         local: *netaddr,
         remote: *netaddr,
         err: i32,
@@ -115,7 +118,7 @@ extern "C" {
     /// addr6.cee: a router's advertisement.
     fn addr6_input_advertisement(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
     /// udp.cee: whether a socket is bound to `local`, and connected to nobody else than `remote`.
-    fn udp_has_socket(local: *netaddr, remote: *netaddr) -> bool;
+    fn udp_has_socket(net: u32, local: *netaddr, remote: *netaddr) -> bool;
 }
 
 const IPV6_HLEN: u32 = 40;
@@ -190,6 +193,7 @@ fn be32(b: Slice<u8>, at: usize) -> u32 =>
 // ---- The path MTU cache (RFC 8201) ----
 
 struct PmtuEntry {
+    net: u32;
     dst: [u8; 16];
     mtu: u32;
     expiresNs: u64; // 0: free
@@ -200,7 +204,7 @@ struct PmtuCache {
 }
 
 @constant
-fn freePmtu() -> PmtuEntry => PmtuEntry { dst: [0; 16], mtu: 0, expiresNs: 0 };
+fn freePmtu() -> PmtuEntry => PmtuEntry { net: 0, dst: [0; 16], mtu: 0, expiresNs: 0 };
 
 static PMTU: IrqSpinLock<PmtuCache> =
     IrqSpinLock<PmtuCache>.constant("ipv6-pmtu\0".ptr as *CChar, PmtuCache { entries: [freePmtu(); 16] });
@@ -216,14 +220,14 @@ fn sameAddress(a: borrow [u8; 16], b: borrow [u8; 16]) -> bool {
 /// What the cache knows of `dst`: its MTU, or 0.
 /// Safety: `dst` points to an address.
 @export("ipv6_pmtu_learnt")
-unsafe fn learnt(dst: *in6_addr) -> u32 {
+unsafe fn learnt(net: u32, dst: *in6_addr) -> u32 {
     let to = Ptr.toBorrow(dst).s6_addr;
     let now = clock_now_ns();
     var guard = PMTU.lock();
     let c = guard.data();
     for (i in 0..PMTU_ENTRIES) {
         let e = borrow c.entries[i];
-        if (now < e.expiresNs && sameAddress(borrow e.dst, borrow to)) {
+        if (now < e.expiresNs && e.net == net && sameAddress(borrow e.dst, borrow to)) {
             return e.mtu;
         }
     }
@@ -232,7 +236,7 @@ unsafe fn learnt(dst: *in6_addr) -> u32 {
 
 /// Records `mtu` for `dst`: its own entry, a free or expired one, or the one nearest expiry. A live entry only lowers.
 /// Safety: clock_now_ns only reads the clock.
-fn record(dst: borrow [u8; 16], mtu: u32) {
+fn record(net: u32, dst: borrow [u8; 16], mtu: u32) {
     let now = unsafe { clock_now_ns() };
     {
         var guard = PMTU.lock();
@@ -240,7 +244,7 @@ fn record(dst: borrow [u8; 16], mtu: u32) {
         var slot: usize = 0;
         for (i in 0..PMTU_ENTRIES) {
             let e = borrow c.entries[i];
-            if (now < e.expiresNs && sameAddress(borrow e.dst, dst)) {
+            if (now < e.expiresNs && e.net == net && sameAddress(borrow e.dst, dst)) {
                 slot = i;
                 break;
             }
@@ -249,9 +253,10 @@ fn record(dst: borrow [u8; 16], mtu: u32) {
             }
         }
         let e = borrow mut c.entries[slot];
-        if (now >= e.expiresNs || !sameAddress(borrow e.dst, dst) || mtu < e.mtu) {
+        if (now >= e.expiresNs || e.net != net || !sameAddress(borrow e.dst, dst) || mtu < e.mtu) {
             e.mtu = mtu;
         }
+        e.net = net;
         e.dst = dst;
         e.expiresNs = now + PMTU_TTL_NS;
     }
@@ -320,6 +325,7 @@ unsafe fn sendError(nif: *mut netif, orig: *mut mbuf, kind: u8, code: u8, last: 
     {
         let p = Ptr.toBorrowMut(m);
         p.len = ICMP_HLEN + quote; // its one buffer
+        p.pkt.net = Ptr.toBorrow(orig).pkt.net;
         p.pkt.len = ICMP_HLEN + quote;
     }
     var from = [0u8; 16];
@@ -355,7 +361,7 @@ unsafe fn quotedFlow(m: *mut mbuf) -> QuotedFlow? {
     var at: u32 = 0;
     let q = quote[..];
     let proto = netparse_ipv6_quote(borrow quote as *[u8; 48] as *u8, borrow mut at as *mut u32);
-    if ((proto != IPPROTO_TCP && proto != IPPROTO_UDP) || !netif_owns_ipv6(q[8..24].ptr as *in6_addr)) {
+    if ((proto != IPPROTO_TCP && proto != IPPROTO_UDP) || !netif_owns_ipv6(Ptr.toBorrow(m).pkt.net, q[8..24].ptr as *in6_addr)) {
         return null;
     }
     var th = [0u8; 8];
@@ -397,6 +403,7 @@ unsafe fn tell(m: *mut mbuf, ip6: *ipv6_hdr, f: borrow QuotedFlow, err: i32, las
     w.kind = ic[0];
     w.code = ic[1];
     return udp_error_notify(
+        Ptr.toBorrow(m).pkt.net,
         borrow f.local as *[u32; 5] as *netaddr,
         borrow f.remote as *[u32; 5] as *netaddr,
         err,
@@ -422,8 +429,10 @@ unsafe fn tooBig(m: *mut mbuf, ip6: *ipv6_hdr, mtu: u32) {
     let local = borrow f.local as *[u32; 5] as *netaddr;
     let remote = borrow f.remote as *[u32; 5] as *netaddr;
     let told = truncate<u16>(if (mtu > 65535) 65535 else mtu);
-    if (if (f.proto == IPPROTO_TCP) tcp_pmtu_notify(local, remote, f.seq, told) else udp_has_socket(local, remote)) {
-        record(borrow f.peer, mtu);
+    let net = Ptr.toBorrow(m).pkt.net;
+    if (if (f.proto == IPPROTO_TCP) tcp_pmtu_notify(net, local, remote, f.seq, told)
+        else udp_has_socket(net, local, remote)) {
+        record(net, borrow f.peer, mtu);
         if (f.proto == IPPROTO_UDP) {
             tell(m, ip6, borrow f, -EMSGSIZE, mtu);
         }

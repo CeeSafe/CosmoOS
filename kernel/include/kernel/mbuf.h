@@ -64,7 +64,7 @@ struct mbuf {
         uint16_t csum_flags;   /* NET_CSUM_* (transmit) */
         uint16_t csum_start;   /* transmit offload: the transport header's offset from data (layers add theirs) */
         uint16_t csum_offset;  /* the checksum field's offset within the transport header */
-        uint32_t flow_hash, rxif; /* set by netif_rx: the receive-steering hash (unit 11); queued for a socket: rcvif's index */
+        uint32_t flow_hash, rxif, net; /* set by netif_rx: the receive-steering hash (unit 11); queued for a socket: rcvif's index; the network it is in (netns.cee) */
         struct netaddr src, dst; /* queued for a socket: the sender, and where it was sent */
         uint64_t dma;          /* a driver's dma_map of this buffer while the device holds it (unmapped on return) */
     } pkt;

@@ -9,7 +9,7 @@ ABI section is the exception and is versioned.
 
 ## Module ABI (`kernel/include/kernel/module.h`)
 
-**ABI stability: versioned.** `COSMO_MODULE_ABI_VERSION` is 12, and the kernel's security
+**ABI stability: versioned.** `COSMO_MODULE_ABI_VERSION` is 13, and the kernel's security
 version in its upper 16 bits (`docs/boot/design.md`, "Older systems") (its
 history is under "Module ABI v3" below). It is
 bumped on any incompatible change to the exported symbol set, to a
@@ -71,7 +71,7 @@ export (`-EEXIST`); the kernel panics at `ksym_init` on a duplicate.
 
 ### Module ABI v3: the exported symbols
 
-`COSMO_MODULE_ABI_VERSION` is 12. Version 2 (the lifetime pass): `struct
+`COSMO_MODULE_ABI_VERSION` is 13. Version 2 (the lifetime pass): `struct
 kobject` gained `owner`, which moves every field after the embedded
 kobject in `struct device`, `struct blkdev` and `struct netif`, and the
 release callbacks (`struct device.release`, `struct blkdev_ops.release`,
@@ -97,7 +97,10 @@ Version 11 (the virtio-gpu unit): `struct virtio_transport` gained
 `write_config32` after `read_config`, which moves every callback after
 it. Version 12 (the quiet screen): `struct console_sink` gained
 `log_floor`, in what was padding after `dropped`: a sink an older module
-did not zero would have a floor nobody set. An older module is refused
+did not zero would have a floor nobody set. Version 13 (networks of their
+own): `struct netif`'s `name` is 16 bytes, where it was 8, and it gained
+`net`, the network it is in, and `port`; `struct netif_ops` gained
+`remove`, null for a device's. An older module is refused
 by `modelf_check_info`.
 
 The exports include device, PCI, DMA, block, entropy and console-sink

@@ -140,7 +140,7 @@ extern "C" {
     @cvalue("COSMO_BLKCTL_BOOT")
     const FLAG_BOOT: u32 = 4;
     @cvalue("COSMO_NETCTL_VERSION")
-    const NETCTL_VERSION: u16 = 10;
+    const NETCTL_VERSION: u16 = 11;
     @cvalue("COSMO_NETCTL_IPV4_SET")
     const NETCTL_IPV4_SET: u16 = 6;
     @cvalue("COSMO_NETCTL_IF_LOOPBACK")
@@ -148,7 +148,7 @@ extern "C" {
     @cvalue("COSMO_NETCTL_IF_TAP")
     const IF_TAP: u32 = 8;
     @cvalue("COSMO_NETCTL_SNAPSHOT_MAX")
-    const SNAPSHOT_MAX: usize = 41436;
+    const SNAPSHOT_MAX: usize = 47044;
     // The snapshot's records, walked by size as ip.c walks them: each section's header holds its count at byte 2
     // (the filter section's rules at 2, its guests at 4).
     @cvalue("sizeof(struct cosmo_netctl_list)")
@@ -168,15 +168,15 @@ extern "C" {
     @cvalue("sizeof(struct cosmo_netctl_lease_list)")
     const SZ_LEASELIST: usize = 8;
     @cvalue("sizeof(struct cosmo_netctl_lease)")
-    const SZ_LEASE: usize = 128;
+    const SZ_LEASE: usize = 136;
     @cvalue("sizeof(struct cosmo_netctl_if_list)")
     const SZ_IFLIST: usize = 8;
     @cvalue("sizeof(struct cosmo_netctl_if)")
-    const SZ_IF: usize = 120;
+    const SZ_IF: usize = 128;
     @cvalue("offsetof(struct cosmo_netctl_if, flags)")
-    const IF_FLAGS_AT: usize = 12;
+    const IF_FLAGS_AT: usize = 20;
     @cvalue("offsetof(struct cosmo_netctl_if, mac)")
-    const IF_MAC_AT: usize = 20;
+    const IF_MAC_AT: usize = 28;
 }
 
 /// The most one READ or WRITE carries here: 64 KiB, within blkctl's COSMO_BLKCTL_IO_MAX (256 KiB since usb-storage's

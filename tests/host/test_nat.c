@@ -141,8 +141,9 @@ void kobject_get(struct kobject *obj) { g_refs[nif_index(container_of(obj, struc
 void kobject_put(struct kobject *obj) { g_refs[nif_index(container_of(obj, struct netif, obj))]--; }
 
 /* The up interface whose subnet holds dst. */
-struct netif *netif_connected(uint32_t dst)
+struct netif *netif_connected(uint32_t net, uint32_t dst)
 {
+    EXPECT(net == 0);
     for (unsigned i = 0; i < NIFS; i++) {
         struct netif *n = &g_nifs[i];
         if (n->ip4.addr != 0 && ((dst ^ n->ip4.addr) & n->ip4.mask) == 0) {
@@ -634,10 +635,14 @@ static void op_pf_config(void)
     note(23, replace);
 }
 
+void nat_subnet_purge(uint32_t subnet, uint32_t mask);
 static void op_purge(void)
 {
     unsigned i = (unsigned)(next() % NGUESTS);
-    nat_guest_purge(guest_ip(i));
+    if (i % 2)
+        nat_guest_purge(guest_ip(i));
+    else   /* as a bridge's go, all on its subnet (netdev.cee) */
+        nat_subnet_purge(guest_ip(i) & A(255, 255, 255, 0), A(255, 255, 255, 0));
     note(24, i);
 }
 

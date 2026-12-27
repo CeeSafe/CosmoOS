@@ -53,6 +53,7 @@ struct socket {
     struct mutex lock;
     uint32_t uid;               /* creator's effective uid, informational (reserved ports are judged on the
                                    caller's credentials at bind time) */
+    uint32_t netns;             /* the network it is of (netns.cee), held: its maker's, an accepted one's its listener's */
 };
 
 #define SOCK_IO_CHUNK 4096u

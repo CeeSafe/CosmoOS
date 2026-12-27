@@ -28,11 +28,12 @@ extern "C" {
     /// the link-local address, fixed while the interface is registered.
     struct netif {
         obj: kobject;
-        name: [u8; 8];
+        name: [u8; 16];
         mac: [u8; 6];
         index: u32;
         flags: AtomicU32;
         ip6_ll: in6_addr;
+        net: AtomicU32;
     }
     /// ip.h's copy of a received packet's IPv6 header, which ipv6_input made before it handed the payload on.
     struct ipv6_hdr {
@@ -61,7 +62,7 @@ extern "C" {
 @header("uapi/cosmo/netctl.h")
 extern "C" {
     struct cosmo_netctl_neigh6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         addr: [u8; 16];
         mac: [u8; 6];
         state: u8;
@@ -74,6 +75,7 @@ extern "C" {
 
 extern "C" {
     /// addr6.cee: what a neighbour's message about `target` is about (TARGET_*), and that somebody else has it.
+    fn netns_here() -> u32;
     fn addr6_target(index: u32, target: *in6_addr) -> u32;
     fn addr6_conflict(index: u32, target: *in6_addr);
 }
@@ -719,16 +721,18 @@ unsafe fn age(now: u64) {
     }
 }
 
-/// The table for netctl's listing, copied under its lock; how many entries there are, `most` at most.
+/// The neighbours of the caller's network, copied under its lock; how many entries there are, `most` at most.
 /// Safety: `out` has room for `most` records.
 @export("nd_list")
 unsafe fn list(out: *mut cosmo_netctl_neigh6, most: u32) -> u32 {
+    let net = netns_here();
     var n: u32 = 0;
     var guard = TABLE.lock();
     let t = guard.data();
     for (i in 0..ND_TABLE_SIZE) {
         let e = borrow t.entries[i];
-        if (e.state == FREE || n == most) {
+        if (e.state == FREE || n == most ||
+            Ptr.toBorrow(e.nif as *netif).net.loadWith(LoadOrdering.Relaxed) != net) {
             continue;
         }
         let o = Ptr.toBorrowMut(out.add(n as usize));

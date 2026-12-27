@@ -41,16 +41,12 @@ typedef uint32_t pid_t;
  * pairs (its AT_NULL among them) would have overrun. */
 #define PERSONALITY_AUXV_WORDS 64
 
-/*
- * What exec recorded for /proc (shell completeness S3; process design,
- * "The exec record"): the executable's traversed name, the environment
- * it was given and the auxiliary vector it was started with. Made once per exec (and spawn), never
- * written after, and shared by reference: a fork child takes a reference
- * to its parent's rather than a copy. `p->exec_rec` is read and replaced
- * under `p->lock`; a reader takes a reference there and copies outside.
- * The kernel keeps these because it cannot read them back safely from
- * the process's memory: the space can be torn down under the reader (P34).
- */
+/* What exec recorded for /proc (shell completeness S3; process design, "The exec record"): the executable's
+ * traversed name, the environment it was given and the auxiliary vector it was started with. Made once per exec
+ * (and spawn), never written after, and shared by reference: a fork child takes a reference to its parent's
+ * rather than a copy. `p->exec_rec` is read and replaced under `p->lock`; a reader takes a reference there and
+ * copies outside. The kernel keeps these because it cannot read them back safely from the process's memory: the
+ * space can be torn down under the reader (P34). */
 struct exec_record {
     uint32_t refs;      /* atomic */
     uint16_t exe_len;   /* 0: no name (an image from the boot archive) */
@@ -69,15 +65,12 @@ static inline const char *exec_record_env(const struct exec_record *r)
 }
 void exec_record_put(struct exec_record *r);
 
-/* User address-space layout (the canonical lower half on both targets, page aligned).
- * Since roadmap M5 every exec randomises four of these, Linux-style
- * (docs/kernel/process/design.md, "Address-space layout randomisation"):
- * the stack top moves down by up to 2^ASLR_STACK_BITS pages and the
- * initial stack pointer by a random 16-byte multiple within a page; the
- * mmap base and an ET_DYN executable's bias move up by up to
- * 2^ASLR_MMAP_BITS / 2^ASLR_PIE_BITS pages; the Linux break starts up to
- * 2^ASLR_BRK_BITS pages above the image. The constants below are the
- * lowest (stack: highest) values. An ET_EXEC image keeps its link address. */
+/* User address-space layout (the canonical lower half on both targets, page aligned). Since roadmap M5 every
+ * exec randomises four of these, Linux-style (docs/kernel/process/design.md, "Address-space layout
+ * randomisation"): the stack top moves down by up to 2^ASLR_STACK_BITS pages and the initial stack pointer by a
+ * random 16-byte multiple within a page; the mmap base and an ET_DYN executable's bias move up by up to
+ * 2^ASLR_MMAP_BITS / 2^ASLR_PIE_BITS pages; the Linux break starts up to 2^ASLR_BRK_BITS pages above the image.
+ * The constants below are the lowest (stack: highest) values. An ET_EXEC image keeps its link address. */
 #define USER_LO         VM_USER_LO
 #define USER_HI         VM_USER_HI
 #define USER_STACK_TOP  0x00007FFFFFFF0000ULL
@@ -218,6 +211,7 @@ struct process {
     uint32_t domain, child_domain;
     uint32_t ipcns;                   /* whose System V shared memory it names (shm.cee); 0: the system's */
     uint32_t cgroup, cgroupns;        /* its control group (cgroup.cee), under `lock`, and the one its files start at */
+    uint32_t netns;                   /* the network its first thread is in (netns.cee) */
     struct vnode *root;
     /* The mounts this process can see. Referenced; inherited, and a new
      * one is started only at spawn. Never NULL for a user process; NULL

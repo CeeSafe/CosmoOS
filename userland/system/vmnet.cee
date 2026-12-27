@@ -125,7 +125,7 @@ extern "C" {
         dst: [u8; 16];
     }
     @cvalue("COSMO_NETCTL_VERSION")
-    const VERSION: u16 = 10;
+    const VERSION: u16 = 11;
     @cvalue("COSMO_NETCTL_SNAPSHOT_MAX <= 65536 && COSMO_NETCTL_MAX_NAT_FLOWS + COSMO_NETCTL_MAX_FW_FLOWS <= 640")
     const BOUNDS: bool = true;
     @cvalue("sizeof(struct cosmo_netctl_flow_list)")
@@ -133,13 +133,13 @@ extern "C" {
     @cvalue("offsetof(struct cosmo_netctl_flow_list, counters)")
     const COUNTERS: usize = 16;
     @cvalue("sizeof(struct cosmo_netctl_lease)")
-    const LEASE: usize = 128;
+    const LEASE: usize = 136;
     @cvalue("sizeof(struct cosmo_netctl_if)")
-    const IF: usize = 120;
+    const IF: usize = 128;
     @cvalue("sizeof(struct cosmo_netctl_route)")
-    const ROUTE: usize = 32;
+    const ROUTE: usize = 40;
     @cvalue("sizeof(struct cosmo_netctl_neigh)")
-    const NEIGH: usize = 20;
+    const NEIGH: usize = 28;
     @cvalue("COSMO_NETCTL_FORWARD_ADD")
     const FORWARD_ADD: u16 = 1;
     @cvalue("COSMO_NETCTL_FORWARD_DEL")

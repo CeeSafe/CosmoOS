@@ -20,7 +20,7 @@
 
 /* --- ABI ------------------------------------------------------------- */
 
-#define COSMO_MODULE_ABI_VERSION (12u + COSMO_SECURITY_VERSION * 0x10000u)   /* 2: struct kobject gained `owner`, mandatory release callbacks; 3: spinlock_t and struct mutex gained `class`; 4: struct device_driver gained `reset`; 5: struct kobject gained `handles` and `watchers`; 6: struct wait_entry gained `fn`, struct waitqueue lost `wake_gen`, struct kobject gained `watched`; 7: struct waitqueue gained `callbacks`; 8: struct blk_test_driver_hooks gained `pops_*`; 9: struct device gained `dma_retained`; 10: struct mutex gained `handoff`; 11: struct virtio_transport gained `write_config32`; 12: struct console_sink gained `log_floor` */
+#define COSMO_MODULE_ABI_VERSION (13u + COSMO_SECURITY_VERSION * 0x10000u)   /* 2: struct kobject gained `owner`, mandatory release callbacks; 3: spinlock_t and struct mutex gained `class`; 4: struct device_driver gained `reset`; 5: struct kobject gained `handles` and `watchers`; 6: struct wait_entry gained `fn`, struct waitqueue lost `wake_gen`, struct kobject gained `watched`; 7: struct waitqueue gained `callbacks`; 8: struct blk_test_driver_hooks gained `pops_*`; 9: struct device gained `dma_retained`; 10: struct mutex gained `handoff`; 11: struct virtio_transport gained `write_config32`; 12: struct console_sink gained `log_floor`; 13: struct netif's name is 16 bytes, it gained `net` and `port`, and struct netif_ops `remove` */
 #define COSMO_MODULE_MAGIC       "COSMOMOD"   /* 8 bytes, compared without a NUL */
 #define COSMO_MODULE_MAGIC_INIT  { 'C', 'O', 'S', 'M', 'O', 'M', 'O', 'D' }
 

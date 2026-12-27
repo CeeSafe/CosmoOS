@@ -36,12 +36,13 @@ extern "C" {
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
     fn clock_now_ns() -> u64;
     fn clock_realtime_ns() -> u64;
-    fn netif_owns_ipv4(addr: u32) -> bool;
+    fn netns_here() -> u32;
+    fn netif_owns_ipv4(net: u32, addr: u32) -> bool;
 }
 
 extern "C" {
     /// netif.cee: the first address of the interface of this number, 0 for none.
-    fn netif_addr_of(index: u32) -> u32;
+    fn netif_addr_of(net: u32, index: u32) -> u32;
 }
 
 const EFAULT: i32 = 14;
@@ -310,7 +311,8 @@ unsafe fn infoWrite(control: u64, room: u64, six: bool, wants: u32, what: *net_i
     if (four) {
         if (arrived && (wants & WANT_ADDR4) != 0) {
             // The address it was sent to, and the one to answer from, which for a broadcast is the interface's own.
-            let mine = if (netif_owns_ipv4(i.dst[1])) i.dst[1] else netif_addr_of(i.ifindex);
+            let net = netns_here();
+            let mine = if (netif_owns_ipv4(net, i.dst[1])) i.dst[1] else netif_addr_of(net, i.ifindex);
             let w = [i.ifindex, mine, i.dst[1]];
             put(borrow mut o, SOL_IP, IP_PKTINFO, borrow w as *[u32; 3] as *void, 12);
         }

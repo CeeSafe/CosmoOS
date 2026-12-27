@@ -27,19 +27,20 @@ extern "C" {
     }
     struct netif {
         obj: kobject;
-        name: [u8; 8];
+        name: [u8; 16];
         mac: [u8; 6];
         index: u32;
         mtu: AtomicU32;
         flags: AtomicU32;
         ip6_ll: in6_addr;
+        net: AtomicU32;
     }
     struct ipv6_hdr {
         src: in6_addr;
     }
     /// netctl.h's records of the snapshot's second IPv6 section.
     struct cosmo_netctl_addr6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         addr: [u8; 16];
         prefix: u8;
         state: u8;
@@ -48,7 +49,7 @@ extern "C" {
         preferred_ms: u32;
     }
     struct cosmo_netctl_route6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         dst: [u8; 16];
         gateway: [u8; 16];
         prefix: u8;
@@ -56,7 +57,7 @@ extern "C" {
         expires_ms: u32;
     }
     struct cosmo_netctl_dns6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         addr: [u8; 16];
         expires_ms: u32;
     }
@@ -78,7 +79,8 @@ extern "C" {
     fn m_freem(m: *mut mbuf);
     /// rtnetlink.cee: a load, unless a program listens for news.
     fn rtnetlink_changed();
-    fn netif_find_index(index: u32) -> *mut netif;
+    fn netns_here() -> u32;
+    fn netif_find_index(net: u32, index: u32) -> *mut netif;
     /// Reads the clock: callable in any context.
     @effects()
     fn clock_now_ns() -> u64;
@@ -114,10 +116,10 @@ const SOLICIT_MAX_NS: u64 = 3600 * SECOND;
 /// What an unauthenticated advertisement may shorten a life to (RFC 4862 §5.5.3 (e)).
 const TWO_HOURS: u64 = 7200 * SECOND;
 const FOREVER: u64 = 0xffffffffffffffff;
-const ADDRESSES: usize = 24;
-const ROUTES: usize = 32;
+const ADDRESSES: usize = 64; // of all networks together
+const ROUTES: usize = 64;
 const SERVERS: usize = 4;
-const LINKS: usize = 8;
+const LINKS: usize = 64;
 /// What one interface's routers may fill.
 const ROUTER_ADDRESSES: usize = 4;
 const ROUTER_ROUTES: usize = 8;
@@ -127,9 +129,21 @@ const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
 const ENOSPC: i32 = 28;
 
+/// An interface as an entry says it: its name, for the listings and the log, and the network it is in (netns.cee).
+struct Name {
+    text: [u8; 16];
+    net: u32;
+}
+
+@constant
+fn noName() -> Name => Name { text: [0; 16], net: 0 };
+
+/// Safety: `n` is a registered interface.
+fn nameOf(n: borrow netif) -> Name => Name { text: n.name, net: n.net.loadWith(LoadOrdering.Relaxed) };
+
 struct Address {
     index: u32; // its interface's; 0: free
-    name: [u8; 8];
+    name: Name;
     addr: [u8; 16];
     prefix: u8;
     state: u8;
@@ -142,7 +156,7 @@ struct Address {
 
 struct Route {
     index: u32; // 0: free
-    name: [u8; 8];
+    name: Name;
     dst: [u8; 16];
     prefix: u8;
     gateway: [u8; 16]; // all zero: on the link
@@ -152,7 +166,7 @@ struct Route {
 
 struct Server {
     index: u32; // 0: free
-    name: [u8; 8];
+    name: Name;
     addr: [u8; 16];
     untilNs: u64;
 }
@@ -160,6 +174,7 @@ struct Server {
 /// An interface that configures itself.
 struct Link {
     index: u32;  // 0: free
+    net: u32;    // the network it is in
     off: bool;   // by hand: it listens to nobody, up or down, until told to again
     heard: bool; // a router has answered
     nextNs: u64; // the next solicitation
@@ -169,17 +184,17 @@ struct Link {
 }
 
 struct Table {
-    addresses: [Address; 24];
-    routes: [Route; 32];
+    addresses: [Address; 64];
+    routes: [Route; 64];
     servers: [Server; 4];
-    links: [Link; 8];
+    links: [Link; 64];
 }
 
 @constant
 fn noAddress() -> Address =>
     Address {
         index: 0,
-        name: [0; 8],
+        name: noName(),
         addr: [0; 16],
         prefix: 0,
         state: 0,
@@ -192,21 +207,21 @@ fn noAddress() -> Address =>
 
 @constant
 fn noRoute() -> Route =>
-    Route { index: 0, name: [0; 8], dst: [0; 16], prefix: 0, gateway: [0; 16], origin: 0, untilNs: 0 };
+    Route { index: 0, name: noName(), dst: [0; 16], prefix: 0, gateway: [0; 16], origin: 0, untilNs: 0 };
 
 @constant
-fn noServer() -> Server => Server { index: 0, name: [0; 8], addr: [0; 16], untilNs: 0 };
+fn noServer() -> Server => Server { index: 0, name: noName(), addr: [0; 16], untilNs: 0 };
 
 @constant
-fn noLink() -> Link => Link { index: 0, off: false, heard: false, nextNs: 0, waitNs: 0, sent: 0, mtu: 0 };
+fn noLink() -> Link => Link { index: 0, net: 0, off: false, heard: false, nextNs: 0, waitNs: 0, sent: 0, mtu: 0 };
 
 static TABLE: IrqSpinLock<Table> = IrqSpinLock<Table>.constant(
     "ipv6-addr\0".ptr as *CChar,
     Table {
-        addresses: [noAddress(); 24],
-        routes: [noRoute(); 32],
+        addresses: [noAddress(); 64],
+        routes: [noRoute(); 64],
         servers: [noServer(); 4],
-        links: [noLink(); 8],
+        links: [noLink(); 64],
     },
 );
 
@@ -305,15 +320,15 @@ fn text(w: borrow mut TextWriter, a: borrow [u8; 16]) {
 }
 
 /// "net: NAME: ADDRESS/PREFIX WHAT" in the kernel's log.
-fn say(level: LogLevel, name: borrow [u8; 8], a: borrow [u8; 16], prefix: u8, what: StringView) {
+fn say(level: LogLevel, name: borrow Name, a: borrow [u8; 16], prefix: u8, what: StringView) {
     var buffer: [u8; 160] = [0; 160];
     var line = TextWriter.create(mut buffer[..]);
     line.text("net: ");
     var n: usize = 0;
-    while (n < 8 && name[n] != 0) {
+    while (n < 16 && name.text[n] != 0) {
         n += 1;
     }
-    line.bytes(name[..n]);
+    line.bytes(name.text[..n]);
     line.text(": ");
     text(mut line, a);
     line.text("/");
@@ -341,7 +356,7 @@ fn left(now: u64, until: u64) -> u32 {
 /// Whether `a` is an address of this host's here: one that has been found to be nobody else's.
 /// Safety: `a` points to an address.
 @export("addr6_owns")
-unsafe fn owns(a: *in6_addr) -> bool {
+unsafe fn owns(net: u32, a: *in6_addr) -> bool {
     let wanted = Ptr.toBorrow(a).s6_addr;
     if (!isUsable(borrow wanted)) {
         return false;
@@ -350,7 +365,8 @@ unsafe fn owns(a: *in6_addr) -> bool {
     let t = guard.data();
     for (i in 0..ADDRESSES) {
         let e = borrow t.addresses[i];
-        if (e.index != 0 && e.state == VALID && e.origin != FROM_LINK && same(borrow e.addr, borrow wanted)) {
+        if (e.index != 0 && e.name.net == net && e.state == VALID && e.origin != FROM_LINK &&
+            same(borrow e.addr, borrow wanted)) {
             return true;
         }
     }
@@ -379,7 +395,7 @@ unsafe fn target(index: u32, targetAt: *in6_addr) -> u32 {
 @export("addr6_conflict")
 unsafe fn conflict(index: u32, targetAt: *in6_addr) {
     let wanted = Ptr.toBorrow(targetAt).s6_addr;
-    var name = [0u8; 8];
+    var name = noName();
     var prefix: u8 = 0;
     var found = false;
     {
@@ -416,12 +432,12 @@ fn solicited(index: u32, a: u8, b: u8, c: u8) -> bool {
 }
 
 /// The route to `dst`: the longest prefix, and of two as long the one put there by hand, or the first.
-fn routeFor(t: borrow Table, dst: borrow [u8; 16], now: u64) -> usize? {
+fn routeFor(t: borrow Table, net: u32, dst: borrow [u8; 16], now: u64) -> usize? {
     var best: usize? = null;
     var bestBits: u32 = 0;
     for (i in 0..ROUTES) {
         let r = borrow t.routes[i];
-        if (r.index == 0 || now >= r.untilNs || common(borrow r.dst, dst) < r.prefix as u32) {
+        if (r.index == 0 || r.name.net != net || now >= r.untilNs || common(borrow r.dst, dst) < r.prefix as u32) {
             continue;
         }
         let rank = r.prefix as u32 * 2 + (if (r.origin == FROM_HAND) 1u32 else 0);
@@ -442,12 +458,12 @@ fn routeFor(t: borrow Table, dst: borrow [u8; 16], now: u64) -> usize? {
 /// The index of the interface `dst` goes out by, or 0; the next hop into `hop`: the gateway, or `dst` on its link.
 /// Safety: `dst` points to an address and `hop`, unless NULL, to a writable one.
 @export("addr6_route")
-unsafe fn route(dst: *in6_addr, hop: *mut in6_addr) -> u32 {
+unsafe fn route(net: u32, dst: *in6_addr, hop: *mut in6_addr) -> u32 {
     let to = Ptr.toBorrow(dst).s6_addr;
     let now = clock_now_ns();
     var guard = TABLE.lock();
     let t = guard.data();
-    match (routeFor(borrow *t, borrow to, now)) {
+    match (routeFor(borrow *t, net, borrow to, now)) {
         Some(i) => {
             if (!hop.isNull()) {
                 let next = Ptr.toBorrowMut(hop);
@@ -511,7 +527,7 @@ fn linkMtu(index: u32) -> u32 {
 fn putAddress(
     t: borrow mut Table,
     index: u32,
-    name: borrow [u8; 8],
+    name: borrow Name,
     addr: borrow [u8; 16],
     prefix: u8,
     origin: u8,
@@ -561,7 +577,7 @@ fn putAddress(
 fn putRoute(
     t: borrow mut Table,
     index: u32,
-    name: borrow [u8; 8],
+    name: borrow Name,
     dst: borrow [u8; 16],
     prefix: u8,
     gateway: borrow [u8; 16],
@@ -643,6 +659,31 @@ fn forget(index: u32, everything: bool) {
     }
 }
 
+/// Interface `index` has another name.
+/// Safety: `name` is sixteen bytes.
+@export("addr6_renamed")
+unsafe fn renamed(index: u32, name: *u8) {
+    var text = [0u8; 16];
+    text[..].copyFrom(Slice.fromRaw(name, 16));
+    var guard = TABLE.lock();
+    let t = guard.data();
+    for (i in 0..ADDRESSES) {
+        if (t.addresses[i].index == index) {
+            t.addresses[i].name.text = text;
+        }
+    }
+    for (i in 0..ROUTES) {
+        if (t.routes[i].index == index) {
+            t.routes[i].name.text = text;
+        }
+    }
+    for (i in 0..SERVERS) {
+        if (t.servers[i].index == index) {
+            t.servers[i].name.text = text;
+        }
+    }
+}
+
 /// An interface comes up: its link-local address is asked about, and if it configures itself, routers are asked for.
 /// Safety: `nif` is a registered interface.
 @export("addr6_start")
@@ -672,6 +713,7 @@ unsafe fn listen(nif: *mut netif) {
     let i = slot ?? { return; };
     t.links[i] = Link {
         index: n.index,
+        net: n.net.loadWith(LoadOrdering.Relaxed),
         off: false,
         heard: false,
         nextNs: now + wait,
@@ -680,7 +722,7 @@ unsafe fn listen(nif: *mut netif) {
         mtu: 0,
     };
     putAddress(
-        t, n.index, borrow n.name, borrow n.ip6_ll.s6_addr, 64, FROM_LINK, FOREVER, FOREVER, now, ADDRESSES,
+        t, n.index, borrow nameOf(n), borrow n.ip6_ll.s6_addr, 64, FROM_LINK, FOREVER, FOREVER, now, ADDRESSES,
     );
 }
 
@@ -708,13 +750,13 @@ unsafe fn setAddress(nif: *mut netif, addrAt: *in6_addr, prefix: u8, add: bool) 
     let t = guard.data();
     if (add) {
         let rc = putAddress(
-            t, n.index, borrow n.name, borrow addr, prefix, FROM_HAND, FOREVER, FOREVER, now, ADDRESSES,
+            t, n.index, borrow nameOf(n), borrow addr, prefix, FROM_HAND, FOREVER, FOREVER, now, ADDRESSES,
         );
         if (rc != 0) {
             return rc;
         }
         let routed = putRoute(
-            t, n.index, borrow n.name, borrow addr, prefix, borrow link, FROM_HAND, FOREVER, now, ROUTES,
+            t, n.index, borrow nameOf(n), borrow addr, prefix, borrow link, FROM_HAND, FOREVER, now, ROUTES,
         );
         if (routed == -ENOSPC) {
             dropAddress(t, n.index, borrow addr);
@@ -732,7 +774,7 @@ unsafe fn setAddress(nif: *mut netif, addrAt: *in6_addr, prefix: u8, add: bool) 
             return 0; // the network is still another's
         }
     }
-    putRoute(t, n.index, borrow n.name, borrow addr, prefix, borrow link, FROM_HAND, 0, now, ROUTES);
+    putRoute(t, n.index, borrow nameOf(n), borrow addr, prefix, borrow link, FROM_HAND, 0, now, ROUTES);
     return 0;
 }
 
@@ -777,6 +819,7 @@ unsafe fn setAuto(nif: *mut netif, on: bool) -> i32 {
     for (i in 0..LINKS) {
         if (t.links[i].index == 0) {
             t.links[i].index = n.index;
+            t.links[i].net = n.net.loadWith(LoadOrdering.Relaxed);
             t.links[i].off = true;
             return 0;
         }
@@ -801,7 +844,7 @@ unsafe fn setRoute(nif: *mut netif, dstAt: *in6_addr, prefix: u8, gatewayAt: *in
     let now = clock_now_ns();
     var guard = TABLE.lock();
     return putRoute(
-        guard.data(), n.index, borrow n.name, borrow dst, prefix, borrow gateway, FROM_HAND,
+        guard.data(), n.index, borrow nameOf(n), borrow dst, prefix, borrow gateway, FROM_HAND,
         if (add) FOREVER else 0, now, ROUTES,
     );
 }
@@ -834,7 +877,7 @@ fn optionsFit(ra: Slice<u8>) -> bool {
 fn autonomous(
     t: borrow mut Table,
     index: u32,
-    name: borrow [u8; 8],
+    name: borrow Name,
     ll: borrow [u8; 16],
     prefix: borrow [u8; 16],
     valid: u32,
@@ -870,7 +913,7 @@ fn autonomous(
     }
 }
 
-fn nameServer(t: borrow mut Table, index: u32, name: borrow [u8; 8], addr: borrow [u8; 16], until: u64, now: u64) {
+fn nameServer(t: borrow mut Table, index: u32, name: borrow Name, addr: borrow [u8; 16], until: u64, now: u64) {
     var slot: usize? = null;
     var here: usize = 0;
     for (i in 0..SERVERS) {
@@ -905,7 +948,7 @@ fn nameServer(t: borrow mut Table, index: u32, name: borrow [u8; 8], addr: borro
 fn advertised(
     t: borrow mut Table,
     index: u32,
-    name: borrow [u8; 8],
+    name: borrow Name,
     ll: borrow [u8; 16],
     mtu: u32,
     router: borrow [u8; 16],
@@ -990,7 +1033,7 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hdr) {
         let now = clock_now_ns();
         var guard = TABLE.lock();
         advertised(
-            guard.data(), n.index, borrow n.name, borrow n.ip6_ll.s6_addr, n.mtu.loadWith(LoadOrdering.Relaxed),
+            guard.data(), n.index, borrow nameOf(n), borrow n.ip6_ll.s6_addr, n.mtu.loadWith(LoadOrdering.Relaxed),
             borrow router, ra, now,
         );
     }
@@ -1002,7 +1045,7 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hdr) {
 /// What the pass sends or says once the lock is given back.
 struct Act {
     index: u32;
-    name: [u8; 8];
+    name: Name;
     addr: [u8; 16];
     prefix: u8;
     kind: u8; // ROUTER_SOLICIT, NEIGHBOUR_SOLICIT, or 0: the address is ours now
@@ -1095,6 +1138,7 @@ fn due(t: borrow mut Table, now: u64, acts: SliceMut<Act>) -> usize {
         }
         l.nextNs = now + l.waitNs;
         acts[n].index = l.index;
+        acts[n].name.net = l.net;
         acts[n].kind = ROUTER_SOLICIT;
         n += 1;
     }
@@ -1115,7 +1159,7 @@ fn due(t: borrow mut Table, now: u64, acts: SliceMut<Act>) -> usize {
 /// Safety: thread context.
 @export("addr6_age")
 unsafe fn age(now: u64) {
-    var acts = [Act { index: 0, name: [0; 8], addr: [0; 16], prefix: 0, kind: 0, origin: 0 }; 8];
+    var acts = [Act { index: 0, name: noName(), addr: [0; 16], prefix: 0, kind: 0, origin: 0 }; 8];
     var n: usize = 0;
     {
         var guard = TABLE.lock();
@@ -1132,7 +1176,7 @@ unsafe fn age(now: u64) {
             }
             continue;
         }
-        let nif = netif_find_index(a.index); // referenced: it may be going at this moment
+        let nif = netif_find_index(a.name.net, a.index); // referenced: it may be going at this moment
         if (nif.isNull()) {
             continue;
         }
@@ -1142,22 +1186,23 @@ unsafe fn age(now: u64) {
     rtnetlink_changed(); // whatever this file has changed since the last pass, by itself or by hand
 }
 
-// ---- The listings (tap.cee's snapshot, procnet.cee) ----
+// ---- The listings (tap.cee's snapshot, procnet.cee), of the caller's network ----
 
 /// Safety: `out` has room for `most` records.
 @export("addr6_list_addresses")
 unsafe fn listAddresses(out: *mut cosmo_netctl_addr6, most: u32) -> u32 {
+    let net = netns_here();
     let now = clock_now_ns();
     var n: u32 = 0;
     var guard = TABLE.lock();
     let t = guard.data();
     for (i in 0..ADDRESSES) {
         let e = borrow t.addresses[i];
-        if (e.index == 0 || n == most) {
+        if (e.index == 0 || e.name.net != net || n == most) {
             continue;
         }
         let o = Ptr.toBorrowMut(out.add(n as usize));
-        o.ifname = e.name;
+        o.ifname = e.name.text;
         o.addr = e.addr;
         o.prefix = e.prefix;
         o.state = e.state;
@@ -1172,17 +1217,18 @@ unsafe fn listAddresses(out: *mut cosmo_netctl_addr6, most: u32) -> u32 {
 /// Safety: as listAddresses.
 @export("addr6_list_routes")
 unsafe fn listRoutes(out: *mut cosmo_netctl_route6, most: u32) -> u32 {
+    let net = netns_here();
     let now = clock_now_ns();
     var n: u32 = 0;
     var guard = TABLE.lock();
     let t = guard.data();
     for (i in 0..ROUTES) {
         let e = borrow t.routes[i];
-        if (e.index == 0 || now >= e.untilNs || n == most) {
+        if (e.index == 0 || e.name.net != net || now >= e.untilNs || n == most) {
             continue;
         }
         let o = Ptr.toBorrowMut(out.add(n as usize));
-        o.ifname = e.name;
+        o.ifname = e.name.text;
         o.dst = e.dst;
         o.gateway = e.gateway;
         o.prefix = e.prefix;
@@ -1196,17 +1242,18 @@ unsafe fn listRoutes(out: *mut cosmo_netctl_route6, most: u32) -> u32 {
 /// Safety: as listAddresses.
 @export("addr6_list_servers")
 unsafe fn listServers(out: *mut cosmo_netctl_dns6, most: u32) -> u32 {
+    let net = netns_here();
     let now = clock_now_ns();
     var n: u32 = 0;
     var guard = TABLE.lock();
     let t = guard.data();
     for (i in 0..SERVERS) {
         let e = borrow t.servers[i];
-        if (e.index == 0 || now >= e.untilNs || n == most) {
+        if (e.index == 0 || e.name.net != net || now >= e.untilNs || n == most) {
             continue;
         }
         let o = Ptr.toBorrowMut(out.add(n as usize));
-        o.ifname = e.name;
+        o.ifname = e.name.text;
         o.addr = e.addr;
         o.expires_ms = left(now, e.untilNs);
         n += 1;

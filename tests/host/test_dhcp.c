@@ -632,7 +632,7 @@ static void op_list(void)
     note(16, ((uint64_t)max << 32) | n);
     for (unsigned k = 0; k < n; k++) {
         const struct dhcp_lease_info *o = &l[k];
-        mix(o->ifname, sizeof(o->ifname));
+        mix(o->ifname, 8);
         mix32(((uint32_t)o->state << 8) | o->ndns);
         mix32(o->addr);
         mix32(o->mask);

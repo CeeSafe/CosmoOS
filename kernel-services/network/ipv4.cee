@@ -38,6 +38,7 @@ extern "C" {
         proto: u16;
         csum_flags: u16;
         csum_start: u16;
+        net: u32;
     }
     /// netinfo.cee's: what is said of a datagram that failed.
     struct net_info {
@@ -66,9 +67,10 @@ extern "C" {
         mtu: AtomicU32;
         flags: AtomicU32;
         ip4: netif_ip4;
+        net: AtomicU32;
     }
     struct netif_info {
-        name: [u8; 8];
+        name: [u8; 16];
         index: u32;
         flags: u32;
         addr: u32;
@@ -76,7 +78,7 @@ extern "C" {
         gateway: u32;
     }
     struct ipv4_route_info {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         dst: u32;
         mask: u32;
         gateway: u32;
@@ -142,14 +144,16 @@ extern "C" {
     fn ipv4_reassemble(m: *mut mbuf, index: u32, ihl: u32, total: u32) -> *mut mbuf;
     fn netparse_ipv4_quote(quote: *u8, ihl: *mut u32) -> bool;
     fn netparse_l4_flow(b: *u8, avail: u32) -> u64;
-    fn netif_loopback() -> *mut netif;
-    fn netif_connected(dst: u32) -> *mut netif;
-    fn netif_default_ipv4() -> *mut netif;
-    fn netif_find_index(index: u32) -> *mut netif;
+    fn netif_loopback(net: u32) -> *mut netif;
+    fn netif_connected(net: u32, dst: u32) -> *mut netif;
+    fn netif_default_ipv4(net: u32) -> *mut netif;
+    fn netif_find_index(net: u32, index: u32) -> *mut netif;
+    /// netns.cee: the network that the calling thread acts in.
+    fn netns_here() -> u32;
     /// rtnetlink.cee: the word that a route has come or gone.
     fn rtnetlink_changed();
     fn netif_set_ipv4(nif: *mut netif, addr: u32, mask: u32, gateway: u32);
-    fn netif_owns_ipv4(addr: u32) -> bool;
+    fn netif_owns_ipv4(net: u32, addr: u32) -> bool;
     fn netif_list(out: *mut netif_info, max: u32) -> u32;
     fn netif_transmit(nif: *mut netif, m: *mut mbuf) -> i32;
     fn arp_resolve(nif: *mut netif, ip: u32, mac: *mut u8, m: *mut mbuf) -> i32;
@@ -164,7 +168,7 @@ extern "C" {
         proto: u8,
         f: *mut fw_host_flow,
     ) -> bool;
-    fn fw_host_record(f: *fw_host_flow);
+    fn fw_host_record(net: u32, f: *fw_host_flow);
     fn fw_forward_verdict(
         input: *mut netif,
         out: *mut netif,
@@ -189,6 +193,7 @@ extern "C" {
     fn dhcp_client_input(nif: *mut netif, m: *mut mbuf, ihl: u32) -> bool;
     fn raw_icmp_input(m: *mbuf, iph: *ipv4_hdr);
     fn udp_error_notify(
+        net: u32,
         local: *netaddr,
         remote: *netaddr,
         err: i32,
@@ -196,7 +201,7 @@ extern "C" {
         m: *mbuf,
         at: u32,
     ) -> bool;
-    fn tcp_pmtu_notify(local: *netaddr, remote: *netaddr, seq: u32, mtu: u16) -> bool;
+    fn tcp_pmtu_notify(net: u32, local: *netaddr, remote: *netaddr, seq: u32, mtu: u16) -> bool;
     fn udp_input(nif: *mut netif, m: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_hdr);
     fn tcp_input(nif: *mut netif, m: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_hdr);
     fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
@@ -208,7 +213,7 @@ extern "C" {
 
 extern "C" {
     /// udp.cee: whether a socket is bound to `local`, and connected to nobody else than `remote`.
-    fn udp_has_socket(local: *netaddr, remote: *netaddr) -> bool;
+    fn udp_has_socket(net: u32, local: *netaddr, remote: *netaddr) -> bool;
     /// netinfo.cee: an error as an errno.
     fn net_info_errno(six: bool, kind: u8, code: u8) -> u32;
 }
@@ -253,6 +258,7 @@ const NETIF_UP: u32 = 1;
 const NETIF_LOOPBACK: u32 = 2;
 const NETIF_FORWARD: u32 = 32;
 const NETIF_MASQUERADE: u32 = 64;
+const NETIF_MANY: u32 = 256;
 const M_BCAST: u32 = 4;
 const M_MCAST: u32 = 8;
 const M_FW_QUIET: u32 = 32;
@@ -362,6 +368,13 @@ unsafe fn put(nif: *mut netif) {
 /// Safety: `nif` is a registered interface.
 unsafe fn flagsOf(nif: *mut netif) -> u32 => Ptr.toBorrow(nif).flags.loadWith(LoadOrdering.Relaxed);
 
+/// The network that an interface, or a packet, is in (netns.cee).
+/// Safety: as flagsOf.
+unsafe fn netOf(nif: *mut netif) -> u32 => Ptr.toBorrow(nif).net.loadWith(LoadOrdering.Relaxed);
+
+/// Safety: `m` is a packet of the caller's.
+unsafe fn netIn(m: *mut mbuf) -> u32 => Ptr.toBorrow(m).pkt.net;
+
 /// Safety: as flagsOf.
 unsafe fn mtuOf(nif: *mut netif) -> u32 => Ptr.toBorrow(nif).mtu.loadWith(LoadOrdering.Relaxed);
 
@@ -411,13 +424,14 @@ fn rateLimitAllow() -> bool {
 }
 
 struct PmtuEntry {
+    net: u32;
     dst: u32;
     mtu: u32;
     expiresNs: u64; // 0: free
 }
 
 @constant
-fn freePmtu() -> PmtuEntry => PmtuEntry { dst: 0, mtu: 0, expiresNs: 0 };
+fn freePmtu() -> PmtuEntry => PmtuEntry { net: 0, dst: 0, mtu: 0, expiresNs: 0 };
 
 struct PmtuCache {
     entries: [PmtuEntry; 16];
@@ -428,13 +442,13 @@ static PMTU: IrqSpinLock<PmtuCache> =
 
 /// What the cache knows of `dst`: its MTU, or 0; an expired entry is freed on the way.
 /// Safety: clock_now_ns only reads the clock.
-fn pmtuLookup(dst: u32) -> u32 {
+fn pmtuLookup(net: u32, dst: u32) -> u32 {
     let now = unsafe { clock_now_ns() };
     var mtu: u32 = 0;
     var guard = PMTU.lock();
     let c = guard.data();
     for (i in 0..IPV4_PMTU_ENTRIES) {
-        if (c.entries[i].expiresNs != 0 && c.entries[i].dst == dst) {
+        if (c.entries[i].expiresNs != 0 && c.entries[i].dst == dst && c.entries[i].net == net) {
             if (now < c.entries[i].expiresNs) {
                 mtu = c.entries[i].mtu;
             } else {
@@ -450,7 +464,7 @@ fn pmtuLookup(dst: u32) -> u32 {
 /// A live entry only lowers.
 /// Safety: clock_now_ns only reads the clock.
 @export("ipv4_pmtu_update")
-fn pmtuUpdate(dst: u32, given: u32) {
+fn pmtuUpdate(net: u32, dst: u32, given: u32) {
     let mtu = if (given < IPV4_PMTU_MIN) IPV4_PMTU_MIN else given;
     let now = unsafe { clock_now_ns() };
     {
@@ -460,7 +474,7 @@ fn pmtuUpdate(dst: u32, given: u32) {
         var oldest: usize = 0;
         for (i in 0..IPV4_PMTU_ENTRIES) {
             let e = borrow c.entries[i];
-            if (e.expiresNs != 0 && e.dst == dst) {
+            if (e.expiresNs != 0 && e.dst == dst && e.net == net) {
                 slot = i;
                 break;
             }
@@ -478,9 +492,10 @@ fn pmtuUpdate(dst: u32, given: u32) {
             null => oldest,
         };
         let e = borrow mut c.entries[s];
-        if (e.expiresNs == 0 || e.dst != dst || now >= e.expiresNs || mtu < e.mtu) {
+        if (e.expiresNs == 0 || e.dst != dst || e.net != net || now >= e.expiresNs || mtu < e.mtu) {
             e.mtu = mtu;
         }
+        e.net = net;
         e.dst = dst;
         e.expiresNs = now + IPV4_PMTU_TTL_NS;
     }
@@ -499,17 +514,17 @@ fn pmtuFlush() {
 /// What a datagram to `dst` may carry: the cache's MTU, else the route's, else IPV4_PMTU_MIN.
 /// Safety: as width.
 @export("ipv4_path_mtu")
-unsafe fn pathMtu(dst: u32) -> u32 => width(dst, true);
+unsafe fn pathMtu(net: u32, dst: u32) -> u32 => width(net, dst, true);
 
 /// The same, or, without `learnt`, the route's whatever the cache says.
 /// Safety: the route's interface is referenced until it is put.
 @export("ipv4_width")
-unsafe fn width(dst: u32, learnt: bool) -> u32 {
-    let cached = if (learnt) pmtuLookup(dst) else 0;
+unsafe fn width(net: u32, dst: u32, learnt: bool) -> u32 {
+    let cached = if (learnt) pmtuLookup(net, dst) else 0;
     if (cached != 0) {
         return cached;
     }
-    let nif = route(dst);
+    let nif = route(net, dst);
     if (nif.isNull()) {
         return IPV4_PMTU_MIN;
     }
@@ -534,6 +549,7 @@ fn plateauBelow(length: u32) -> u32 {
 /// A route someone added (`route add`, a lease's option 121): to `dst`/`mask` through `gateway`, or on interface
 /// `index`'s link when that is 0. Network byte order.
 struct Route {
+    net: u32;    // the network it is in
     dst: u32;
     mask: u32;
     gateway: u32;
@@ -544,7 +560,7 @@ struct Route {
 const ADDED_MAX: usize = 32;
 
 @constant
-fn noRoute() -> Route => Route { dst: 0, mask: 0, gateway: 0, index: 0, lease: false };
+fn noRoute() -> Route => Route { net: 0, dst: 0, mask: 0, gateway: 0, index: 0, lease: false };
 
 static ADDED: IrqSpinLock<[Route; 32]> = IrqSpinLock<[Route; 32]>.constant(
     "ipv4-routes\0".ptr as *CChar,
@@ -556,7 +572,7 @@ static ADDED_COUNT: AtomicU32 = AtomicU32.constant(0);
 fn hostOrder(v: u32) -> u32 => (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24);
 
 /// The added route `dst` takes, the longest prefix of those that hold it; `index` 0 for none.
-fn addedFor(dst: u32) -> Route {
+fn addedFor(net: u32, dst: u32) -> Route {
     var best = noRoute();
     if (ADDED_COUNT.loadWith(LoadOrdering.Acquire) == 0) {
         return best;
@@ -565,7 +581,7 @@ fn addedFor(dst: u32) -> Route {
     let t = guard.data();
     for (i in 0..ADDED_MAX) {
         let r = borrow t[i];
-        if (r.index != 0 && ((dst ^ r.dst) & r.mask) == 0 &&
+        if (r.index != 0 && r.net == net && ((dst ^ r.dst) & r.mask) == 0 &&
             (best.index == 0 || hostOrder(r.mask) > hostOrder(best.mask))) {
             best = *r;
         }
@@ -574,8 +590,8 @@ fn addedFor(dst: u32) -> Route {
 }
 
 /// Whether an added route without a gateway puts `addr` on the link of interface `index`.
-fn addedLink(index: u32, addr: u32) -> bool {
-    let r = addedFor(addr);
+fn addedLink(net: u32, index: u32, addr: u32) -> bool {
+    let r = addedFor(net, addr);
     return r.index == index && r.gateway == 0;
 }
 
@@ -595,12 +611,13 @@ unsafe fn routeAdd(dst: u32, mask: u32, gateway: u32, index: u32, lease: bool) -
     )) != 0 || (gateway == 0 && (index == 0 || mask == 0))) {
         return -EINVAL;
     }
-    let nif = if (index != 0) netif_find_index(index) else netif_connected(gateway);
+    let net = netns_here();
+    let nif = if (index != 0) netif_find_index(net, index) else netif_connected(net, gateway);
     if (nif.isNull()) {
         return -ENETUNREACH;
     }
     var rc: i32 = 0;
-    let onLink = gateway == 0 || addedLink(Ptr.toBorrow(nif).index, gateway) ||
+    let onLink = gateway == 0 || addedLink(net, Ptr.toBorrow(nif).index, gateway) ||
         (addrOf(nif) != 0 && maskOf(nif) != 0 && ((gateway ^ addrOf(nif)) & maskOf(nif)) == 0);
     if (!onLink || (flagsOf(
         nif,
@@ -613,7 +630,9 @@ unsafe fn routeAdd(dst: u32, mask: u32, gateway: u32, index: u32, lease: bool) -
             netif_set_ipv4(nif, addrOf(nif), maskOf(nif), gateway);
         }
     } else {
-        rc = keep(Route { dst: dst, mask: mask, gateway: gateway, index: Ptr.toBorrow(nif).index, lease: lease });
+        rc = keep(Route {
+            net: net, dst: dst, mask: mask, gateway: gateway, index: Ptr.toBorrow(nif).index, lease: lease,
+        });
         rtnetlink_changed();
     }
     put(nif);
@@ -627,7 +646,7 @@ fn keep(r: Route) -> i32 {
     for (i in 0..ADDED_MAX) {
         if (t[i].index == 0) {
             free = free ?? i;
-        } else if (t[i].dst == r.dst && t[i].mask == r.mask) {
+        } else if (t[i].net == r.net && t[i].dst == r.dst && t[i].mask == r.mask) {
             return -EEXIST;
         }
     }
@@ -644,7 +663,8 @@ fn keep(r: Route) -> i32 {
 @export("ipv4_route_del")
 unsafe fn routeDel(dst: u32, mask: u32, gateway: u32, index: u32) -> i32 {
     if (mask == 0 && dst == 0) {
-        let nif = if (index != 0) netif_find_index(index) else netif_default_ipv4();
+        let net = netns_here();
+        let nif = if (index != 0) netif_find_index(net, index) else netif_default_ipv4(net);
         if (nif.isNull()) {
             return -ESRCH;
         }
@@ -660,12 +680,14 @@ unsafe fn routeDel(dst: u32, mask: u32, gateway: u32, index: u32) -> i32 {
     return rc;
 }
 
+/// Safety: a thread reads its own word.
 fn dropRoute(dst: u32, mask: u32, gateway: u32, index: u32) -> i32 {
+    let net = unsafe { netns_here() };
     var guard = ADDED.lock();
     let t = guard.data();
     for (i in 0..ADDED_MAX) {
         let r = borrow t[i];
-        if (r.index != 0 && r.dst == dst && r.mask == mask && (gateway == 0 || r.gateway == gateway) &&
+        if (r.index != 0 && r.net == net && r.dst == dst && r.mask == mask && (gateway == 0 || r.gateway == gateway) &&
             (index == 0 || r.index == index)) {
             t[i] = noRoute();
             let _ = ADDED_COUNT.fetchSub(1);
@@ -696,14 +718,14 @@ fn routesDrop(index: u32, leaseOnly: bool) {
 /// or an added route (the longest prefix of them all), else the default.
 /// Safety: the registry's references are given back by the caller.
 @export("ipv4_route")
-unsafe fn route(dst: u32) -> *mut netif {
-    if (isLoopbackNet(dst) || netif_owns_ipv4(dst)) {
-        return netif_loopback();
+unsafe fn route(net: u32, dst: u32) -> *mut netif {
+    if (isLoopbackNet(dst) || netif_owns_ipv4(net, dst)) {
+        return netif_loopback(net);
     }
-    let nif = netif_connected(dst);
-    let added = addedFor(dst);
+    let nif = netif_connected(net, dst);
+    let added = addedFor(net, dst);
     if (added.index != 0 && (nif.isNull() || beats(borrow added, maskOf(nif)))) {
-        let through = netif_find_index(added.index);
+        let through = netif_find_index(net, added.index);
         if (!through.isNull() && (flagsOf(through) & NETIF_UP) != 0) {
             if (!nif.isNull()) {
                 put(nif);
@@ -717,12 +739,12 @@ unsafe fn route(dst: u32) -> *mut netif {
     if (!nif.isNull()) {
         return nif;
     }
-    return netif_default_ipv4();
+    return netif_default_ipv4(net);
 }
 
-/// The name in a netif_info into a route's ifname, as strlcpy into a zeroed field: at most 7 bytes and a NUL.
-fn copyName(to: borrow mut [u8; 8], from: borrow [u8; 8]) {
-    for (k in 0..7usize) {
+/// The name in a netif_info into a route's ifname, as strlcpy into a zeroed field: at most 15 bytes and a NUL.
+fn copyName(to: borrow mut [u8; 16], from: borrow [u8; 16]) {
+    for (k in 0..15usize) {
         if (from[k] == 0) {
             break;
         }
@@ -744,7 +766,8 @@ unsafe fn routeList(out: *mut ipv4_route_info, max: u32) -> u32 {
         listed = cap;
     }
     var n: u32 = 0;
-    let def = netif_default_ipv4();
+    let net = netns_here();
+    let def = netif_default_ipv4(net);
     if (!def.isNull()) {
         let index = Ptr.toBorrow(def).index;
         var i: u32 = 0;
@@ -755,7 +778,7 @@ unsafe fn routeList(out: *mut ipv4_route_info, max: u32) -> u32 {
                 continue; // the copy is the one listed; a default without a gateway routes nothing off-link
             }
             let o = Ptr.toBorrowMut(out.offset(n as isize));
-            var name = [0u8; 8];
+            var name = [0u8; 16];
             copyName(mut name, borrow f.name);
             o.ifname = name;
             o.dst = 0;
@@ -775,7 +798,7 @@ unsafe fn routeList(out: *mut ipv4_route_info, max: u32) -> u32 {
             continue; // netif_connected's rule
         }
         let o = Ptr.toBorrowMut(out.offset(n as isize));
-        var name = [0u8; 8];
+        var name = [0u8; 16];
         copyName(mut name, borrow f.name);
         o.ifname = name;
         o.dst = f.addr & f.mask;
@@ -798,7 +821,7 @@ unsafe fn routeList(out: *mut ipv4_route_info, max: u32) -> u32 {
                     continue;
                 }
                 let o = Ptr.toBorrowMut(out.offset(n as isize));
-                var name = [0u8; 8];
+                var name = [0u8; 16];
                 copyName(mut name, borrow f.name);
                 o.ifname = name;
                 o.dst = r.dst;
@@ -820,14 +843,14 @@ unsafe fn routeList(out: *mut ipv4_route_info, max: u32) -> u32 {
 /// otherwise the route's address.
 /// Safety: as route.
 @export("ipv4_source_for")
-unsafe fn sourceFor(dst: u32) -> u32 {
-    let nif = route(dst);
+unsafe fn sourceFor(net: u32, dst: u32) -> u32 {
+    let nif = route(net, dst);
     if (nif.isNull()) {
         return 0;
     }
     var src: u32 = 0;
     if ((flagsOf(nif) & NETIF_LOOPBACK) != 0) {
-        src = if (netif_owns_ipv4(dst)) dst else LOOPBACK_N;
+        src = if (netif_owns_ipv4(net, dst)) dst else LOOPBACK_N;
     } else {
         src = addrOf(nif);
     }
@@ -840,7 +863,8 @@ unsafe fn sourceFor(dst: u32) -> u32 {
 /// Safety: ip.h's contract: `m` is a packet the caller hands over.
 @export("ipv4_output")
 unsafe fn output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32 {
-    let nif = route(dst);
+    let net = netIn(m);
+    let nif = route(net, dst);
     if (nif.isNull()) {
         count(borrow TX_NO_ROUTE);
         m_freem(m);
@@ -848,7 +872,7 @@ unsafe fn output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32 {
     }
     // The source the header will carry, resolved once and handed to the firewall's OUTPUT verdict, the host chain's
     // flow read and outputOn, so a source-prefix rule judges the address the wire carries.
-    let from = if (src != 0) src else sourceFor(dst);
+    let from = if (src != 0) src else sourceFor(net, dst);
     let flags = flagsOf(nif); // once per datagram (N26)
     // The firewall's OUTPUT chain: what the host itself may send, after the route (the egress is the scope a rule may
     // name) and before the flow read and the link. The sender is local, so it is told: -EPERM. Loopback is not offered.
@@ -865,7 +889,7 @@ unsafe fn output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32 {
     let track = fw_host_flow_of(nif, flags, m, from, dst, proto, flowAt);
     let rc = outputOn(nif, m, from, dst, proto, markOf(m, ttl), proto == IPPROTO_TCP); // TCP cuts its own segments to the path
     if (track && rc == 0) {
-        fw_host_record(flowAt as *fw_host_flow);
+        fw_host_record(net, flowAt as *fw_host_flow);
     }
     put(nif);
     return rc;
@@ -892,8 +916,8 @@ fn manner(mark: u32) -> u32 => (mark >> 16) ^ 1;
 /// Whether what goes to `dst` leaves by interface `index`, or is for this host.
 /// Safety: the route's interface is referenced until it is put.
 @export("ipv4_goes_by")
-unsafe fn goesBy(dst: u32, index: u32) -> bool {
-    let nif = route(dst);
+unsafe fn goesBy(net: u32, dst: u32, index: u32) -> bool {
+    let nif = route(net, dst);
     if (nif.isNull()) {
         return false;
     }
@@ -999,7 +1023,7 @@ unsafe fn outputOn(nif: *mut netif, packet: *mut mbuf, src: u32, dst: u32, proto
     var limit = mtuOf(nif);
     let how = manner(mark);
     if (!segment && how <= 2 && total > IPV4_PMTU_MIN as u64 && (flagsOf(nif) & NETIF_LOOPBACK) == 0) {
-        let learnt = pmtuLookup(dst);
+        let learnt = pmtuLookup(netOf(nif), dst);
         limit = if (learnt != 0 && learnt < limit) learnt else limit;
     }
     let whole = segment || (how >= 2 && how <= 4);
@@ -1035,7 +1059,7 @@ unsafe fn outputOn(nif: *mut netif, packet: *mut mbuf, src: u32, dst: u32, proto
     if (!loopback) {
         var nextHop = dst;
         let onLink = ((dst ^ addrOf(nif)) & maskOf(nif)) == 0 || dst == BROADCAST;
-        let added = addedFor(dst);
+        let added = addedFor(netOf(nif), dst);
         if (added.index == Ptr.toBorrow(nif).index && (!onLink || beats(borrow added, maskOf(nif)))) {
             nextHop = if (added.gateway != 0) added.gateway else dst;
         } else if (!onLink) {
@@ -1108,6 +1132,7 @@ unsafe fn sendError(orig: *mut mbuf, iph: *ipv4_hdr, kind: u8, code: u8, mtu: u3
     {
         let p = Ptr.toBorrowMut(m);
         p.len = ICMP_HLEN + quote; // its one buffer
+        p.pkt.net = netIn(orig);
         p.pkt.len = ICMP_HLEN + quote;
     }
     putNative16(ic, 2, in_cksum(data as *void, (ICMP_HLEN + quote) as usize));
@@ -1151,7 +1176,7 @@ unsafe fn quotedFlow(m: *mut mbuf) -> QuotedFlow? {
     if (!netparse_ipv4_quote(
         borrow quote as *[u8; 28] as *u8,
         borrow mut ihl as *mut u32,
-    ) || !netif_owns_ipv4(word(q, 12))) {
+    ) || !netif_owns_ipv4(netIn(m), word(q, 12))) {
         return null;
     }
     var th = [0u8; 8];
@@ -1193,6 +1218,7 @@ unsafe fn tell(m: *mut mbuf, iph: *ipv4_hdr, f: borrow QuotedFlow, err: i32, wid
     w.kind = ic[0];
     w.code = ic[1];
     return w.err != 0 && udp_error_notify(
+        netIn(m),
         borrow f.local as *[u32; 5] as *netaddr,
         borrow f.remote as *[u32; 5] as *netaddr,
         err,
@@ -1253,12 +1279,12 @@ unsafe fn needFragmentation(m: *mut mbuf, iph: *ipv4_hdr, nextHopMtu: u32) {
     let local = borrow f.local as *[u32; 5] as *netaddr;
     let remote = borrow f.remote as *[u32; 5] as *netaddr;
     if (f.proto == IPPROTO_UDP) {
-        if (udp_has_socket(local, remote)) {
-            pmtuUpdate(f.remoteAddress, mtu);
+        if (udp_has_socket(netIn(m), local, remote)) {
+            pmtuUpdate(netIn(m), f.remoteAddress, mtu);
             tell(m, iph, borrow f, -EMSGSIZE, mtu);
         }
-    } else if (tcp_pmtu_notify(local, remote, f.seq, told)) {
-        pmtuUpdate(f.remoteAddress, mtu); // confirmed by a live connection: remember it for the next ones
+    } else if (tcp_pmtu_notify(netIn(m), local, remote, f.seq, told)) {
+        pmtuUpdate(netIn(m), f.remoteAddress, mtu); // confirmed by a live connection: remember it for the next ones
     }
 }
 
@@ -1375,6 +1401,7 @@ unsafe fn sendEcho(dst: u32, id: u16, seq: u16, payload: *void, length: usize) -
     {
         let p = Ptr.toBorrowMut(m);
         p.len = total; // its one buffer
+        p.pkt.net = netns_here();
         p.pkt.len = total;
     }
     putNative16(b, 2, in_cksum(data as *void, total as usize));
@@ -1438,14 +1465,15 @@ unsafe fn forward(input: *mut netif, inFlags: u32, packet: *mut mbuf, ihl: u32, 
     let proto = h[9];
     let ttlIn = h[8];
     let whole = (be16(h, 6) & DONT_FRAGMENT) != 0;
-    // Anti-spoof (strict reverse path): a masquerading tap's one guest is <subnet>.15; a bare forwarder takes "a source
-    // on my subnet"; one without a configured subnet is not gated.
+    // Anti-spoof (strict reverse path): a masquerading tap's one guest is <subnet>.15; a bare forwarder, and a bridge with
+    // as many guests as its subnet has addresses, takes "a source on my subnet"; one without a configured subnet is not
+    // gated.
     let inAddr = addrOf(input);
     let inMask = maskOf(input);
     if (inAddr != 0 && inMask != 0) {
         let net = inAddr & inMask;
         let bad =
-            if ((inFlags & NETIF_MASQUERADE) != 0) src != (net | GUEST_HOST_N) else ((src ^ inAddr) & inMask) != 0;
+            if ((inFlags & (NETIF_MASQUERADE | NETIF_MANY)) == NETIF_MASQUERADE) src != (net | GUEST_HOST_N) else ((src ^ inAddr) & inMask) != 0;
         if (bad) {
             count(borrow FWD_SPOOFED);
             m_freem(m);
@@ -1461,7 +1489,7 @@ unsafe fn forward(input: *mut netif, inFlags: u32, packet: *mut mbuf, ihl: u32, 
     if (DEBUG_BUILD) {
         parkForward();
     }
-    let out = route(dst);
+    let out = route(netOf(input), dst);
     if (out.isNull()) {
         sendUnreach(m, Ptr.toBorrow(m).data as *ipv4_hdr, ICMP_UNREACH_NET);
         count(borrow FWD_NO_ROUTE);
@@ -1590,11 +1618,12 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
     if (total < length) {
         m_adj(m, 0 - truncate<i32>(length - total));
     }
+    let net = netOf(nif);
     if (netparse_ipv4_fragment(data as *u8)) {
         // One for somebody else, with nothing here to forward it, is not worth holding.
         count(borrow RX_FRAGMENTS);
         let to = word(Slice.fromRaw(data as *u8, IPV4_HLEN as usize), 16);
-        if ((flagsOf(nif) & NETIF_FORWARD) == 0 && !isBroadcast(nif, to) && !netif_owns_ipv4(to)) {
+        if ((flagsOf(nif) & NETIF_FORWARD) == 0 && !isBroadcast(nif, to) && !netif_owns_ipv4(net, to)) {
             count(borrow RX_NOT_FOR_US);
             m_freem(m);
             return;
@@ -1619,14 +1648,14 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
         return;
     }
     // Martians: loopback or our own addresses arriving from a real link.
-    if ((flags & NETIF_LOOPBACK) == 0 && (isLoopbackNet(src) || netif_owns_ipv4(src))) {
+    if ((flags & NETIF_LOOPBACK) == 0 && (isLoopbackNet(src) || netif_owns_ipv4(net, src))) {
         count(borrow RX_BAD_HEADER);
         m_freem(m);
         return;
     }
     let addr = addrOf(nif);
     let bcast = isBroadcast(nif, dst);
-    if (!bcast && !netif_owns_ipv4(dst)) {
+    if (!bcast && !netif_owns_ipv4(net, dst)) {
         if ((flags & NETIF_FORWARD) != 0) {
             forward(nif, flags, m, ihl, total);
             return;
@@ -1647,19 +1676,22 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
         return;
     }
     // A reply to a masqueraded guest flow (or an ICMP error quoting one): nat_in rewrites it back and forwards it.
-    if (!bcast && netif_owns_ipv4(dst) && nat_in(nif, m, iph, ihl, truncate<u16>(total))) {
+    if (!bcast && net == 0 && netif_owns_ipv4(net, dst) && nat_in(nif, m, iph, ihl, truncate<u16>(total))) {
         return;
     }
     // The firewall's INPUT chain: a guest tap delivering to the host itself.
-    if ((flags & NETIF_MASQUERADE) != 0 && fw_input_verdict(nif, m, iph, ihl) == FW_DROP) {
+    let guest = (flags & NETIF_MASQUERADE) != 0;
+    let refused = if (guest) fw_input_verdict(nif, m, iph, ihl) == FW_DROP
+        else (flags & NETIF_LOOPBACK) == 0 && fw_host_verdict(nif, m, iph, ihl) == FW_DROP;
+    if (refused && guest && (flags & NETIF_MANY) == 0) {
         count(borrow IN_FILTERED);
         m_freem(m);
         return;
     }
-    // The host chain: a real, non-guest link delivering to the host itself. A DROP is quiet: TCP, UDP and ICMP are
-    // delivered marked M_FW_QUIET, for the transport (or the path-MTU confirmation) to admit only into what exists;
-    // anything else is freed.
-    if ((flags & (NETIF_MASQUERADE | NETIF_LOOPBACK)) == 0 && fw_host_verdict(nif, m, iph, ihl) == FW_DROP) {
+    // The host chain: a real, non-guest link delivering to the host itself, and a bridge's guests, whom the machine
+    // connects to as well. A DROP is quiet: TCP, UDP and ICMP are delivered marked M_FW_QUIET, for the transport (or the
+    // path-MTU confirmation) to admit only into what exists; anything else is freed.
+    if (refused) {
         if (proto == IPPROTO_TCP || proto == IPPROTO_UDP || proto == IPPROTO_ICMP) {
             let p = Ptr.toBorrowMut(m);
             p.flags = p.flags | M_FW_QUIET;

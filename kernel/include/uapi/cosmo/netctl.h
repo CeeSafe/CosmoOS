@@ -17,8 +17,8 @@
  * as its ICMP type; 4 the host's chain, DIR_FROM_UPLINK and source prefixes; 5 DIR_OUTPUT and `scope`; 6 the flow
  * section; 7 the lease section; 8 a lease's host name, the interface, route and neighbour sections, and IPV4_SET;
  * 9 the IPv6 section and FILTER6_*, and a rule that names no address judges IPv6 too; 10 the IPv6 network section and
- * IP6_SET (docs/audit/README.md has each one's design). */
-#define COSMO_NETCTL_VERSION 10
+ * IP6_SET; 11 an interface's name is 16 bytes everywhere (docs/audit/README.md has each one's design). */
+#define COSMO_NETCTL_VERSION 11
 /* A lease section time that is finite but beyond what 32 bits of
  * milliseconds hold (0xffffffff is an infinite lease). */
 #define COSMO_NETCTL_LEASE_MS_MAX 0xfffffffeu
@@ -311,7 +311,7 @@ struct cosmo_netctl_lease_list {
 };
 
 struct cosmo_netctl_lease {
-    char     ifname[8];            /* NUL-terminated */
+    char     ifname[16];           /* NUL-terminated */
     uint8_t  state;                /* COSMO_NETCTL_DHCP_* */
     uint8_t  dns_count;            /* valid entries of dns[] */
     uint16_t reserved;
@@ -347,7 +347,7 @@ struct cosmo_netctl_if_list {
 };
 
 struct cosmo_netctl_if {
-    char     name[8];              /* NUL-terminated */
+    char     name[16];             /* NUL-terminated */
     uint32_t index;                /* from 1, lo's */
     uint32_t flags;                /* COSMO_NETCTL_IF_* */
     uint32_t mtu;
@@ -377,7 +377,7 @@ struct cosmo_netctl_route_list {
 };
 
 struct cosmo_netctl_route {
-    char     ifname[8];            /* NUL-terminated */
+    char     ifname[16];           /* NUL-terminated */
     uint32_t dst, mask, gateway;   /* network byte order; the default is 0/0 */
     uint32_t src;                  /* network byte order: the source the stack picks on it */
     uint32_t flags;                /* COSMO_NETCTL_RT_* */
@@ -399,7 +399,7 @@ struct cosmo_netctl_neigh_list {
 };
 
 struct cosmo_netctl_neigh {
-    char     ifname[8];            /* NUL-terminated */
+    char     ifname[16];           /* NUL-terminated */
     uint32_t addr;                 /* network byte order */
     uint8_t  mac[6];
     uint8_t  state;                /* COSMO_NETCTL_NEIGH_* */
@@ -442,29 +442,29 @@ struct cosmo_netctl_net6_list {
     uint16_t reserved;
 };
 struct cosmo_netctl_addr6 {
-    char     ifname[8];
+    char     ifname[16];
     uint8_t  addr[16];
     uint8_t  prefix, state, origin, reserved;
     uint32_t valid_ms, preferred_ms;
 };
 struct cosmo_netctl_route6 {
-    char     ifname[8];
+    char     ifname[16];
     uint8_t  dst[16], gateway[16];  /* gateway zero: on the link */
     uint8_t  prefix, origin, reserved[2];
     uint32_t expires_ms;
 };
 struct cosmo_netctl_neigh6 {
-    char     ifname[8];
+    char     ifname[16];
     uint8_t  addr[16], mac[6];
     uint8_t  state, reserved;       /* COSMO_NETCTL_NEIGH_* */
 };
 struct cosmo_netctl_dns6 {
-    char     ifname[8];
+    char     ifname[16];
     uint8_t  addr[16];
     uint32_t expires_ms;
 };
-#define COSMO_NETCTL_MAX_ADDRS6  24
-#define COSMO_NETCTL_MAX_ROUTES6 32
+#define COSMO_NETCTL_MAX_ADDRS6  64
+#define COSMO_NETCTL_MAX_ROUTES6 64
 #define COSMO_NETCTL_MAX_NEIGH6  32    /* ND_TABLE_SIZE */
 #define COSMO_NETCTL_MAX_DNS6    4
 

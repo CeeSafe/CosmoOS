@@ -198,7 +198,7 @@ struct tcp_pcb *tcp_pcb_new(uint16_t family);
 /* The largest segment this host can send to `remote`: TCP_MSS_LO when the
  * peer is this host (delivery through `lo`), else the family default. Reads
  * the netif registry; call it before taking the TCP lock, never under it. */
-uint16_t tcp_path_mss(uint16_t family, const struct netaddr *remote);
+uint16_t tcp_path_mss(uint32_t net, uint16_t family, const struct netaddr *remote);
 /* Release the pcb from the socket side: FIN when connected, RST when
  * data is unread, immediate free when closed. The pcb may linger in
  * TIME_WAIT and free itself. */
@@ -237,7 +237,7 @@ void tcp_input(struct netif *nif, struct mbuf *m, const struct ipv4_hdr *ip4, co
  * unless the connection exists and the quoted sequence number is in
  * flight (RFC 5927); the caller records the path MTU only then. Called on
  * the network worker. */
-bool tcp_pmtu_notify(const struct netaddr *local, const struct netaddr *remote, uint32_t seq, uint16_t mtu);
+bool tcp_pmtu_notify(uint32_t net, const struct netaddr *local, const struct netaddr *remote, uint32_t seq, uint16_t mtu);
 /* Test hooks: keepalive parameters and the orphaned FIN_WAIT_2 timeout (0 = default). */
 void tcp_set_keepalive(uint64_t idle_ns, uint64_t intvl_ns, unsigned cnt);
 void tcp_set_fin_wait2(uint64_t ns);

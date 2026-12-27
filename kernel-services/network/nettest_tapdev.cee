@@ -61,7 +61,7 @@ extern "C" {
         gateway: u32;
     }
     struct netif {
-        name: [u8; 8];
+        name: [u8; 16];
         mac: [u8; 6];
         mtu: u32;
         flags: u32;
@@ -74,7 +74,7 @@ extern "C" {
         revents: u32;
     }
     struct dhcp_lease_info {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         state: u8;
         ndns: u8;
         addr: u32;

@@ -89,6 +89,8 @@ extern "C" {
     fn notify_is(obj: *mut kobject) -> bool;
     fn notify_bytes(obj: *mut kobject) -> u64;
     fn lx_ioctl_net(req: u32, arg: u64) -> i64;
+    fn ksock_net(s: *mut socket) -> u32;
+    fn netns_act(net: u32) -> u32;
     fn lx_termios_from_native(out: *mut lx_termios, k: *cosmo_termios);
     fn lx_termios_to_native(out: *mut cosmo_termios, lt: *lx_termios);
     fn pty_get_index(f: *mut file, out: *mut u32) -> i32;
@@ -348,7 +350,9 @@ unsafe fn ioctl(a: *mut syscall_args) -> i64 {
             let request = Ptr.toBorrow(chr).ioctl;
             rc = request(vn, f, req, arg(a, 2));
         } else if (!socket_from_kobject(obj).isNull()) {
+            let was = netns_act(ksock_net(socket_from_kobject(obj)));
             rc = lx_ioctl_net(req, arg(a, 2)); // netioctl.cee
+            netns_act(was);
         } else if (req == LX_FIONREAD && notify_is(obj)) {
             rc = putWord(arg(a, 2), truncate<u32>(notify_bytes(obj)));
         }

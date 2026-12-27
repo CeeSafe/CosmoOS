@@ -1,0 +1,149 @@
+# Networks of their own
+
+A set of processes can have a network of its own: its own interfaces,
+addresses, routes, ports and firewall, Linux's network namespaces. It is
+what a container has, and what joins it to the machine's: a pair of
+interfaces whose ends are in two networks, and a bridge.
+`kernel-services/network/netns.cee` has the networks and
+`kernel-services/network/netdev.cee` the interfaces that are only
+software. Added on 2026-12-24 (`container-network`; backlog SEC-10).
+
+## A network
+
+A network is a number. The machine's is 0, and everything that was there
+before is in it. There are 127 others at most; a number is not used again
+for 2^25 networks, so one that outlives its network by mistake finds
+nothing, not another's.
+
+What there is one of for each network is found by its number:
+
+- an **interface** is in one (`netif.net`), and its name is unique there.
+  Its index is unique on the machine, as in older Linux;
+- a **socket** is in the one its maker acted in, for good
+  (`socket.netns`); a connection that a listener accepts is in the
+  listener's. Ports, connections and raw sockets are looked up by network
+  and address, so two networks can have a server on one port;
+- a **packet** has the network of the interface it came by, or of the
+  socket that sends it (`pkt.net`). Routing, path MTUs, neighbours,
+  addresses and fragments follow from the interface, so there is no table
+  for each network, only entries that say which they belong to;
+- a **thread** is in one (`thread.netns`), as on Linux, where one thread
+  of a program can enter another network and its others stay. A process
+  that starts is in its maker's thread's. A program that is executed stays
+  in the network of the thread that executed it.
+
+A network has a `lo` of its own, down until somebody sets it up, and the
+firewall's rules and flows of its own (`fw.cee`), of the machine's own
+kind: what comes in from outside, and what goes out. Forwarding, address
+translation, port forwards and taps are the machine's alone.
+
+It lasts while anything holds it: a thread in it, a socket of it, an open
+file of `/proc/PID/ns/net` or a mount of that file, and a TCP connection
+that its program has closed and that still has something to send
+(`OPT_HOLDS` in `tcp.cee`), so that the last words of a container arrive.
+A process that has exited is in none, whether or not somebody has waited
+for it. When nothing holds it a thread of the kernel takes its interfaces
+apart: a pair goes with its other end, a bridge goes, and a device comes
+back to the machine, as `devN` when its name is taken there.
+
+## Interfaces that are only software
+
+**A pair** (`veth`): what is sent on one end is received by the other, as
+if by a cable. Both have to be up. Either end goes with the other.
+
+**A bridge**: an Ethernet switch, whose ports are ends of pairs, and which
+is an interface of the machine's itself. It learns by which port it heard
+an address, and forgets it after five minutes, or when the port leaves; a
+frame for an address it does not know goes to all ports. It has 32 ports,
+for a network has no more interfaces, and does not guard against loops
+(no spanning tree). A device's interface cannot be a port: no driver here
+takes frames for others' addresses.
+
+Nothing is nested on the way. Each interface that a frame passes puts it
+into the receive queue of a processor, as a driver does.
+
+The checksums of what this machine sends are not looked at again, since
+nothing on the way can have changed them. What came in by a device and
+goes on to a container is only trusted when that device said that it had
+looked.
+
+## Out to the world
+
+`net.ipv4.ip_forward` (`/proc/sys/net/ipv4/ip_forward`) is off until
+somebody writes 1, and is the machine's. While it is on, whoever is on the
+subnet of one of the machine's bridges is a *guest* as a virtual machine
+on its tap is (`design.md`, "Forwarding"): what a guest sends goes on
+under the machine's address, by the firewall's `forward` rules. To the
+machine itself a guest gets as far as a virtual machine does: names
+(port 53) and `ping`, and what a rule allows (`vmctl filter`).
+
+The machine reaches its bridges' guests as well, and what they answer
+comes in, as from the world: UDP and `ping` by the flow that the machine
+opened, TCP by the connection that is there (`design.md`, "The host
+chain"). A virtual machine's tap has no such thing: there the machine asks
+nothing.
+
+The rules belong to the bridge's subnet, of two that overlap to the smaller
+one, for as long as the machine forwards for it. They go, with every port
+forward to that subnet, when the bridge goes, its address changes or
+`ip_forward` is turned off. Writing what is there already changes nothing.
+
+This is what Docker and Podman set up with address translation rules of
+their own. Those rules (nftables, iptables) are not here, so a container
+tool is told to set none.
+
+## By which calls
+
+| Linux's | |
+|---|---|
+| `clone`, `unshare` with `CLONE_NEWNET` | a new one; needs the `sys_admin` privilege, as every namespace |
+| `setns`, `/proc/PID/ns/net`, `/proc/PID/task/TID/ns/net` | enter one, know it, hold it |
+| `RTM_NEWLINK` with `veth` or `bridge` | make an interface; `IFLA_NET_NS_PID`, `IFLA_NET_NS_FD` say where, in the peer's attributes too |
+| `RTM_SETLINK`, `RTM_NEWLINK` | up, down, MTU, name (while down), bridge (`IFLA_MASTER`), another network |
+| `RTM_DELLINK` | take a pair or a bridge away |
+
+`/proc/net`, `/sys/class/net`, netlink's lists and news, the interface
+`ioctl`s and `/dev/net/tapctl` show the network of whoever reads.
+
+An interface that goes to another network is down there and has lost its
+addresses, routes and bridge, as on Linux, but where the same message says
+that it is up. One that may not go stays as it is: a loopback, a bridge and
+a virtual machine's tap are their network's own (`EINVAL`), and so is one
+whose name is taken there (`EEXIST`).
+
+## Not here
+
+- IPv6 for the containers behind the machine: there is no forwarding of
+  it. A pair and a bridge carry it, and each network has its own
+  link-local addresses.
+- Abstract `AF_UNIX` names belong to a root directory here and not to a
+  network. Containers have both of their own.
+- `vlan`, `macvlan`, `dummy` and the other kinds of link; settings of one
+  interface under `/proc/sys/net`; user namespaces, so it takes a
+  privilege (SEC-22).
+
+## Invariants
+
+- **NS1** An interface, a socket and a packet have a network from their
+  first moment on. A packet is only received by a socket of its network.
+- **NS2** Nothing is found by a number that is not the network's: a lookup
+  of an interface, an address, a port or a route takes the network and
+  compares it.
+- **NS3** Whoever has a network's number holds the network, or has a
+  holder of it that cannot end meanwhile.
+- **NS4** An interface goes, moves, or becomes or stops being a port by
+  one at a time (`netif_change_begin`), so that a port's bridge is there
+  while it is one.
+- **NS5** An interface's name is unique in its network, and can be a file's
+  name, without a space or a colon. No network has more than 32, but the
+  machine for the devices that come back to it.
+
+## Tests
+
+`tests/host/test_netdev.c` runs the files themselves on the host: a pair,
+a bridge that learns and forgets, networks made, joined and ended, and
+each allocation failing. The older network tests ask every lookup for the
+network it was given; `test_fw.c` has two firewalls that differ, and
+`test_netlink.c` the links' messages and two networks' news.
+`tests/linux/lxnet.c` does what a container tool does, in the system:
+nine parts, listed at its top.

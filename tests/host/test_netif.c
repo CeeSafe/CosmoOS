@@ -190,10 +190,12 @@ void ipv4_frag_flush(uint32_t index) { (void)index; }
 void ipv4_pmtu_flush(void) { }
 void ipv6_pmtu_flush(void);
 void ipv6_pmtu_flush(void) { }
-bool addr6_owns(const struct in6_addr *a);
-bool addr6_owns(const struct in6_addr *a) { (void)a; return false; }
+bool addr6_owns(uint32_t net, const struct in6_addr *a);
+bool addr6_owns(uint32_t net, const struct in6_addr *a) { EXPECT(net == 0); (void)a; return false; }
 void addr6_start(struct netif *nif);
 void addr6_start(struct netif *nif) { (void)nif; }
+void addr6_renamed(uint32_t index, const uint8_t *name);
+void addr6_renamed(uint32_t index, const uint8_t *name) { (void)index, (void)name; }
 void addr6_forget(uint32_t index, bool everything);
 void addr6_forget(uint32_t index, bool everything) { (void)index; (void)everything; }
 void addr6_disable(void);
@@ -319,7 +321,7 @@ static struct mbuf *frame(uint32_t n)
 
 static void mix_info(const struct netif_info *o)
 {
-    mix(o->name, sizeof(o->name));
+    mix(o->name, 8);
     mix32(o->index);
     mix32(o->flags);
     mix32(o->mtu);
@@ -354,23 +356,27 @@ static void step(void)
         mix32(slot_of(f));
         if (f != NULL)
             netif_put(f);
-        f = netif_loopback();
+        f = netif_loopback(0);
+        EXPECT(f == NULL || (f->flags & NETIF_LOOPBACK) != 0);
+        if (f != NULL)
+            netif_put(f);
+        f = netif_find("lo");   /* the digest's: the C went by the name */
         mix32(slot_of(f));
         if (f != NULL)
             netif_put(f);
         break;
     }
     case 4: {
-        struct netif *f = netif_default();
+        struct netif *f = netif_default(0);
         mix32(slot_of(f));
         if (f != NULL)
             netif_put(f);
-        f = netif_default_ipv4();
+        f = netif_default_ipv4(0);
         mix32(slot_of(f));
         if (f != NULL)
             netif_put(f);
         uint32_t dst = next() % 2 && g_registered[k] ? nif->ip4.addr ^ (uint32_t)(next() % 256) << 24 : (uint32_t)next();
-        f = netif_connected(dst);
+        f = netif_connected(0, dst);
         mix32(slot_of(f));
         if (f != NULL)
             netif_put(f);
@@ -402,7 +408,7 @@ static void step(void)
         uint32_t a = next() % 2 && g_registered[k] ? nif->ip4.addr : (uint32_t)next();
         if (next() % 8 == 0)
             a = htonl(0x7f000000u | (uint32_t)(next() % 0xffffff));
-        bool owns = netif_owns_ipv4(a);
+        bool owns = netif_owns_ipv4(0, a);
         mix(&owns, sizeof(owns));
         struct in6_addr six;
         if (next() % 2 && g_registered[k])
@@ -410,7 +416,7 @@ static void step(void)
         else
             for (unsigned i = 0; i < 16; i++)
                 six.s6_addr[i] = (uint8_t)(next() % 4 == 0 ? next() : 0);
-        owns = netif_owns_ipv6(&six);
+        owns = netif_owns_ipv6(0, &six);
         mix(&owns, sizeof(owns));
         break;
     }
@@ -586,11 +592,11 @@ static void netif_bench(void)
         double c = ns_since(&t0) / 20000;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         for (unsigned i = 0; i < 20000; i++)   /* an address check */
-            sink += netif_owns_ipv4(0x0f02000a + (i & 1));
+            sink += netif_owns_ipv4(0, 0x0f02000a + (i & 1));
         double e = ns_since(&t0) / 20000;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         for (unsigned i = 0; i < 20000; i++) {   /* the connected route */
-            struct netif *r = netif_connected(0x2002000a);
+            struct netif *r = netif_connected(0, 0x2002000a);
             sink += r != NULL;
             if (r != NULL)
                 kobject_put(&r->obj);

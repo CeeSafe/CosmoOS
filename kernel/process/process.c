@@ -1,6 +1,7 @@
 /* process.c - Process lifecycle. */
 
 #include <kernel/cgroup_types.h>
+#include <kernel/net/netns_types.h>
 #include <kernel/compiler.h>
 #include <kernel/domain_types.h>
 #include <kernel/elf.h>
@@ -70,6 +71,7 @@ static void put_view(struct process *p)
     domain_put(p->child_domain);
     domain_put(p->ipcns);
     cgroup_put(p->cgroupns);
+    netns_put(p->netns);
 }
 
 static void process_release(struct kobject *obj)
@@ -866,6 +868,7 @@ static int process_first_thread(struct process *p, struct thread **out)
     t->proc = p;
     process_get(p);
     t->user_tid = p->pid;   /* a first thread's id is the pid, in either personality */
+    netns_start(t, p->netns);
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
     thread_set_nice(t, p->nice);   /* the scheduler weighs it (kernel/fair.h) */
     list_push_back(&p->threads, &t->proc_link);
@@ -971,6 +974,7 @@ int process_create_from_images(const struct process_image *exe, const struct pro
             p->domain = domain_get(parent->child_domain);
         p->ipcns = domain_get(parent->ipcns);
         p->cgroupns = cgroup_get(parent->cgroupns);
+        p->netns = netns_get(netns_here());
         spin_unlock_irqrestore(&parent->lock, ns);
     }
     p->child_domain = domain_get(p->domain);
@@ -1155,6 +1159,7 @@ static void fork_inherit(struct process *p, struct process *parent)
     p->child_domain = domain_get(parent->child_domain);
     p->ipcns = domain_get(parent->ipcns);
     p->cgroupns = cgroup_get(parent->cgroupns);
+    p->netns = netns_get(netns_here());
     p->root = parent->root;
     if (p->root)
         vnode_get(p->root);
@@ -1402,11 +1407,13 @@ int process_exec_images(const struct process_image *exe, const struct process_im
     p->chrooted_since_exec = false;   /* this exec's name is in the current root */
     __atomic_store_n(&p->dumpable, 1, __ATOMIC_RELAXED);
     p->main_thread = self;
-    uint32_t was = self->user_tid;
+    uint32_t was = self->user_tid, was_in = p->netns;
+    p->netns = netns_get(self->netns);
     self->user_tid = p->pid;   /* the exec'ing thread becomes the first: its tid is the pid */
     __atomic_store_n(&p->exec_thread, NULL, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&p->lock, s);
     exec_record_put(old_rec);
+    netns_put(was_in);
     self->set_child_tid = 0;
     self->tls_base = 0;
     arch_set_tls_base(0);
@@ -1467,8 +1474,10 @@ static void process_shed(struct process *p)
     struct vm_space *space = p->space;
     struct exec_record *rec = p->exec_rec;   /* holds the program's file */
     struct vnode *cwd = p->cwd_locked;
+    uint32_t net = p->netns;
     p->space = NULL;
     p->exec_rec = NULL;
+    p->netns = 1;                              /* nobody's (netns.cee): a zombie keeps no network, as on Linux */
     p->cwd_locked = NULL;
     if (space != NULL && this_cpu()->cur_space == space) {
         vm_space_switch(space, &kernel_space);   /* a thread with no space runs on the kernel's (arch_switch) */
@@ -1480,6 +1489,7 @@ static void process_shed(struct process *p)
     exec_record_put(rec);
     process_vfork_release(p);   /* a vfork parent stops waiting once nothing runs on its space */
     handle_table_destroy(&p->handles);
+    netns_put(net);
     if (cwd)
         vnode_put(cwd);
 }
@@ -1590,6 +1600,7 @@ int process_add_thread(struct process *p, const struct arch_user_regs *regs, uin
     t->init_regs = copy;
     t->sig_info = si;
     t->tls_base = tls;
+    netns_start(t, cur->netns);
     t->sig_blocked = cur->sig_blocked;   /* inherited, as on Linux */
     t->proc = p;
     process_get(p);
@@ -1727,8 +1738,7 @@ void process_last_thread_gone(struct process *p)
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
     p->state = PROCESS_EXITED;
     int status = p->exit_status;
-    /* Detach the children first; their locks are taken after ours only
-     * one at a time, and init's lock never while ours is held. */
+    /* The children first: their locks are taken after ours only one at a time, and init's never while ours is held. */
     struct process *c, *tmp;
     list_for_each_entry_safe(c, tmp, &p->children, sibling) {
         list_remove(&c->sibling);

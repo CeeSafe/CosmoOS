@@ -27,6 +27,7 @@ extern "C" {
     fn addr6_set_address(nif: *mut netif, addr: *in6_addr, prefix: u8, add: bool) -> i32;
     fn addr6_set_route(nif: *mut netif, dst: *in6_addr, prefix: u8, gateway: *in6_addr, add: bool) -> i32;
     fn addr6_set_auto(nif: *mut netif, on: bool) -> i32;
+    fn netns_here() -> u32;
     fn addr6_list_addresses(out: *mut cosmo_netctl_addr6, most: u32) -> u32;
     fn addr6_list_routes(out: *mut cosmo_netctl_route6, most: u32) -> u32;
     fn addr6_list_servers(out: *mut cosmo_netctl_dns6, most: u32) -> u32;
@@ -75,7 +76,7 @@ extern "C" {
     }
     struct netif {
         obj: kobject;
-        name: [u8; 8];
+        name: [u8; 16];
         mac: [u8; 6];
         mtu: u32;
         flags: AtomicU32;
@@ -93,7 +94,7 @@ extern "C" {
         tx_errors: AtomicU64;
     }
     struct netif_info {
-        name: [u8; 8];
+        name: [u8; 16];
         index: u32;
         flags: u32;
         mtu: u32;
@@ -181,7 +182,7 @@ extern "C" {
         expires_ns: u64;
     }
     struct dhcp_lease_info {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         state: u8;
         ndns: u8;
         addr: u32;
@@ -198,7 +199,7 @@ extern "C" {
         hostname: [u8; 64];
     }
     struct ipv4_route_info {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         dst: u32;
         mask: u32;
         gateway: u32;
@@ -209,7 +210,7 @@ extern "C" {
         ip: u32;
         mac: [u8; 6];
         complete: bool;
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         fixed: bool;
     }
     struct chrdev_ops {
@@ -391,7 +392,7 @@ extern "C" {
         count: u16;
     }
     struct cosmo_netctl_lease {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         state: u8;
         dns_count: u8;
         addr: u32;
@@ -412,7 +413,7 @@ extern "C" {
         count: u16;
     }
     struct cosmo_netctl_if {
-        name: [u8; 8];
+        name: [u8; 16];
         index: u32;
         flags: u32;
         mtu: u32;
@@ -434,7 +435,7 @@ extern "C" {
         count: u16;
     }
     struct cosmo_netctl_route {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         dst: u32;
         mask: u32;
         gateway: u32;
@@ -446,7 +447,7 @@ extern "C" {
         count: u16;
     }
     struct cosmo_netctl_neigh {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         addr: u32;
         mac: [u8; 6];
         state: u8;
@@ -556,14 +557,14 @@ const COSMO_IO_READABLE: u32 = 1;
 const COSMO_IO_WRITABLE: u32 = 2;
 const KMEM_ZERO: u32 = 1;
 
-const NETCTL_VERSION: u16 = 10;
+const NETCTL_VERSION: u16 = 11;
 /// netctl.h's IP6_SET, what it sets, and the IPv6 network section's bounds.
 const IP6_SET: u16 = 9;
 const IP6_ADDR: u8 = 1;
 const IP6_ROUTE: u8 = 2;
 const IP6_AUTO: u8 = 3;
-const ADDRS6: u32 = 24;
-const ROUTES6: u32 = 32;
+const ADDRS6: u32 = 64;
+const ROUTES6: u32 = 64;
 const NEIGHS6: u32 = 32;
 const DNS6: u32 = 4;
 const FORWARD_ADD: u16 = 1;
@@ -668,9 +669,9 @@ unsafe fn create(name: *CChar, ip: u32, mask: u32, mac: *u8) -> *mut tap {
         return t;
     }
     let tb = Ptr.toBorrowMut(t);
-    let src = Slice.fromRaw(name as *u8, 8);
+    let src = Slice.fromRaw(name as *u8, 16);
     var n: usize = 0;
-    while (n < 7 && src[n] != 0) { // strlcpy into the 8-byte name
+    while (n < 15 && src[n] != 0) { // strlcpy into the 16-byte name
         tb.nif.name[n] = src[n];
         n = n + 1;
     }
@@ -869,10 +870,14 @@ fn freeSlot(i: usize) {
 unsafe fn openOf(f: *mut file) -> *mut TapOpen => Ptr.toBorrow(f as *file).priv as *mut TapOpen;
 
 /// /dev/net/tap's open: a tap of its own on a subnet of its own, forwarding and masquerade on, its services, the
-/// boot-time port-forwards that land on it, and the firewall's attachment. -ENOSPC for the ninth guest.
+/// boot-time port-forwards that land on it, and the firewall's attachment. -ENOSPC for the ninth guest, and -EPERM from
+/// a network of its own (netns.cee): translation and forwarding are the machine's.
 /// Safety: `f` is the file being opened.
 @callback
 unsafe fn chrOpen(vn: *mut vnode, f: *mut file) -> i32 {
+    if (netns_here() != 0) {
+        return -EPERM;
+    }
     var slot: usize = TAP_MAX_GUESTS;
     let s = spin_lock_irqsave(slotLock());
     for (i in 0..TAP_MAX_GUESTS) {
@@ -891,8 +896,8 @@ unsafe fn chrOpen(vn: *mut vnode, f: *mut file) -> i32 {
         freeSlot(slot);
         return -ENOMEM;
     }
-    var name: [u8; 8] = [0; 8];
-    var w = TextWriter.create(mut name[..7]);
+    var name: [u8; 16] = [0; 16];
+    var w = TextWriter.create(mut name[..15]);
     w.text("tap");
     w.decimal(slot as u64);
     let k = truncate<u32>(slot);
@@ -900,7 +905,7 @@ unsafe fn chrOpen(vn: *mut vnode, f: *mut file) -> i32 {
     let ob = Ptr.toBorrowMut(o);
     ob.slot = slot;
     ob.tap = create(
-        borrow name as *[u8; 8] as *CChar, ipv4(10, 0, 3 + k, 1), swap32(0xffffff00),
+        borrow name as *[u8; 16] as *CChar, ipv4(10, 0, 3 + k, 1), swap32(0xffffff00),
         borrow mac as *[u8; 6] as *u8,
     );
     if (ob.tap.isNull()) {
@@ -1038,26 +1043,26 @@ static mut TAP_CHR_OPS: chrdev_ops = chrdev_ops {
 /// netctl record (or a command), and a table (NAT's forwards, a guest's firewall rules, the counters, the DHCP
 /// leases). The snapshot's sections share one of each, in turn: the kernel's frame limit is 2 KiB.
 struct TapRecord {
-    words: [u64; 16];
+    words: [u64; 18];
 }
 
 struct TapTable {
-    words: [u64; 64];
+    words: [u64; 72];
 }
 
-fn record() -> TapRecord => TapRecord { words: [0; 16] };
+fn record() -> TapRecord => TapRecord { words: [0; 18] };
 
-fn table() -> TapTable => TapTable { words: [0; 64] };
+fn table() -> TapTable => TapTable { words: [0; 72] };
 
 /// A scratch's bytes, after checking `bytes` of them fit: the caller casts them to the C record it builds.
 fn recordAt(s: borrow mut TapRecord, bytes: usize) -> *mut u8 {
-    check(bytes <= 128, "a tapctl record scratch holds the record");
-    return borrow mut s.words as *mut [u64; 16] as *mut u8;
+    check(bytes <= 144, "a tapctl record scratch holds the record");
+    return borrow mut s.words as *mut [u64; 18] as *mut u8;
 }
 
 fn tableAt(s: borrow mut TapTable, bytes: usize) -> *mut u8 {
-    check(bytes <= 512, "a tapctl table scratch holds the listing");
-    return borrow mut s.words as *mut [u64; 64] as *mut u8;
+    check(bytes <= 576, "a tapctl table scratch holds the listing");
+    return borrow mut s.words as *mut [u64; 72] as *mut u8;
 }
 
 /// The panic of a broken invariant.
@@ -1304,6 +1309,9 @@ unsafe fn ctlWrite(vn: *mut vnode, off: u64, buf: *void, len: usize) -> i64 {
         return -ENOTSUP as i64;
     }
     if (op == FORWARD_ADD || op == FORWARD_DEL) {
+        if (netns_here() != 0) {
+            return -EPERM as i64; // translation is the machine's
+        }
         return ctlForward(buf, len);
     }
     if (op == FILTER_ADD || op == FILTER_DEL || op == FILTER_POLICY) {
@@ -1340,7 +1348,7 @@ unsafe fn ctlFlows(p: *mut u8, room: usize, r: borrow mut TapRecord, t: borrow m
         return -ENOMEM as i64;
     }
     let now = clock_now_ns();
-    let nn = nat_flow_list(nf, NAT_TABLE_SIZE, now);
+    let nn = if (netns_here() != 0) 0 else nat_flow_list(nf, NAT_TABLE_SIZE, now); // translation is the machine's
     let fnn = fw_flow_list(ff, flowMax(), now);
     // The two counters' structs share the table scratch, free here: NAT's at 0, the firewall's at 128.
     t = table();
@@ -1767,7 +1775,7 @@ unsafe fn snapshot(buf: *mut void, len: usize, six: *mut fw_rule6) -> i64 {
     var r = record(); // the one record scratch, every section's in turn
     var t = table();  // the one table scratch: the forwards, then each guest's rules, then the leases
     let rules = (tableAt(mut t, layoutOf<nat_pf_rule>().size * (NAT_PF_MAX as usize)) as *mut nat_pf_rule);
-    let n = nat_pf_list(rules, NAT_PF_MAX);
+    let n = if (netns_here() != 0) 0 else nat_pf_list(rules, NAT_PF_MAX);
     let listSize = layoutOf<cosmo_netctl_list>().size;
     let ruleSize = layoutOf<cosmo_netctl_rule>().size;
     let total = listSize + n as usize * ruleSize;

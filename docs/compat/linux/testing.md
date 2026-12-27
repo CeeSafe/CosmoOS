@@ -252,6 +252,21 @@ namespace, whose own limits cannot be raised from inside, and which cannot
 be left by a mount that shows more); then
 `lxcgroup: ok`. It ends groups, so it is run inside the system only.
 
+`lxnet` (`tests/linux/lxnet.c`) gives processes networks of their own
+(`docs/kernel-services/network/netns.md`) and does with them what a
+container tool does, in nine parts: `own` (a new one has `lo` alone, and
+down; one port taken in both), `pair` (UDP and 256 KiB of TCP between two
+joined interfaces, which go when the network of one ends), `join` (one
+thread of a program enters another network and the rest stay; an open file
+keeps one that nobody is in), `bridge` (two networks to one another and to
+the machine), `out` (`ping` of QEMU's router through the machine, refused
+until `ip_forward` is 1, and what a container answers to the machine then),
+`moves` (names and places that are refused, an interface up at once where it
+goes), `leaves` (all that a program sent before it ended arrives; a zombie is
+in no network), `wall` (a rule that one network's firewall has
+and the machine's has not) and `refused`; then `lxnet: ok`. It changes the
+machine's network for its time, so it is run inside the system only.
+
 `lxtrace` (`tests/linux/lxtrace.c`) traces its own children: `calls` (seen
 going in and out, a result changed, one not made), `memory` (words, vectors
 that end early, a breakpoint in code the child may not write and its parent

@@ -484,10 +484,10 @@ struct mbuf *udp_recv_error(struct udp_pcb *pcb, uint64_t *token)
 }
 
 /* What the two ways carry, by the interface alone and as learnt. */
-uint32_t ipv4_width(uint32_t dst, bool learnt);
-uint32_t ipv4_width(uint32_t dst, bool learnt) { (void)dst; return learnt ? 1400 : 1500; }
-uint32_t ipv6_width(const struct in6_addr *dst, bool learnt);
-uint32_t ipv6_width(const struct in6_addr *dst, bool learnt) { (void)dst; return learnt ? 1300 : 1500; }
+uint32_t ipv4_width(uint32_t net, uint32_t dst, bool learnt);
+uint32_t ipv4_width(uint32_t net, uint32_t dst, bool learnt) { EXPECT(net == 0); (void)dst; return learnt ? 1400 : 1500; }
+uint32_t ipv6_width(uint32_t net, const struct in6_addr *dst, bool learnt);
+uint32_t ipv6_width(uint32_t net, const struct in6_addr *dst, bool learnt) { EXPECT(net == 0); (void)dst; return learnt ? 1300 : 1500; }
 
 struct raw_pcb *raw_pcb_new(struct socket *sock, uint8_t proto)
 {
@@ -535,8 +535,8 @@ int raw_set_name(struct raw_pcb *pcb, bool peer, const struct netaddr *a)
     return 0;
 }
 
-bool netif_owns_ipv4(uint32_t addr);
-bool netif_owns_ipv4(uint32_t addr) { return addr == A(10, 0, 2, 15); }
+bool netif_owns_ipv4(uint32_t net, uint32_t addr);
+bool netif_owns_ipv4(uint32_t net, uint32_t addr) { return net == harness_net && addr == A(10, 0, 2, 15); }
 bool raw_get_name(struct raw_pcb *pcb, bool peer, struct netaddr *out);
 bool raw_get_name(struct raw_pcb *pcb, bool peer, struct netaddr *out)
 {

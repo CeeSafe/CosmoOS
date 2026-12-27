@@ -130,21 +130,24 @@ static unsigned nif_index(const struct netif *nif) { return nif == &g_lo ? 0 : 1
 void kobject_get(struct kobject *obj) { g_refs[nif_index(container_of(obj, struct netif, obj))]++; }
 void kobject_put(struct kobject *obj) { g_refs[nif_index(container_of(obj, struct netif, obj))]--; }
 
-struct netif *netif_loopback(void)
+struct netif *netif_loopback(uint32_t net)
 {
+    EXPECT(net == 0);
     netif_get(&g_lo);
     return &g_lo;
 }
 
-struct netif *netif_default(void)
+struct netif *netif_default(uint32_t net)
 {
+    EXPECT(net == 0);
     if (g_default != NULL)
         netif_get(g_default);
     return g_default;
 }
 
-bool netif_owns_ipv6(const struct in6_addr *a)
+bool netif_owns_ipv6(uint32_t net, const struct in6_addr *a)
 {
+    EXPECT(net == 0);
     bool owns = memcmp(a, &g_eth.ip6_ll, 16) == 0;
     note(1, owns);
     return owns;
@@ -286,8 +289,8 @@ uint64_t clock_now_ns(void) { return g_now; }
 uint64_t random_u64(void) { return 0x1122334455667788ull; }
 
 /* addr6.cee (test_addr6.c): this host has the link-local addresses alone here. */
-uint32_t addr6_route(const struct in6_addr *dst, struct in6_addr *hop);
-uint32_t addr6_route(const struct in6_addr *dst, struct in6_addr *hop) { (void)dst; (void)hop; return 0; }
+uint32_t addr6_route(uint32_t net, const struct in6_addr *dst, struct in6_addr *hop);
+uint32_t addr6_route(uint32_t net, const struct in6_addr *dst, struct in6_addr *hop) { EXPECT(net == 0); (void)dst; (void)hop; return 0; }
 bool addr6_source(uint32_t index, const struct in6_addr *dst, struct in6_addr *out);
 bool addr6_source(uint32_t index, const struct in6_addr *dst, struct in6_addr *out)
 {
@@ -308,7 +311,7 @@ void addr6_input_advertisement(struct netif *nif, struct mbuf *m, const struct i
     (void)nif; (void)ip6;
     m_freem(m);
 }
-struct netif *netif_find_index(unsigned index) { EXPECT(index == 0); return NULL; }
+struct netif *netif_find_index(uint32_t net, unsigned index) { EXPECT(net == 0); EXPECT(index == 0); return NULL; }
 
 /* TCP's and UDP's word on what an ICMPv6 error quotes: whether the flow is theirs. */
 static bool g_flow_known;
@@ -316,8 +319,9 @@ static struct netaddr g_told_local, g_told_remote;
 static uint32_t g_told_seq;
 static int g_told, g_told_n;   /* the MTU or the error */
 
-bool tcp_pmtu_notify(const struct netaddr *local, const struct netaddr *remote, uint32_t seq, uint16_t mtu)
+bool tcp_pmtu_notify(uint32_t net, const struct netaddr *local, const struct netaddr *remote, uint32_t seq, uint16_t mtu)
 {
+    EXPECT(net == 0);
     g_told_local = *local, g_told_remote = *remote, g_told_seq = seq, g_told = mtu, g_told_n++;
     return g_flow_known;
 }
@@ -325,9 +329,10 @@ bool tcp_pmtu_notify(const struct netaddr *local, const struct netaddr *remote, 
 static struct net_info g_said;
 static uint32_t g_said_at;
 
-bool udp_error_notify(const struct netaddr *local, const struct netaddr *remote, int err, struct net_info *what,
+bool udp_error_notify(uint32_t net, const struct netaddr *local, const struct netaddr *remote, int err, struct net_info *what,
                       const struct mbuf *m, uint32_t at)
 {
+    EXPECT(net == 0);
     (void)m;
     g_said = *what, g_said_at = at;
     if (err == -EMSGSIZE)
@@ -336,9 +341,10 @@ bool udp_error_notify(const struct netaddr *local, const struct netaddr *remote,
     return g_flow_known;
 }
 
-bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote);
-bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote)
+bool udp_has_socket(uint32_t net, const struct netaddr *local, const struct netaddr *remote);
+bool udp_has_socket(uint32_t net, const struct netaddr *local, const struct netaddr *remote)
 {
+    EXPECT(net == 0);
     g_told_local = *local, g_told_remote = *remote, g_told_n++;
     return g_flow_known;
 }
@@ -388,7 +394,7 @@ bool fw_host_flow6_of(uint32_t flags, struct mbuf *m, const struct in6_addr *src
     return g_track;
 }
 
-void fw_host_record6(const struct fw_host_flow6 *f) { (void)f; g_recorded++; }
+void fw_host_record6(uint32_t net, const struct fw_host_flow6 *f) { EXPECT(net == 0); (void)f; g_recorded++; }
 
 /* ---- the histories ---- */
 
@@ -539,9 +545,9 @@ static void op_route(void)
     struct in6_addr dst = address(), src;
     g_default = next() % 8 == 0 ? NULL : &g_eth;
     memset(&src, 0xee, sizeof(src));
-    ipv6_source_for(&dst, &src);
+    ipv6_source_for(0, &dst, &src);
     mix(&src, sizeof(src));
-    struct netif *nif = ipv6_route(&dst);
+    struct netif *nif = ipv6_route(0, &dst);
     note(21, nif == NULL ? 2 : nif_index(nif));
     if (nif != NULL)
         netif_put(nif);

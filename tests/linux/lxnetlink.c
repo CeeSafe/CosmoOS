@@ -302,6 +302,7 @@ static void refused(void)
         CHECK(sc3(LX_setresuid, 1000, 1000, 1000) == 0);
         up.flags = 0;
         asked(SETLINK, ACK, &up, sizeof(up));
+        attr(3, "lo", 3);
         CHECK(sent(mine) > 0 && answer(mine) == -E_PERM);
         lx_exit(g_failed);
     }
@@ -362,10 +363,11 @@ int main(int argc, char **argv)
     static const char *const names[] = { "ports", "links", "addrs", "routes", "reads", "refused", "news" };
     (void)argc;
     (void)argv;
-    if (sc1(UNSHARE, NEWNET) == 0 || sc1(UNSHARE, NEWUSER | NEWNET) == 0) {   /* Linux: lo is there, and down */
-        struct ifinfomsg up = { .index = 1, .flags = 1, .change = 1 };
+    if (sc1(UNSHARE, NEWNET) == 0 || sc1(UNSHARE, NEWUSER | NEWNET) == 0) {   /* lo is there, and down */
+        struct ifinfomsg up = { .flags = 1, .change = 1 };
         int s = opened(0);
         asked(SETLINK, ACK, &up, sizeof(up));
+        attr(3, "lo", 3);
         CHECK(sent(s) > 0 && answer(s) == 0);
         sc1(LX_close, s);
     }

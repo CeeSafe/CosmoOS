@@ -44,6 +44,7 @@ extern "C" {
         csum_flags: u16;
         csum_start: u16;
         csum_offset: u16;
+        net: u32;
     }
     struct mbuf {
         data: *mut u8;
@@ -60,6 +61,7 @@ extern "C" {
         tclass: AtomicU8;
         ttl: AtomicU32;
         hops: AtomicU32;
+        net: u32;
     }
     struct netif {
         obj: kobject;
@@ -273,12 +275,15 @@ extern "C" {
     fn net_use_rank(held: *netaddr, how: *net_use, dst: *netaddr) -> u32;
     fn net_use_mark(u: *net_use, m: *mut mbuf, v6: bool);
     fn net_use_hash(local: *netaddr, remote: *netaddr) -> u32;
-    fn netif_owns_ipv4(addr: u32) -> bool;
-    fn netif_owns_ipv6(a: *in6_addr) -> bool;
-    fn ipv4_path_mtu(dst: u32) -> u32;
-    fn ipv6_route(dst: *in6_addr) -> *mut netif;
-    fn ipv4_source_for(dst: u32) -> u32;
-    fn ipv6_source_for(dst: *in6_addr, src: *mut in6_addr);
+    fn netif_owns_ipv4(net: u32, addr: u32) -> bool;
+    fn netif_owns_ipv6(net: u32, a: *in6_addr) -> bool;
+    fn netns_here() -> u32;
+    fn netns_get(net: u32) -> u32;
+    fn netns_put(net: u32);
+    fn ipv4_path_mtu(net: u32, dst: u32) -> u32;
+    fn ipv6_route(net: u32, dst: *in6_addr) -> *mut netif;
+    fn ipv4_source_for(net: u32, dst: u32) -> u32;
+    fn ipv6_source_for(net: u32, dst: *in6_addr, src: *mut in6_addr);
     fn ipv4_output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32;
     fn ipv6_output(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, hoplimit: u8) -> i32;
     /// Timer operations on a pcb's timers, under the pcb lock: none sleeps.
@@ -362,7 +367,7 @@ extern "C" {
 
 extern "C" {
     /// icmp6.cee: what the path to `dst` takes, 0 when nothing has been learnt.
-    fn ipv6_pmtu_learnt(dst: *in6_addr) -> u32;
+    fn ipv6_pmtu_learnt(net: u32, dst: *in6_addr) -> u32;
     /// addr6.cee: what a router said an interface's link takes, or 0.
     fn addr6_link_mtu(index: u32) -> u32;
 }
@@ -474,6 +479,8 @@ const OPT_KEEP_OFF: u32 = 1;
 const OPT_LINGER_ABORT: u32 = 2;
 const OPT_NODELAY: u32 = 4;
 const OPT_CORK: u32 = 8;
+/// Not a program's: closed by its socket and not done yet, it holds its network itself, as on Linux (letGo).
+const OPT_HOLDS: u32 = 16;
 /// How long a corked connection keeps less than a segment back, Linux's bound.
 const CORK_NS: u64 = 200_000_000;
 /// Linux's bounds for the keepalive options (MAX_TCP_KEEPIDLE, MAX_TCP_KEEPINTVL, MAX_TCP_KEEPCNT).
@@ -765,6 +772,7 @@ unsafe fn pcbPut(p: *mut tcp_pcb) {
         stateOf(p) == TCP_CLOSED && List.isEmpty(borrow Ptr.toBorrow(p as *tcp_pcb).hash_link as *list_node),
         "a freed pcb is closed and out of the table",
     );
+    letGo(p);
     tcp_ring_free(sndbufOf(p));
     tcp_ring_free(rcvbufOf(p));
     kfree(Ptr.toBorrow(p as *tcp_pcb).syncache as *mut void);
@@ -820,7 +828,7 @@ unsafe fn portInUseLocked(port: u16, addr: *netaddr, want: *mut tcp_pcb, share: 
 /// Table lock held. Is there a connection between these two ends already, `selfPcb`'s aside? A shared port could
 /// otherwise make a second one.
 /// Safety: both point to netaddrs.
-unsafe fn connectedLocked(local: *netaddr, remote: *netaddr, selfPcb: *mut tcp_pcb) -> bool {
+unsafe fn connectedLocked(net: u32, local: *netaddr, remote: *netaddr, selfPcb: *mut tcp_pcb) -> bool {
     let head = bucketOf(Ptr.toBorrow(local).port);
     var node = linkAfter(head);
     while (node != head) {
@@ -829,7 +837,8 @@ unsafe fn connectedLocked(local: *netaddr, remote: *netaddr, selfPcb: *mut tcp_p
         let b = Ptr.toBorrow(p as *tcp_pcb);
         let st = stateOf(p);
         if (p != selfPcb && st != TCP_LISTEN && st != TCP_CLOSED && st != TCP_TIME_WAIT &&
-            b.local.port == Ptr.toBorrow(local).port && b.remote.port == Ptr.toBorrow(remote).port &&
+            b.use_.net == net && b.local.port == Ptr.toBorrow(local).port &&
+            b.remote.port == Ptr.toBorrow(remote).port &&
             netaddr_addr_equal(borrow b.local as *netaddr, local) &&
             netaddr_addr_equal(borrow b.remote as *netaddr, remote)) {
             return true;
@@ -872,7 +881,7 @@ unsafe fn tableBind(p: *mut tcp_pcb, local: *netaddr, remote: *netaddr) -> i32 {
     if (port == 0) {
         port = pickEphemeralLocked(local, p);
     }
-    if (port == 0 || portInUseLocked(port, local, p, true) || (!remote.isNull() && connectedLocked(local, remote, p))) {
+    if (port == 0 || portInUseLocked(port, local, p, true) || (!remote.isNull() && connectedLocked(Ptr.toBorrow(p as *tcp_pcb).use_.net, local, remote, p))) {
         spin_unlock_irqrestore(tableLock(), s);
         return -EADDRINUSE;
     }
@@ -916,11 +925,11 @@ unsafe fn tableRemove(p: *mut tcp_pcb) {
     }
 }
 
-/// The connection for (local, remote), else the listener whose address says most of local (its own, a wildcard, a
+/// Network `net`'s connection for (local, remote), else the listener whose address says most of local (its own, a wildcard, a
 /// dual ::), else null; referenced (the caller locks and puts). Of listeners that share the port each flow has its
 /// own.
 /// Safety: both point to netaddrs.
-unsafe fn lookup(local: *netaddr, remote: *netaddr) -> *mut tcp_pcb {
+unsafe fn lookup(net: u32, local: *netaddr, remote: *netaddr) -> *mut tcp_pcb {
     let l = Ptr.toBorrow(local);
     let r = Ptr.toBorrow(remote);
     var found = 0 as *mut tcp_pcb;
@@ -934,7 +943,7 @@ unsafe fn lookup(local: *netaddr, remote: *netaddr) -> *mut tcp_pcb {
         let p = ofHash(node);
         node = linkAfter(node);
         let b = Ptr.toBorrow(p as *tcp_pcb);
-        if (b.local.port != l.port) {
+        if (b.local.port != l.port || b.use_.net != net) {
             continue;
         }
         let plocal = borrow b.local as *netaddr;
@@ -1034,6 +1043,7 @@ unsafe fn pcbNew(family: u16) -> *mut tcp_pcb {
     b.refs.storeWith(2, StoreOrdering.Relaxed);
     b.state.storeWith(TCP_CLOSED, StoreOrdering.Relaxed);
     tcp_floor_mark_live(p);
+    b.use_.net = netns_here();
     b.local.family = family;
     b.remote.family = family;
     b.path_mss = familyMss(family);
@@ -1193,17 +1203,17 @@ unsafe fn oooDrain(p: *mut tcp_pcb, finOut: borrow mut bool) {
 /// path MTU cache and the netif registry: never under a pcb lock (N5).
 /// Safety: `remote` points to a netaddr.
 @export("tcp_path_mss")
-unsafe fn pathMss(family: u16, remote: *netaddr) -> u16 {
+unsafe fn pathMss(net: u32, family: u16, remote: *netaddr) -> u16 {
     let r = Ptr.toBorrow(remote);
     if (family == AF_INET) {
-        let lo = (ntohl(r.v4) >> 24) == 127 || netif_owns_ipv4(r.v4);
-        let mtu = ipv4_path_mtu(r.v4);
+        let lo = (ntohl(r.v4) >> 24) == 127 || netif_owns_ipv4(net, r.v4);
+        let mtu = ipv4_path_mtu(net, r.v4);
         let mss = if (mtu > 40 + 256) mtu - 40 else 256;
         let cap = if (lo) TCP_MSS_LO else TCP_MSS_V4 as u32;
         return truncate<u16>(if (mss < cap) mss else cap);
     }
     let v6 = borrow r.v6 as *in6_addr;
-    let nif = ipv6_route(v6);
+    let nif = ipv6_route(net, v6);
     if (nif.isNull()) {
         return TCP_MSS_V6;
     }
@@ -1215,7 +1225,7 @@ unsafe fn pathMss(family: u16, remote: *netaddr) -> u16 {
         return mss;
     }
     // Both 1280 at least when there is one: the path's, and what a router said the link takes.
-    let learnt = ipv6_pmtu_learnt(v6);
+    let learnt = ipv6_pmtu_learnt(net, v6);
     let said = addr6_link_mtu(index);
     let least = if (learnt == 0 || (said != 0 && said < learnt)) said else learnt;
     return if (least != 0 && least - 60 < mss as u32) truncate<u16>(least - 60) else mss;
@@ -1250,13 +1260,14 @@ struct Batch {
     segs: [Seg; 16];
     n: usize;
     quiet: bool;
+    net: u32; // whose packets a segment without a connection is
 }
 
 @constant
 fn emptyAddr() -> Addr => Addr { family: 0, port: 0, bytes: [0; 16] };
 
 @constant
-fn emptyBatch() -> Batch => Batch { segs: [Seg { m: 0, src: emptyAddr(), dst: emptyAddr() }; 16], n: 0, quiet: false };
+fn emptyBatch() -> Batch => Batch { segs: [Seg { m: 0, src: emptyAddr(), dst: emptyAddr() }; 16], n: 0, quiet: false, net: 0 };
 
 /// An empty batch: every call starts from this one copy (building one field by field cost the C's in-place zeroing
 /// several copies of its 776 bytes).
@@ -1385,6 +1396,8 @@ fn buildRaw(
         if (mssOption != 0) {
             putSynOptions(m, mssOption, scale, sack);
         }
+        let mb = Ptr.toBorrowMut(m);
+        mb.pkt.net = b.net;
         segChecksum(m, src, dst);
         return batchPush(b, m, src, dst);
     }
@@ -1546,13 +1559,13 @@ unsafe fn seqOf(m: *mbuf) -> u32 {
 /// No lock. A segment of the connection (local, remote) was too long for the interface it goes by; true
 /// when it was cut anew and sent.
 /// Safety: thread context.
-unsafe fn tooLong(local: borrow Addr, remote: borrow Addr, seq: u32) -> bool {
+unsafe fn tooLong(net: u32, local: borrow Addr, remote: borrow Addr, seq: u32) -> bool {
     var lw: [u32; 5] = [0; 5];
     var rw: [u32; 5] = [0; 5];
     let r = naOf(mut rw, remote) as *netaddr;
     let overhead: u32 = if (local.family == AF_INET) 40 else 60;
-    let mtu = pathMss(local.family, r) as u32 + overhead;
-    return shorten(naOf(mut lw, local) as *netaddr, r, seq, truncate<u16>(mtu), true); // all before it has left
+    let mtu = pathMss(net, local.family, r) as u32 + overhead;
+    return shorten(net, naOf(mut lw, local) as *netaddr, r, seq, truncate<u16>(mtu), true); // all before it has left
 }
 
 /// No lock. The only place TCP transmits: a quiet batch is freed, whatever it holds, and counted. Returns the
@@ -1576,7 +1589,8 @@ fn sendBatch(b: borrow mut Batch) -> i32 {
         let seg = borrow b.segs[i];
         var rc: i32 = 0;
         unsafe {
-            let seq = seqOf(seg.m as *mbuf); // read while the packet is ours
+            let seq = seqOf(seg.m as *mbuf); // both read while the packet is ours
+            let net = Ptr.toBorrow(seg.m as *mbuf).pkt.net;
             if (seg.src.family == AF_INET) {
                 rc = ipv4_output(
                     seg.m as *mut mbuf,
@@ -1597,7 +1611,7 @@ fn sendBatch(b: borrow mut Batch) -> i32 {
             if (rc == -EMSGSIZE) {
                 // The interface's MTU was lowered under the connection (netif_set_mtu): it cuts its data anew, as for a
                 // router's word that a segment was too long, and there is nothing more to send of this batch's size.
-                rc = if (tooLong(borrow seg.src, borrow seg.dst, seq)) 0 else rc;
+                rc = if (tooLong(net, borrow seg.src, borrow seg.dst, seq)) 0 else rc;
             }
         }
         if (rc == 0) {
@@ -2191,11 +2205,13 @@ unsafe fn speaks(p: *mut tcp_pcb, family: u16) -> bool {
 @export("tcp_bind")
 unsafe fn bind(p: *mut tcp_pcb, local: *netaddr) -> i32 {
     let l = Ptr.toBorrow(local);
+    let net = Ptr.toBorrow(p as *tcp_pcb).use_.net;
     if (!speaks(p, l.family)) {
         return -EAFNOSUPPORT;
     }
     if (!netaddr_is_unspecified(local)) {
-        let ours = if (l.family == AF_INET) netif_owns_ipv4(l.v4) else netif_owns_ipv6(borrow l.v6 as *in6_addr);
+        let ours = if (l.family == AF_INET) netif_owns_ipv4(net, l.v4)
+            else netif_owns_ipv6(net, borrow l.v6 as *in6_addr);
         if (!ours) {
             return -EADDRNOTAVAIL;
         }
@@ -2299,27 +2315,28 @@ unsafe fn connect(p: *mut tcp_pcb, remote: *netaddr) -> i32 {
     if (r.port == 0 || netaddr_is_unspecified(remote)) {
         return -EINVAL;
     }
+    let net = Ptr.toBorrow(p as *tcp_pcb).use_.net;
     var local = localOf(p);
     local.family = r.family; // a dual pcb's :: is any IPv4 address too, and both are all zeros
     var words: [u32; 5] = [0; 5];
     let localAt = naOf(borrow mut words, borrow local);
     if (netaddr_is_unspecified(localAt as *netaddr)) {
         if (local.family == AF_INET) {
-            let src = ipv4_source_for(r.v4);
+            let src = ipv4_source_for(net, r.v4);
             if (src == 0) {
                 return -ENETUNREACH;
             }
             let la = Ptr.toBorrowMut(localAt);
             la.v4 = src;
         } else {
-            ipv6_source_for(borrow r.v6 as *in6_addr, borrow mut Ptr.toBorrowMut(localAt).v6 as *mut in6_addr);
+            ipv6_source_for(net, borrow r.v6 as *in6_addr, borrow mut Ptr.toBorrowMut(localAt).v6 as *mut in6_addr);
             if (in6_is_unspecified(borrow Ptr.toBorrow(localAt as *netaddr).v6 as *in6_addr)) {
                 return -ENETUNREACH;
             }
         }
     }
     // Decided here, before the lock: it reads the netif registry.
-    let pathMssValue = pathMss(local.family, remote);
+    let pathMssValue = pathMss(net, local.family, remote);
     var b = EMPTY_BATCH;
     let s = spin_lock_irqsave(lockOf(p));
     let st = stateOf(p);
@@ -2642,6 +2659,10 @@ unsafe fn close(p: *mut tcp_pcb) {
         orphanFinWait2(p);
     }
     // Otherwise already closing: it ends on its own (FIN_WAIT_2 arms its timeout when reached).
+    if (!killed && !more && stateOf(p) != TCP_TIME_WAIT && stateOf(p) != TCP_CLOSED) {
+        let _ = netns_get(pb.use_.net); // what it still has to send goes out though nobody is left in there
+        pb.opts |= OPT_HOLDS;
+    }
     spin_unlock_irqrestore(lockOf(p), s);
     sendBatch(borrow mut b);
     putKids(mut kids);
@@ -2675,6 +2696,7 @@ struct Kids {
 /// Listener lock held: up to 16 children off its queue, each reset (into `b`) and ended unless it already was.
 /// Safety: `p` is a live listener, locked; `kids` is empty.
 unsafe fn takeKids(p: *mut tcp_pcb, b: borrow mut Batch, kids: borrow mut Kids) {
+    b.net = Ptr.toBorrow(p as *tcp_pcb).use_.net;
     let head = borrow mut Ptr.toBorrowMut(p).accept_queue as *mut list_node;
     while (kids.n < 16 && !List.isEmpty(head as *list_node)) {
         let link = linkAfter(head);
@@ -2959,9 +2981,20 @@ unsafe fn sackInput(p: *mut tcp_pcb, g: borrow In) -> bool {
     return news;
 }
 
+/// Its network may go, if this was the last to hold it.
+/// Safety: `p` is a live pcb, locked or nobody else's.
+unsafe fn letGo(p: *mut tcp_pcb) {
+    let b = Ptr.toBorrowMut(p);
+    if ((b.opts & OPT_HOLDS) != 0) {
+        b.opts &= ~OPT_HOLDS;
+        netns_put(b.use_.net);
+    }
+}
+
 /// Safety: `p` is a live pcb, locked.
 unsafe fn enterTimeWait(p: *mut tcp_pcb) {
     setState(p, TCP_TIME_WAIT);
+    letGo(p); // it has nothing to say any more but to repeat its last word
     disarmRexmit(p);
     timer_cancel(timerOf(p, WORK_DELACK));
     timer_cancel(timerOf(p, WORK_KEEP));
@@ -3087,6 +3120,7 @@ unsafe fn listenInput(
         cb.keep_cnt = lb.keep_cnt;
         cb.opts = lb.opts;
         cb.use_.uid = lb.use_.uid;
+        cb.use_.net = lb.use_.net;
         cb.use_.dual.storeWith(lb.use_.dual.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
         cb.use_.port.storeWith(lb.use_.port.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
         cb.use_.tos.storeWith(lb.use_.tos.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
@@ -3309,6 +3343,7 @@ unsafe fn input(nif: *mut netif, packet: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_h
 
     var b = EMPTY_BATCH;
     b.quiet = quiet;
+    b.net = Ptr.toBorrow(m as *mbuf).pkt.net;
     var wake = 0 as *mut socket;
     var wakeListener = 0 as *mut socket;
     var killed = false;
@@ -3317,7 +3352,7 @@ unsafe fn input(nif: *mut netif, packet: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_h
     var words2: [u32; 5] = [0; 5];
     let dstAt = naOf(borrow mut words, borrow g.dst);
     let srcAt = naOf(borrow mut words2, borrow g.src);
-    var p = lookup(dstAt as *netaddr, srcAt as *netaddr);
+    var p = lookup(b.net, dstAt as *netaddr, srcAt as *netaddr);
     var s: usize = 0;
     if (!p.isNull()) {
         s = spin_lock_irqsave(lockOf(p));
@@ -3696,14 +3731,14 @@ unsafe fn inputLocked(
 /// quoted segment is one of ours still in flight (RFC 5927) -- and resends what was too large. True if it did.
 /// Safety: both point to netaddrs.
 @export("tcp_pmtu_notify")
-unsafe fn pmtuNotify(local: *netaddr, remote: *netaddr, seq: u32, mtu: u16) -> bool =>
-    shorten(local, remote, seq, mtu, false);
+unsafe fn pmtuNotify(net: u32, local: *netaddr, remote: *netaddr, seq: u32, mtu: u16) -> bool =>
+    shorten(net, local, remote, seq, mtu, false);
 
 /// pmtuNotify, or its like for a segment that our own interface refused: then what goes again starts with that one
 /// (`only`), where a router's word leaves open what of the segments before it got through.
 /// Safety: as pmtuNotify.
-unsafe fn shorten(local: *netaddr, remote: *netaddr, seq: u32, mtu: u16, only: bool) -> bool {
-    let p = lookup(local, remote);
+unsafe fn shorten(net: u32, local: *netaddr, remote: *netaddr, seq: u32, mtu: u16, only: bool) -> bool {
+    let p = lookup(net, local, remote);
     if (p.isNull()) {
         return false;
     }
@@ -3953,11 +3988,12 @@ fn testResetRtoBackoffMax() {
 }
 
 /// tcp.h's tcp_list: every pcb of `family` in the table, chosen under the table lock; writes at most `max` and
-/// returns how many there are.
+/// returns how many there are. Those of the caller's network.
 /// Safety: `out` has room for `max`.
 @export("tcp_list")
 unsafe fn list(out: *mut tcp_sock_info, max: u32, family: u16) -> u32 {
     var n: u32 = 0;
+    let net = netns_here();
     let s = spin_lock_irqsave(tableLock());
     for (bucket in 0..TCP_HASH_SIZE) {
         let head = borrow mut HASH[bucket] as *mut list_node;
@@ -3966,7 +4002,7 @@ unsafe fn list(out: *mut tcp_sock_info, max: u32, family: u16) -> u32 {
             let p = ofHash(node);
             node = linkAfter(node);
             let pb = Ptr.toBorrow(p as *tcp_pcb);
-            if (pb.local.family != family) {
+            if (pb.local.family != family || pb.use_.net != net) {
                 continue;
             }
             if (n < max) {

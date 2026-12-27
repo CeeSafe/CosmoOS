@@ -6,6 +6,9 @@
 // for, a request for one finds it among them, and news is the difference of two lists, the one before a change and the
 // one after it, so a listener hears of a change whoever made it: a program here, netctl, DHCP, a router, a cable.
 //
+// All of it is of one network (netns.cee): the socket's, which netlink.cee has the caller act in. A link can be made in
+// another, or go there: a pair with an end in each is how a container's network is joined to the machine's.
+//
 // Changes are PRIV_NET's, and go to the calls that netctl and the interface requests use. What this network does not
 // have is refused, not taken and ignored: an interface has one IPv4 address, there is one table, and routes have no
 // metric (one given is taken without effect, as SIOCADDRT's is).
@@ -39,7 +42,7 @@ extern "C" {
         tx_errors: AtomicU64;
     }
     struct netif_info {
-        name: [u8; 8];
+        name: [u8; 16];
         index: u32;
         flags: u32;
         mtu: u32;
@@ -49,9 +52,13 @@ extern "C" {
         gateway: u32;
         ip6_ll: in6_addr;
         stats: netif_stats;
+        kind: u32;
+        peer: u32;
+        peer_net: u32;
+        master: u32;
     }
     struct ipv4_route_info {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         dst: u32;
         mask: u32;
         gateway: u32;
@@ -61,11 +68,11 @@ extern "C" {
         ip: u32;
         mac: [u8; 6];
         complete: bool;
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         fixed: bool;
     }
     struct cosmo_netctl_addr6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         addr: [u8; 16];
         prefix: u8;
         state: u8;
@@ -74,14 +81,14 @@ extern "C" {
         preferred_ms: u32;
     }
     struct cosmo_netctl_route6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         dst: [u8; 16];
         gateway: [u8; 16];
         prefix: u8;
         origin: u8;
     }
     struct cosmo_netctl_neigh6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         addr: [u8; 16];
         mac: [u8; 6];
         state: u8;
@@ -94,7 +101,8 @@ extern "C" {
     const NETIF_MAX: u32 = 32;
     const IPV4_ROUTES_MAX: u32 = 65;
     const ARP_TABLE_SIZE: u32 = 64;
-    const COSMO_NETCTL_MAX_ADDRS6: u32 = 24;
+    const COSMO_NETCTL_MAX_ADDRS6: u32 = 64;
+    const COSMO_NETCTL_MAX_ROUTES6: u32 = 64;
     const COSMO_NETCTL_ADDR6_TENTATIVE: u8 = 1;
     const COSMO_NETCTL_ADDR6_DUPLICATE: u8 = 3;
     const COSMO_NETCTL_ORIGIN6_LINK: u8 = 0;
@@ -106,14 +114,17 @@ extern "C" {
     fn netif_info_by_index(index: u32, out: *mut netif_info) -> bool;
     fn netif_find(name: *CChar) -> *mut netif;
     fn netif_put(nif: *mut netif);
+    fn netif_find_index(net: u32, index: u32) -> *mut netif;
+    fn netif_move(nif: *mut netif, net: u32, name: *CChar) -> i32;
+    fn netif_rename(nif: *mut netif, name: *CChar) -> i32;
     fn netif_set_ipv4(nif: *mut netif, addr: u32, mask: u32, gateway: u32);
     fn netif_set_mtu(nif: *mut netif, mtu: u32) -> i32;
     fn netif_set_up(nif: *mut netif, up: bool);
-    fn netif_owns_ipv4(addr: u32) -> bool;
-    fn netif_owns_ipv6(a: *in6_addr) -> bool;
-    fn ipv4_route(dst: u32) -> *mut netif;
+    fn netif_owns_ipv4(net: u32, addr: u32) -> bool;
+    fn netif_owns_ipv6(net: u32, a: *in6_addr) -> bool;
+    fn ipv4_route(net: u32, dst: u32) -> *mut netif;
     fn ipv4_route_list(out: *mut ipv4_route_info, max: u32) -> u32;
-    fn ipv4_source_for(dst: u32) -> u32;
+    fn ipv4_source_for(net: u32, dst: u32) -> u32;
     fn arp_list(out: *mut arp_info, max: u32) -> u32;
     fn arp_flush(nif: *mut netif);
     fn arp_set(nif: *mut netif, ip: u32, mac: *u8, fixed: bool) -> i32;
@@ -121,8 +132,8 @@ extern "C" {
     fn arp_delete(nif: *netif, ip: u32);
     fn net_work_init(w: *mut net_work, run: extern "C" fn(*mut void), arg: *mut void);
     fn net_work_queue(w: *mut net_work) -> bool;
-    fn ipv6_route(dst: *in6_addr) -> *mut netif;
-    fn ipv6_source_for(dst: *in6_addr, src: *mut in6_addr);
+    fn ipv6_route(net: u32, dst: *in6_addr) -> *mut netif;
+    fn ipv6_source_for(net: u32, dst: *in6_addr, src: *mut in6_addr);
 }
 
 extern "C" {
@@ -131,14 +142,28 @@ extern "C" {
     fn nd_list(out: *mut cosmo_netctl_neigh6, most: u32) -> u32;
     fn addr6_list_addresses(out: *mut cosmo_netctl_addr6, most: u32) -> u32;
     fn addr6_list_routes(out: *mut cosmo_netctl_route6, most: u32) -> u32;
-    fn addr6_route(dst: *in6_addr, hop: *mut in6_addr) -> u32;
+    fn addr6_route(net: u32, dst: *in6_addr, hop: *mut in6_addr) -> u32;
     fn addr6_set_address(nif: *mut netif, addr: *in6_addr, prefix: u8, add: bool) -> i32;
     fn addr6_set_route(nif: *mut netif, dst: *in6_addr, prefix: u8, gateway: *in6_addr, add: bool) -> i32;
+    /// netns.cee, netdev.cee, and nsfs.cee's: the network that a file of the caller's names, or that a process is in,
+    /// held for the caller.
+    fn netns_here() -> u32;
+    fn netns_act(net: u32) -> u32;
+    fn netns_get(net: u32) -> u32;
+    fn netns_put(net: u32);
+    fn netns_nth(i: u32, out: *mut u32) -> bool;
+    fn veth_make(net: u32, name: *CChar, mac: *u8, there: u32, other: *CChar, otherMac: *u8) -> i32;
+    fn bridge_make(net: u32, name: *CChar, mac: *u8) -> i32;
+    fn bridge_join(bridge: *mut netif, nif: *mut netif) -> i32;
+    fn bridge_part(nif: *mut netif);
+    fn netdev_remove(nif: *mut netif) -> i32;
+    fn nsfs_net_of(fd: i32, pid: u32, out: *mut u32) -> i32;
     /// netlink.cee.
     fn netlink_deliver(s: *mut socket, data: *u8, len: u32, groups: u32) -> i32;
-    fn netlink_tell(groups: u32, data: *u8, len: u32);
+    fn netlink_tell(net: u32, groups: u32, data: *u8, len: u32);
     fn netlink_port(s: *mut socket) -> u32;
     fn netlink_heard() -> bool;
+    fn netlink_heard_in(net: u32) -> bool;
 }
 
 // ---- Linux's numbers (uapi/linux/{netlink,rtnetlink,if_link,if_addr,neighbour}.h) ----
@@ -173,7 +198,13 @@ const GROUP_ROUTE4: u32 = 0x40;
 const GROUP_ADDR6: u32 = 0x100;
 const GROUP_ROUTE6: u32 = 0x400;
 
+/// netdev.cee's NETDEV_*.
+const VETH: u32 = 1;
+const BRIDGE: u32 = 2;
+const NETNS_MAX: u32 = 128;
+
 const AF_UNSPEC: u8 = 0;
+const AF_BRIDGE: u8 = 7;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 
@@ -182,15 +213,27 @@ const IFLA_ADDRESS: u16 = 1;
 const IFLA_BROADCAST: u16 = 2;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
+const IFLA_LINK: u16 = 5;
 const IFLA_QDISC: u16 = 6;
 const IFLA_STATS: u16 = 7;
+const IFLA_MASTER: u16 = 10;
 const IFLA_TXQLEN: u16 = 13;
 const IFLA_OPERSTATE: u16 = 16;
 const IFLA_LINKMODE: u16 = 17;
+const IFLA_LINKINFO: u16 = 18; // its own attributes: what kind of link, the kind's own, and what kind its master is
+const INFO_KIND: u16 = 1;
+const INFO_DATA: u16 = 2;
+const INFO_SLAVE_KIND: u16 = 4;
+const VETH_INFO_PEER: u16 = 1; // a link's fields and attributes: the other end's
+const IFLA_NET_NS_PID: u16 = 19;
 const IFLA_STATS64: u16 = 23;
 const IFLA_GROUP: u16 = 27;
+const IFLA_NET_NS_FD: u16 = 28;
 const IFLA_EXT_MASK: u16 = 29;
+const IFLA_NUM_TX_QUEUES: u16 = 31;
+const IFLA_NUM_RX_QUEUES: u16 = 32;
 const IFLA_CARRIER: u16 = 33;
+const IFLA_LINK_NETNSID: u16 = 37;
 const IFLA_ALT_IFNAME: u16 = 53;
 const IFF_UP: u32 = 1;
 const IFF_BROADCAST: u32 = 2;
@@ -251,12 +294,14 @@ const ENOENT: i32 = 2;
 const ESRCH: i32 = 3;
 const ENOMEM: i32 = 12;
 const EEXIST: i32 = 17;
+const ENOSPC: i32 = 28;
 const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
 const EOPNOTSUPP: i32 = 95;
 const EAFNOSUPPORT: i32 = 97;
 const EADDRNOTAVAIL: i32 = 99;
 const ENETUNREACH: i32 = 101;
+const ERANGE: i32 = 34;
 
 const NOT: u32 = 0xFFFFFFFF;
 const FOREVER: u32 = 0xFFFFFFFF;
@@ -281,7 +326,11 @@ struct Item {
     index: u32;
     state: u32; // a link's IFF_*, an address's IFA_F_*, a neighbour's NUD_*
     mtu: u32;
-    name: [u8; 8];
+    name: [u8; 16];
+    device: u32; // NETDEV_*, of a link
+    peer: u32;   // the index of a pair's other end, and the network that is in
+    peerNet: u32;
+    master: u32; // the index of the bridge it is a port of
     mac: [u8; 6];
     addr: [u8; 16]; // the address, the destination, the neighbour
     via: [u8; 16];  // a route's gateway; an IPv4 address's broadcast
@@ -290,13 +339,16 @@ struct Item {
     preferred: u32;
 }
 
+/// Room for a struct netif_info.
+const INFO: [u64; 18] = [0; 18];
+
 /// The most items of one kind, and of all but the neighbours, which nothing asks for together.
 const MOST: u32 = 160;
 const MOST_NEWS: u32 = NETIF_MAX * 3 + COSMO_NETCTL_MAX_ADDRS6 + IPV4_ROUTES_MAX + 64;
 
 fn nothing(kind: u8, family: u8) -> Item => Item {
-    kind: kind, family: family, prefix: 0, scope: SCOPE_GLOBAL, origin: 0, index: 0, state: 0, mtu: 0, name: [0; 8],
-    mac: [0; 6], addr: [0; 16], via: [0; 16], from: [0; 16], valid: FOREVER, preferred: FOREVER,
+    kind: kind, family: family, prefix: 0, scope: SCOPE_GLOBAL, origin: 0, index: 0, state: 0, mtu: 0, name: [0; 16],
+    device: 0, peer: 0, peerNet: 0, master: 0, mac: [0; 6], addr: [0; 16], via: [0; 16], from: [0; 16], valid: FOREVER, preferred: FOREVER,
 };
 
 /// Room for `most` items, and how many it has.
@@ -390,6 +442,10 @@ unsafe fn collectLinks(l: borrow mut Items, ifs: *netif_info, n: u32, links: boo
             i.mtu = f.mtu;
             i.name = f.name;
             i.mac = f.mac;
+            i.device = f.kind;
+            i.peer = f.peer;
+            i.peerNet = f.peer_net;
+            i.master = f.master;
             keep(mut l, i);
         }
         if (addresses && f.addr != 0) {
@@ -424,7 +480,7 @@ unsafe fn collectLinks(l: borrow mut Items, ifs: *netif_info, n: u32, links: boo
 
 /// The index of the interface named `name`, or 0.
 /// Safety: as collectLinks.
-unsafe fn indexOf(ifs: *netif_info, n: u32, name: borrow [u8; 8]) -> u32 {
+unsafe fn indexOf(ifs: *netif_info, n: u32, name: borrow [u8; 16]) -> u32 {
     for (k in 0..n as usize) {
         let f = Ptr.toBorrow(ifs.add(k));
         if (f.name == *name) {
@@ -484,7 +540,7 @@ unsafe fn collectRoutes(l: borrow mut Items, ifs: *netif_info, n: u32, room: *mu
         keep(mut l, i);
     }
     let six = room as *mut cosmo_netctl_route6;
-    let s = addr6_list_routes(six, 32);
+    let s = addr6_list_routes(six, COSMO_NETCTL_MAX_ROUTES6);
     for (k in 0..s as usize) {
         let r = Ptr.toBorrow(six.add(k) as *cosmo_netctl_route6);
         var i = nothing(ROUTE, AF_INET6);
@@ -544,7 +600,7 @@ unsafe fn collectNeighbours(l: borrow mut Items, ifs: *netif_info, n: u32, room:
 unsafe fn collect(kinds: u32, most: u32) -> Items {
     var l = itemsOf(most);
     let ifs = kzalloc(NETIF_MAX as usize * layoutOf<netif_info>().size) as *mut netif_info;
-    let room = kzalloc(8192); // the longest of the listings: 65 routes of 28 bytes, 64 neighbours, 24 addresses
+    let room = kzalloc(8192); // the longest of the listings: 65 routes of 32 bytes, 64 of 52 or addresses of 44, 64 neighbours
     if (l.at.isNull() || ifs.isNull() || room.isNull()) {
         kfree(l.at as *mut void);
         l.at = 0 as *mut Item;
@@ -605,7 +661,7 @@ fn put64(b: SliceMut<u8>, at: usize, v: u64) {
 unsafe fn flush(w: borrow mut Writer) {
     if (w.used != 0 && !w.lost) {
         if (w.to.isNull()) {
-            netlink_tell(w.groups, w.at as *u8, truncate<u32>(w.used));
+            netlink_tell(netns_here(), w.groups, w.at as *u8, truncate<u32>(w.used));
         } else {
             w.lost = netlink_deliver(w.to, w.at as *u8, truncate<u32>(w.used), 0) != 0;
         }
@@ -661,9 +717,9 @@ unsafe fn attributeOf(w: borrow mut Writer, kind: u16, v: Slice<u8>) {
 
 /// A name with its zero, as Linux's.
 /// Safety: as attribute.
-unsafe fn attributeName(w: borrow mut Writer, kind: u16, name: borrow [u8; 8]) {
+unsafe fn attributeName(w: borrow mut Writer, kind: u16, name: borrow [u8; 16]) {
     var n: usize = 0;
-    while (n < 7 && name[n] != 0) {
+    while (n < 15 && name[n] != 0) {
         n += 1;
     }
     attribute(mut w, kind, n + 1)[..n].copyFrom(name[..n]);
@@ -696,7 +752,27 @@ unsafe fn writeLink(w: borrow mut Writer, kind: u16, flags: u16, i: borrow Item)
     attributeOf(mut w, IFLA_QDISC, Slice.fromRaw(queue.ptr, 8));
     attributeOf(mut w, IFLA_ADDRESS, i.mac[..]);
     attribute(mut w, IFLA_BROADCAST, 6).fill(if (loopback) 0 else 0xff);
-    var room = [0u64; 15]; // a struct netif_info
+    if (i.peer != 0) {
+        attribute32(mut w, IFLA_LINK, i.peer);
+        if (i.peerNet != netns_here()) {
+            attribute32(mut w, IFLA_LINK_NETNSID, i.peerNet % NETNS_MAX); // its place among them: a number for it
+        }
+    }
+    if (i.master != 0) {
+        attribute32(mut w, IFLA_MASTER, i.master);
+    }
+    if (i.device != 0 || i.master != 0) {
+        let at = w.used;
+        attribute(mut w, IFLA_LINKINFO, 0);
+        if (i.device != 0) {
+            attributeOf(mut w, INFO_KIND, (if (i.device == VETH) "veth\0" else "bridge\0").bytes());
+        }
+        if (i.master != 0) {
+            attributeOf(mut w, INFO_SLAVE_KIND, "bridge\0".bytes());
+        }
+        put16(SliceMut.fromRaw(w.at, DATAGRAM), at, truncate<u32>((w.used - at) as u64));
+    }
+    var room = INFO; // a struct netif_info
     let info = room[..].ptr as *mut netif_info;
     if (kind == RTM_NEWLINK && netif_info_by_index(i.index, info)) {
         let s = borrow Ptr.toBorrow(info as *netif_info).stats;
@@ -835,16 +911,19 @@ fn field32(m: borrow Message, at: usize) -> u32 =>
     if (HEADER + at + 4 <= m.all.length) wordOf(m.all[HEADER + at..]) else 0;
 
 /// The attribute `kind` behind `fixed` bytes, or an empty slice; the last one counts, as on Linux.
-fn find(m: borrow Message, fixed: usize, kind: u16) -> Slice<u8> {
-    var found = m.all[..0];
-    var at = HEADER + fixed;
-    while (at + 4 <= m.all.length) {
-        let size = read16(m.all, at) as usize;
-        if (size < 4 || at + size > m.all.length) {
+fn find(m: borrow Message, fixed: usize, kind: u16) -> Slice<u8> => findIn(m.all, HEADER + fixed, kind);
+
+/// The same among the attributes of `all` from byte `from` on.
+fn findIn(all: Slice<u8>, from: usize, kind: u16) -> Slice<u8> {
+    var found = all[..0];
+    var at = from;
+    while (at + 4 <= all.length) {
+        let size = read16(all, at) as usize;
+        if (size < 4 || at + size > all.length) {
             break;
         }
-        if ((read16(m.all, at + 2) & 0x3FFF) == kind) {
-            found = m.all[at + 4..at + size];
+        if ((read16(all, at + 2) & 0x3FFF) == kind) {
+            found = all[at + 4..at + size];
         }
         at += (size + 3) / 4 * 4;
     }
@@ -852,12 +931,14 @@ fn find(m: borrow Message, fixed: usize, kind: u16) -> Slice<u8> {
 }
 
 /// Whether every attribute is one of `known`, a bit for each kind below 64: what is not understood is refused.
-fn onlyKnown(m: borrow Message, fixed: usize, known: u64) -> bool {
-    var at = HEADER + fixed;
-    while (at + 4 <= m.all.length) {
-        let size = read16(m.all, at) as usize;
-        let kind = read16(m.all, at + 2) & 0x3FFF;
-        if (size < 4 || at + size > m.all.length || kind > 63 || (known >> kind as u64 & 1) == 0) {
+fn onlyKnown(m: borrow Message, fixed: usize, known: u64) -> bool => onlyKnownIn(m.all, HEADER + fixed, known);
+
+fn onlyKnownIn(all: Slice<u8>, from: usize, known: u64) -> bool {
+    var at = from;
+    while (at + 4 <= all.length) {
+        let size = read16(all, at) as usize;
+        let kind = read16(all, at + 2) & 0x3FFF;
+        if (size < 4 || at + size > all.length || kind > 63 || (known >> kind as u64 & 1) == 0) {
             return false;
         }
         at += (size + 3) / 4 * 4;
@@ -899,7 +980,7 @@ unsafe fn dump(s: *mut socket, m: borrow Message, kind: u8) -> i32 {
     }
     for (k in 0..items.n) {
         let i = Ptr.toBorrow(item(borrow items, k));
-        if (kind == LINK || family == AF_UNSPEC || family == i.family) {
+        if (family == AF_UNSPEC || family == i.family || (kind == LINK && (family != AF_BRIDGE || i.master != 0))) {
             write(mut w, NLM_F_MULTI, i, false);
         }
     }
@@ -911,16 +992,22 @@ unsafe fn dump(s: *mut socket, m: borrow Message, kind: u8) -> i32 {
 }
 
 /// The name an attribute gives, cut to what an interface's can be; all zero without it, or for one too long.
-fn nameIn(a: Slice<u8>) -> [u8; 8] {
-    var name = [0u8; 8];
+fn nameIn(a: Slice<u8>) -> [u8; 16] {
+    var name = [0u8; 16];
     var n: usize = 0;
     while (n < a.length && a[n] != 0) {
         n += 1;
     }
-    if (n < 8) {
+    if (n < 16) {
         name[..n].copyFrom(a[..n]);
     }
     return name;
+}
+
+/// Whether an interface's name among attributes is longer than one can be, for which Linux says -ERANGE.
+fn tooLong(all: Slice<u8>, from: usize) -> bool {
+    let a = findIn(all, from, IFLA_IFNAME);
+    return a.length > 16 || (a.length == 16 && a[15] != 0);
 }
 
 /// The link a message means, by its index or its name.
@@ -950,9 +1037,7 @@ unsafe fn linkOf(m: borrow Message, out: borrow mut Item) -> bool {
 /// The interface with `index`, referenced, or null; what the stack says of it into `info`.
 /// Safety: `info` is a writable netif_info.
 unsafe fn referenced(index: u32, info: *mut netif_info) -> *mut netif =>
-    if (index != 0 && netif_info_by_index(index, info)) netif_find(
-        borrow Ptr.toBorrow(info as *netif_info).name as *[u8; 8] as *CChar,
-    ) else 0 as *mut netif;
+    if (index != 0 && netif_info_by_index(index, info)) netif_find_index(netns_here(), index) else 0 as *mut netif;
 
 /// One link's message.
 /// Safety: as dump.
@@ -981,26 +1066,27 @@ unsafe fn getRoute(s: *mut socket, m: borrow Message) -> i32 {
     i.prefix = if (family == AF_INET) 32 else 128;
     let six = i.addr;
     let dst = wordOf(i.addr[..]);
-    let nif = if (family == AF_INET) ipv4_route(dst) else ipv6_route(as6(borrow six));
+    let net = netns_here();
+    let nif = if (family == AF_INET) ipv4_route(net, dst) else ipv6_route(net, as6(borrow six));
     if (nif.isNull()) {
         return -ENETUNREACH;
     }
     i.index = Ptr.toBorrow(nif as *netif).index;
     netif_put(nif);
     if (family == AF_INET) {
-        put4(mut i.from, ipv4_source_for(dst));
-        if (netif_owns_ipv4(dst)) {
+        put4(mut i.from, ipv4_source_for(net, dst));
+        if (netif_owns_ipv4(net, dst)) {
             i.scope = SCOPE_HOST;
         }
     } else {
         var from = [0u8; 16];
-        ipv6_source_for(as6(borrow six), as6Mut(mut from));
+        ipv6_source_for(net, as6(borrow six), as6Mut(mut from));
         i.from = from;
-        if (netif_owns_ipv6(as6(borrow six))) {
+        if (netif_owns_ipv6(net, as6(borrow six))) {
             i.scope = SCOPE_HOST;
         }
         var hop = [0u8; 16];
-        if (i.scope != SCOPE_HOST && addr6_route(as6(borrow six), as6Mut(mut hop)) == i.index &&
+        if (i.scope != SCOPE_HOST && addr6_route(net, as6(borrow six), as6Mut(mut hop)) == i.index &&
             hop != i.addr) {
             i.via = hop;
         }
@@ -1042,27 +1128,32 @@ unsafe fn gatewayFor(i: borrow mut Item, dst: u32) {
 
 // ---- Changes (PRIV_NET checked) ----
 
-/// A link's: up or down, its MTU. Its address and name are the ones it has.
-/// Safety: thread context.
-unsafe fn setLink(m: borrow Message) -> i32 {
-    var link = nothing(LINK, AF_UNSPEC);
-    if (!linkOf(m, mut link)) {
-        return if ((m.flags & NLM_F_CREATE) != 0) -EOPNOTSUPP else -ENODEV; // no kind of link is made here
+/// What a message about a link may say; of these a queue's length and number are taken without effect, since a packet
+/// here goes at once.
+fn linkSays() -> u64 =>
+    bit(IFLA_ADDRESS) | bit(IFLA_IFNAME) | bit(IFLA_MTU) | bit(IFLA_EXT_MASK) | bit(IFLA_ALT_IFNAME) | bit(IFLA_MASTER) |
+        bit(IFLA_NET_NS_PID) | bit(IFLA_NET_NS_FD) | bit(IFLA_LINKINFO) | bit(IFLA_TXQLEN) | bit(IFLA_NUM_TX_QUEUES) |
+        bit(IFLA_NUM_RX_QUEUES);
+
+/// The network that a link's attributes name, by a file or a process, else the caller's: held for the caller.
+/// Safety: `out` is writable; thread context.
+unsafe fn networkIn(all: Slice<u8>, from: usize, out: *mut u32) -> i32 {
+    let fd = findIn(all, from, IFLA_NET_NS_FD);
+    let pid = findIn(all, from, IFLA_NET_NS_PID);
+    if (fd.length < 4 && pid.length < 4) {
+        out.write(netns_get(netns_here()));
+        return 0;
     }
-    if ((m.flags & NLM_F_CREATE) != 0 && (m.flags & NLM_F_EXCL) != 0) {
-        return -EEXIST;
-    }
-    let mac = find(m, IFINFO, IFLA_ADDRESS);
+    return nsfs_net_of(if (fd.length >= 4) truncate<i32>(wordOf(fd)) else -1, if (pid.length >= 4) wordOf(pid) else 0, out);
+}
+
+/// What changes of the link `nif`, which is called `was` and has `state` and `mtu`: its network, MTU, name, bridge, and
+/// whether it is up, in Linux's order; the first that fails ends it.
+/// Safety: `nif` is referenced and in the caller's network; thread context.
+unsafe fn change(m: borrow Message, nif: *mut netif, link: borrow Item) -> i32 {
+    let mtu = find(m, IFINFO, IFLA_MTU);
     let name = nameIn(find(m, IFINFO, IFLA_IFNAME));
-    let same = (mac.length == 0 || mac == link.mac[..]) && (find(
-        m,
-        IFINFO,
-        IFLA_IFNAME,
-    ).length == 0 || name == link.name);
-    if (!same || !onlyKnown(m, IFINFO, bit(IFLA_ADDRESS) | bit(IFLA_IFNAME) | bit(IFLA_MTU) | bit(IFLA_EXT_MASK) |
-        bit(IFLA_ALT_IFNAME))) {
-        return -EOPNOTSUPP;
-    }
+    let master = find(m, IFINFO, IFLA_MASTER);
     // Which flags change, by the message's own mask: 0 is all of them, for programs from before there was one.
     let flags = field32(m, 8);
     let mask = field32(m, 12);
@@ -1070,18 +1161,226 @@ unsafe fn setLink(m: borrow Message) -> i32 {
     if ((asked & ((IFF_UP | IFF_RUNNING | IFF_LOWER_UP) ^ NOT)) != 0) {
         return -EOPNOTSUPP;
     }
-    let nif = netif_find(borrow link.name as *[u8; 8] as *CChar);
+    let here = netns_here();
+    var net: u32 = 0;
+    var rc = networkIn(m.all, HEADER + IFINFO, borrow mut net as *mut u32);
+    if (rc != 0) {
+        return rc;
+    }
+    var called = name[0] == 0 || name == link.name;
+    var up = (asked & IFF_UP) != 0;
+    if (net != here) {
+        rc = netif_move(nif, net, if (called) 0 as *CChar else borrow name as *[u8; 16] as *CChar);
+        called = true;
+        // It is down there, whatever it was: up is a change, where the message speaks of it.
+        up = (flags & IFF_UP) != 0 && (mask == 0 || (mask & IFF_UP) != 0);
+    }
+    let _ = netns_act(net);
+    if (rc == 0 && mtu.length >= 4 && wordOf(mtu) != link.mtu) {
+        rc = netif_set_mtu(nif, wordOf(mtu));
+    }
+    if (rc == 0 && !called) {
+        rc = netif_rename(nif, borrow name as *[u8; 16] as *CChar);
+    }
+    if (rc == 0 && master.length >= 4 && wordOf(master) != link.master) {
+        rc = setMaster(nif, wordOf(master));
+    }
+    if (rc == 0 && up) {
+        netif_set_up(nif, (flags & IFF_UP) != 0);
+    }
+    let _ = netns_act(here);
+    netns_put(net);
+    return rc;
+}
+
+/// `nif` a port of the bridge with index `master`, 0 of none.
+/// Safety: `nif` is referenced; thread context.
+unsafe fn setMaster(nif: *mut netif, master: u32) -> i32 {
+    bridge_part(nif);
+    if (master == 0) {
+        return 0;
+    }
+    let bridge = netif_find_index(netns_here(), master);
+    if (bridge.isNull()) {
+        return -ENODEV;
+    }
+    let rc = bridge_join(bridge, nif);
+    netif_put(bridge);
+    return rc;
+}
+
+/// RTM_NEWLINK and RTM_SETLINK: a link changed, or made if there is none and the message says so. Its hardware address
+/// is the one it has.
+/// Safety: thread context.
+unsafe fn setLink(m: borrow Message) -> i32 {
+    if (!onlyKnown(m, IFINFO, linkSays() | bit(IFLA_GROUP)) || number(m, IFINFO, IFLA_GROUP, 0) != 0) {
+        return -EOPNOTSUPP;
+    }
+    if (tooLong(m.all, HEADER + IFINFO)) {
+        return -ERANGE;
+    }
+    var link = nothing(LINK, AF_UNSPEC);
+    if (!linkOf(m, mut link)) {
+        return if (m.kind == RTM_SETLINK || (m.flags & NLM_F_CREATE) == 0 || field32(m, 4) != 0) -ENODEV else makeLink(m);
+    }
+    if ((m.flags & NLM_F_CREATE) != 0 && (m.flags & NLM_F_EXCL) != 0) {
+        return -EEXIST;
+    }
+    let mac = find(m, IFINFO, IFLA_ADDRESS);
+    let kind = find(m, IFINFO, IFLA_LINKINFO);
+    if ((mac.length != 0 && mac != link.mac[..]) || findIn(kind, 0, INFO_DATA).length != 0) {
+        return -EOPNOTSUPP;
+    }
+    let nif = netif_find_index(netns_here(), link.index);
     if (nif.isNull()) {
         return -ENODEV;
     }
-    let mtu = find(m, IFINFO, IFLA_MTU);
-    var rc: i32 = 0;
-    if (mtu.length >= 4 && wordOf(mtu) != link.mtu) {
+    let rc = change(m, nif, borrow link);
+    netif_put(nif);
+    return rc;
+}
+
+/// `name`, or one made of `kind` where there is none or it asks for a number (%d): the first that is free in `net` and
+/// is not `taken`, which is about to be.
+/// Safety: thread context; `net` is held.
+unsafe fn freeName(net: u32, name: borrow [u8; 16], kind: StringView, taken: borrow [u8; 16]) -> [u8; 16] {
+    var n: usize = 0;
+    var marked = false;
+    while (n < 14 && name[n] != 0 && !marked) {
+        marked = name[n] == 37 && name[n + 1] == 100; // %d
+        n += if (marked) 0 else 1;
+    }
+    if (name[0] != 0 && !marked) {
+        return *name;
+    }
+    let was = netns_act(net);
+    var made = [0u8; 16];
+    for (k in 0..NETIF_MAX + 1) {
+        made = [0; 16];
+        var w = TextWriter.create(mut made[..15]);
+        if (marked) {
+            w.bytes(name[..n]);
+        } else {
+            w.text(kind);
+        }
+        w.decimal(k as u64);
+        let there = netif_find(borrow made as *[u8; 16] as *CChar);
+        if (!there.isNull()) {
+            netif_put(there);
+        } else if (made != *taken) {
+            break;
+        }
+    }
+    let _ = netns_act(was);
+    return made;
+}
+
+/// The hardware address among attributes: null without one.
+fn macIn(all: Slice<u8>, from: usize) -> *u8 {
+    let mac = findIn(all, from, IFLA_ADDRESS);
+    return if (mac.length == 6) mac.ptr else 0 as *u8;
+}
+
+/// A new link: a pair of joined ones (veth), or a bridge. No other kind is made here.
+/// Safety: thread context.
+unsafe fn makeLink(m: borrow Message) -> i32 {
+    let info = find(m, IFINFO, IFLA_LINKINFO);
+    let kind = nameIn(findIn(info, 0, INFO_KIND));
+    let isPair = kind[..5] == "veth\0".bytes();
+    if (!isPair && kind[..7] != "bridge\0".bytes()) {
+        return -EOPNOTSUPP;
+    }
+    let data = findIn(info, 0, INFO_DATA);
+    let peer = findIn(data, 0, VETH_INFO_PEER);
+    if (if (isPair) !onlyKnownIn(data, 0, bit(VETH_INFO_PEER)) || (peer.length != 0 &&
+        (peer.length < IFINFO || !onlyKnownIn(peer, IFINFO, linkSays()))) else data.length != 0) {
+        return -EOPNOTSUPP;
+    }
+    if (peer.length != 0 && tooLong(peer, IFINFO)) {
+        return -ERANGE;
+    }
+    var net: u32 = 0;
+    var there: u32 = 0;
+    var rc = networkIn(m.all, HEADER + IFINFO, borrow mut net as *mut u32);
+    if (rc != 0) {
+        return rc;
+    }
+    let asked = nameIn(find(m, IFINFO, IFLA_IFNAME));
+    let mac = macIn(m.all, HEADER + IFINFO);
+    var name = [0u8; 16];
+    var other = [0u8; 16];
+    if (!isPair) {
+        name = freeName(net, borrow asked, "bridge", borrow other);
+        rc = bridge_make(net, borrow name as *[u8; 16] as *CChar, mac);
+    } else {
+        rc = if (peer.length == 0) 0 else networkIn(peer, IFINFO, borrow mut there as *mut u32);
+        if (peer.length == 0) {
+            there = netns_get(netns_here());
+        }
+        if (rc == 0) {
+            let first = if (peer.length == 0) [0u8; 16] else nameIn(findIn(peer, IFINFO, IFLA_IFNAME));
+            // Both may be asked of the same network: neither gets the name that the other is to have.
+            let none = [0u8; 16];
+            other = freeName(there, borrow first, "veth", if (net == there) borrow asked else borrow none);
+            name = freeName(net, borrow asked, "veth", if (net == there) borrow other else borrow none);
+            rc = veth_make(
+                net,
+                borrow name as *[u8; 16] as *CChar,
+                mac,
+                there,
+                borrow other as *[u8; 16] as *CChar,
+                if (peer.length == 0) 0 as *u8 else macIn(peer, IFINFO),
+            );
+        }
+    }
+    if (rc == 0 && isPair && peer.length != 0) {
+        rc = finish(there, borrow other, findIn(peer, IFINFO, IFLA_MTU), findIn(peer, IFINFO, IFLA_MASTER), wordOf(peer[8..]));
+    }
+    if (rc == 0) {
+        rc = finish(net, borrow name, find(m, IFINFO, IFLA_MTU), find(m, IFINFO, IFLA_MASTER), field32(m, 8));
+    }
+    netns_put(there);
+    netns_put(net);
+    return rc;
+}
+
+/// What a new link's message said besides: its MTU, its bridge, and whether it is up. When that fails there is no link.
+/// Safety: thread context; `net` is held.
+unsafe fn finish(net: u32, name: borrow [u8; 16], mtu: Slice<u8>, master: Slice<u8>, flags: u32) -> i32 {
+    let was = netns_act(net);
+    let nif = netif_find(name as *[u8; 16] as *CChar);
+    var rc = if (nif.isNull()) -ENODEV else 0;
+    if (rc == 0 && mtu.length >= 4 && wordOf(mtu) != 0) {
         rc = netif_set_mtu(nif, wordOf(mtu));
     }
-    if (rc == 0 && (asked & IFF_UP) != 0) {
-        netif_set_up(nif, (flags & IFF_UP) != 0);
+    if (rc == 0 && master.length >= 4 && wordOf(master) != 0) {
+        rc = setMaster(nif, wordOf(master));
     }
+    if (rc == 0 && (flags & IFF_UP) != 0) {
+        netif_set_up(nif, true);
+    }
+    if (!nif.isNull()) {
+        if (rc != 0) {
+            let _ = netdev_remove(nif);
+        }
+        netif_put(nif);
+    }
+    let _ = netns_act(was);
+    return rc;
+}
+
+/// RTM_DELLINK: a link that is only software goes, a pair's with its other end.
+/// Safety: thread context.
+unsafe fn removeLink(m: borrow Message) -> i32 {
+    var link = nothing(LINK, AF_UNSPEC);
+    if (!linkOf(m, mut link)) {
+        return -ENODEV;
+    }
+    let nif = netif_find_index(netns_here(), link.index);
+    if (nif.isNull()) {
+        return -ENODEV;
+    }
+    let rc = netdev_remove(nif);
     netif_put(nif);
     return rc;
 }
@@ -1104,7 +1403,7 @@ unsafe fn setAddress(m: borrow Message, add: bool) -> i32 {
             bit(IFA_CACHEINFO) | bit(IFA_FLAGS))) {
         return if (prefix as usize > width(family) * 8) -EINVAL else -EOPNOTSUPP;
     }
-    var room = [0u64; 15]; // a struct netif_info
+    var room = INFO; // a struct netif_info
     let info = room[..].ptr as *mut netif_info;
     let nif = referenced(field32(m, 4), info);
     if (nif.isNull()) {
@@ -1183,7 +1482,7 @@ unsafe fn setRoute(m: borrow Message, add: bool) -> i32 {
     }
     let to = dst;
     let hop = via;
-    var room = [0u64; 15]; // a struct netif_info
+    var room = INFO; // a struct netif_info
     let nif = referenced(
         if (index != 0) index else linkOf6(borrow to, prefix, borrow hop, add),
         room[..].ptr as *mut netif_info,
@@ -1200,7 +1499,7 @@ unsafe fn setRoute(m: borrow Message, add: bool) -> i32 {
 /// Safety: thread context.
 unsafe fn linkOf6(to: borrow [u8; 16], prefix: u8, hop: borrow [u8; 16], add: bool) -> u32 {
     if (add) {
-        return addr6_route(as6(hop), 0 as *mut in6_addr);
+        return addr6_route(netns_here(), as6(hop), 0 as *mut in6_addr);
     }
     var items = collect(of(ROUTE), MOST);
     if (items.at.isNull()) {
@@ -1232,7 +1531,7 @@ unsafe fn setNeighbour(m: borrow Message, add: bool) -> i32 {
     if (!onlyKnown(m, NDMSG, bit(NDA_DST) | bit(NDA_LLADDR)) || field8(m, 10) != 0) {
         return -EOPNOTSUPP; // a proxy's, or one of a bridge
     }
-    var room = [0u64; 15]; // a struct netif_info
+    var room = INFO; // a struct netif_info
     let nif = referenced(field32(m, 4), room[..].ptr as *mut netif_info);
     if (nif.isNull()) {
         return -ENODEV;
@@ -1277,6 +1576,8 @@ unsafe fn request(s: *mut socket, data: *u8, len: u32) -> i32 {
         return if (dumping) dump(s, borrow m, NEIGHBOUR) else -EOPNOTSUPP;
     } else if (m.kind == RTM_NEWLINK || m.kind == RTM_SETLINK) {
         return setLink(borrow m);
+    } else if (m.kind == RTM_DELLINK) {
+        return removeLink(borrow m);
     } else if (m.kind == RTM_NEWADDR || m.kind == RTM_DELADDR) {
         return setAddress(borrow m, m.kind == RTM_NEWADDR);
     } else if (m.kind == RTM_NEWROUTE || m.kind == RTM_DELROUTE) {
@@ -1289,8 +1590,10 @@ unsafe fn request(s: *mut socket, data: *u8, len: u32) -> i32 {
 
 // ---- News ----
 
-/// What there was when the listeners were last told, under NEWS_LOCK.
-static mut KNOWN: Items = Items { at: 0 as *mut Item, n: 0, most: 0 };
+/// What there was in each network when its listeners were last told, by the network's place, and which network that was;
+/// under NEWS_LOCK.
+static mut KNOWN: [Items; 128] = [Items { at: 0 as *mut Item, n: 0, most: 0 }; 128];
+static mut KNOWN_OF: [u32; 128] = [0; 128];
 static mut NEWS_LOCK: mutex = mutex {};
 static mut NEWS: net_work = net_work {};
 
@@ -1304,7 +1607,7 @@ fn sameNews(a: borrow Item, b: borrow Item) -> bool =>
     sameThing(
         a,
         b,
-    ) && a.state == b.state && a.mtu == b.mtu && a.name == b.name && a.from == b.from && a.origin == b.origin;
+    ) && a.state == b.state && a.master == b.master && a.mtu == b.mtu && a.name == b.name && a.from == b.from && a.origin == b.origin;
 
 fn groupOf(i: borrow Item) -> u32 =>
     if (i.kind == LINK) GROUP_LINK
@@ -1335,35 +1638,57 @@ unsafe fn tellDifference(a: borrow Items, b: borrow Items, gone: bool) {
     }
 }
 
-/// The difference since the last time, told.
-/// Safety: on a network worker.
+/// The present of the network that the caller acts in noted in its place; with `told`, the difference since the last
+/// time told first.
+/// Safety: under NEWS_LOCK; thread context.
+unsafe fn note(told: bool) {
+    let net = netns_here();
+    let i = (net % NETNS_MAX) as usize;
+    let now = collect(of(LINK) | of(ADDRESS) | of(ROUTE), MOST_NEWS);
+    if (now.at.isNull()) {
+        return;
+    }
+    let known = Ptr.toBorrowMut(borrow mut KNOWN[i] as *mut Items);
+    if (told && !known.at.isNull() && KNOWN_OF[i] == net) {
+        tellDifference(borrow *known, borrow now, true);
+        tellDifference(borrow now, borrow *known, false);
+    }
+    kfree(known.at as *mut void);
+    *known = now;
+    KNOWN_OF[i] = net;
+}
+
+/// What differs since the last time, told in each network that has a listener.
+/// Safety: on a network worker, which acts in the machine's network otherwise.
 @callback
 unsafe fn tellNews(arg: *mut void) {
     let lock = borrow mut NEWS_LOCK as *mut mutex;
     mutex_lock(lock);
-    let now = collect(of(LINK) | of(ADDRESS) | of(ROUTE), MOST_NEWS);
-    if (!now.at.isNull()) {
-        if (!KNOWN.at.isNull() && netlink_heard()) {
-            tellDifference(borrow KNOWN, borrow now, true);
-            tellDifference(borrow now, borrow KNOWN, false);
+    for (i in 0..NETNS_MAX) {
+        var net: u32 = 0;
+        if (!netns_nth(i, borrow mut net as *mut u32)) {
+            let known = Ptr.toBorrowMut(borrow mut KNOWN[i as usize] as *mut Items);
+            kfree(known.at as *mut void); // it has ended
+            known.at = 0 as *mut Item;
+            continue;
         }
-        kfree(KNOWN.at as *mut void);
-        KNOWN = now;
+        if (netlink_heard_in(net)) {
+            let was = netns_act(net);
+            note(true);
+            let _ = netns_act(was);
+        }
+        netns_put(net);
     }
     mutex_unlock(lock);
 }
 
-/// The present noted, for a first listener (netlink.cee).
+/// The present noted, for a network's first listener (netlink.cee), which acts in it.
 /// Safety: thread context.
 @export("rtnetlink_listen")
 unsafe fn listen() {
     let lock = borrow mut NEWS_LOCK as *mut mutex;
     mutex_lock(lock);
-    let now = collect(of(LINK) | of(ADDRESS) | of(ROUTE), MOST_NEWS);
-    if (!now.at.isNull()) {
-        kfree(KNOWN.at as *mut void);
-        KNOWN = now;
-    }
+    note(false);
     mutex_unlock(lock);
 }
 

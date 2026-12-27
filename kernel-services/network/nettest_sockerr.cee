@@ -59,7 +59,7 @@ extern "C" {
     fn ksock_error_delivered(s: *mut socket, token: u64);
     fn sock_set_error(s: *mut socket, err: i32);
     fn ipv4_get_stats(out: *mut ip_stats);
-    fn netif_loopback() -> *mut netif;
+    fn netif_loopback(net: u32) -> *mut netif;
     fn netif_put(nif: *mut netif);
     fn netif_rx(nif: *mut netif, m: *mut mbuf);
     fn netif_rx_on(nif: *mut netif, m: *mut mbuf, cpu: u32);
@@ -359,7 +359,7 @@ unsafe fn udpBody(reason: *mut *CChar, lo: *mut netif, slot: *mut *mut socket) -
 /// Safety: the runner's `reason`.
 @export("selftest_net_sockerr_udp")
 unsafe fn sockerrUdp(reason: *mut *CChar) -> bool {
-    let lo = netif_loopback();
+    let lo = netif_loopback(0);
     if (lo.isNull()) {
         return failed(reason, "check failed: net-sockerr-udp: the loopback interface\0");
     }
@@ -475,7 +475,7 @@ unsafe fn spoofBody(
 /// Safety: the runner's `reason`.
 @export("selftest_net_sockerr_spoof")
 unsafe fn sockerrSpoof(reason: *mut *CChar) -> bool {
-    let lo = netif_loopback();
+    let lo = netif_loopback(0);
     if (lo.isNull()) {
         return failed(reason, "check failed: net-sockerr-spoof: the loopback interface\0");
     }
@@ -695,7 +695,7 @@ unsafe fn graceHook(nif: *mut netif, m: *mut mbuf, arg: *mut void) -> bool {
 /// Safety: the runner's `reason`.
 @export("selftest_net_rxhook_grace")
 unsafe fn rxhookGrace(reason: *mut *CChar) -> bool {
-    let lo = netif_loopback();
+    let lo = netif_loopback(0);
     if (lo.isNull()) {
         return failed(reason, "check failed: net-rxhook-grace: the loopback interface\0");
     }

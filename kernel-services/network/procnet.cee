@@ -38,14 +38,14 @@ extern "C" {
         tx_errors: AtomicU64;
     }
     struct netif_info {
-        name: [u8; 8];
+        name: [u8; 16];
         index: u32;
         flags: u32;
         ip6_ll: in6_addr;
         stats: netif_stats;
     }
     struct ipv4_route_info {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         dst: u32;
         mask: u32;
         gateway: u32;
@@ -55,7 +55,7 @@ extern "C" {
         ip: u32;
         mac: [u8; 6];
         complete: bool;
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         fixed: bool;
     }
     struct tcp_sock_info {
@@ -72,7 +72,7 @@ extern "C" {
         drops: u64;
     }
     struct cosmo_netctl_addr6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         addr: [u8; 16];
         prefix: u8;
         state: u8;
@@ -81,7 +81,7 @@ extern "C" {
         preferred_ms: u32;
     }
     struct cosmo_netctl_route6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         dst: [u8; 16];
         gateway: [u8; 16];
         prefix: u8;
@@ -124,8 +124,8 @@ const NETIF_NODEFAULT: u32 = 16;
 const IPV4_ROUTES_MAX: u32 = 65;
 const ARP_TABLE_SIZE: u32 = 64;
 /// netctl.h's: the addresses and routes addr6.cee holds, an address's state and origin.
-const ADDRS6_MAX: u32 = 24;
-const ROUTES6_MAX: u32 = 32;
+const ADDRS6_MAX: u32 = 64;
+const ROUTES6_MAX: u32 = 64;
 const ADDR6_TENTATIVE: u8 = 1;
 const ADDR6_DUPLICATE: u8 = 3;
 const ORIGIN6_LINK: u8 = 0;
@@ -655,7 +655,7 @@ fn hex16(l: borrow mut TextWriter, a: borrow [u8; 16]) {
 }
 
 fn inet6Line(
-    t: borrow mut Text, a: borrow [u8; 16], index: u32, prefix: u8, scope: u64, flags: u64, name: borrow [u8; 8],
+    t: borrow mut Text, a: borrow [u8; 16], index: u32, prefix: u8, scope: u64, flags: u64, name: borrow [u8; 16],
 ) {
     var lb: [u8; 256] = [0; 256];
     var l = TextWriter.create(mut lb[..]);
@@ -728,7 +728,7 @@ const RTF_EXPIRES: u64 = 0x400000;
 
 fn route6Line(
     t: borrow mut Text, dst: borrow [u8; 16], prefix: u8, gateway: borrow [u8; 16], metric: u64, flags: u64,
-    name: borrow [u8; 8],
+    name: borrow [u8; 16],
 ) {
     let none: [u8; 16] = [0; 16];
     var lb: [u8; 256] = [0; 256];

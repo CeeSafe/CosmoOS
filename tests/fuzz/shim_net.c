@@ -642,14 +642,16 @@ void fz_deliver(struct fz_netif *f, const void *frame, uint32_t len)
     fz_run_work();
 }
 
-struct netif *netif_loopback(void)
+struct netif *netif_loopback(uint32_t net)
 {
+    (void)net;
     kobject_get(&g_lo.obj);
     return &g_lo;
 }
 
-struct netif *netif_default(void)
+struct netif *netif_default(uint32_t net)
 {
+    (void)net;
     for (unsigned i = 0; i < g_nifs; i++) {
         struct netif *n = &g_ifs[i]->nif;
         if (!(n->flags & (NETIF_LOOPBACK | NETIF_NODEFAULT)) && (n->flags & NETIF_UP)) {
@@ -660,8 +662,9 @@ struct netif *netif_default(void)
     return NULL;
 }
 
-struct netif *netif_default_ipv4(void)
+struct netif *netif_default_ipv4(uint32_t net)
 {
+    (void)net;
     for (unsigned i = 0; i < g_nifs; i++) {
         struct netif *n = &g_ifs[i]->nif;
         if (!(n->flags & (NETIF_LOOPBACK | NETIF_NODEFAULT)) && (n->flags & NETIF_UP) && n->ip4.addr != 0) {
@@ -698,9 +701,10 @@ unsigned netif_list(struct netif_info *out, unsigned max)
     return count;
 }
 
-struct netif *netif_find_index(uint32_t index);
-struct netif *netif_find_index(uint32_t index)
+struct netif *netif_find_index(uint32_t net, uint32_t index);
+struct netif *netif_find_index(uint32_t net, uint32_t index)
 {
+    (void)net;
     for (unsigned i = 0; i < g_nifs; i++)
         if (g_ifs[i]->nif.index == index) {
             netif_get(&g_ifs[i]->nif);
@@ -709,8 +713,9 @@ struct netif *netif_find_index(uint32_t index)
     return NULL;
 }
 
-struct netif *netif_connected(uint32_t dst)
+struct netif *netif_connected(uint32_t net, uint32_t dst)
 {
+    (void)net;
     struct netif *best = NULL;
     uint32_t best_mask = 0;
     for (unsigned i = 0; i < g_nifs; i++) {
@@ -732,8 +737,9 @@ struct netif *netif_connected(uint32_t dst)
     return best;
 }
 
-bool netif_owns_ipv4(uint32_t addr)
+bool netif_owns_ipv4(uint32_t net, uint32_t addr)
 {
+    (void)net;
     if (addr == INADDR_LOOPBACK_N || (ntohl(addr) >> 24) == 127)
         return true;
     for (unsigned i = 0; i < g_nifs; i++)
@@ -742,16 +748,17 @@ bool netif_owns_ipv4(uint32_t addr)
     return false;
 }
 
-bool addr6_owns(const struct in6_addr *a);   /* addr6.cee's, which only CeeSafe calls */
+bool addr6_owns(uint32_t net, const struct in6_addr *a);   /* addr6.cee's, which only CeeSafe calls */
 
-bool netif_owns_ipv6(const struct in6_addr *a)
+bool netif_owns_ipv6(uint32_t net, const struct in6_addr *a)
 {
+    (void)net;
     if (in6_is_loopback(a))
         return true;
     for (unsigned i = 0; i < g_nifs; i++)
         if (in6_equal(&g_ifs[i]->nif.ip6_ll, a))
             return true;
-    return addr6_owns(a);
+    return addr6_owns(0, a);
 }
 
 int netif_transmit(struct netif *nif, struct mbuf *m)

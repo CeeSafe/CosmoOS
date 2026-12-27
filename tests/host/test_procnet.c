@@ -45,7 +45,7 @@ _Static_assert(PROCNET_TEXT_MAX == 64u * 1024u - 64u && PROCNET_DEV == 0 && PROC
 _Static_assert(NETIF_MAX == 32 && NETIF_LOOPBACK == 2 && IPV4_ROUTES_MAX == 65 && ARP_TABLE_SIZE == 64 &&
                COSMO_AF_INET == 2 && COSMO_AF_INET6 == 10 && ENOENT == 2 && ENOMEM == 12,
                "procnet.cee's interface, route, ARP, family and errno values");
-_Static_assert(NETIF_UP == 1 && NETIF_NODEFAULT == 16 && COSMO_NETCTL_MAX_ADDRS6 == 24 && COSMO_NETCTL_MAX_ROUTES6 == 32 &&
+_Static_assert(NETIF_UP == 1 && NETIF_NODEFAULT == 16 && COSMO_NETCTL_MAX_ADDRS6 == 64 && COSMO_NETCTL_MAX_ROUTES6 == 64 &&
                COSMO_NETCTL_ADDR6_TENTATIVE == 1 && COSMO_NETCTL_ADDR6_DUPLICATE == 3 && COSMO_NETCTL_ORIGIN6_LINK == 0 &&
                COSMO_NETCTL_ORIGIN6_ROUTER == 1, "procnet.cee's IPv6 values");
 _Static_assert(TCP_CLOSED == 0 && TCP_LISTEN == 1 && TCP_SYN_SENT == 2 && TCP_SYN_RCVD == 3 && TCP_ESTABLISHED == 4 &&
@@ -117,9 +117,13 @@ void *kmalloc(size_t size, unsigned flags)
     /* if_inet6's second listing (NET-10) came after the digest was recorded, and is not counted; test_inet6 fails it. */
     bool later = size == COSMO_NETCTL_MAX_ADDRS6 * sizeof(struct cosmo_netctl_addr6) && !g_six;
     if (!later && g_fail_in >= 0 && g_fail_in-- == 0) {
-        /* The routes' listing had room for NETIF_MAX + 1 when the digest was recorded. */
+        /* What they were when the digest was recorded: a name was 8 bytes, and there was room for NETIF_MAX + 1 routes. */
         if (size == IPV4_ROUTES_MAX * sizeof(struct ipv4_route_info))
-            size = (NETIF_MAX + 1) * sizeof(struct ipv4_route_info);
+            size = (NETIF_MAX + 1) * 28;
+        else if (size == NETIF_MAX * sizeof(struct netif_info))
+            size = NETIF_MAX * 120;
+        else if (size == ARP_TABLE_SIZE * sizeof(struct arp_info))
+            size = ARP_TABLE_SIZE * 20;
         note(1, size);
         return NULL;
     }

@@ -59,7 +59,7 @@ struct arp_info {
     uint32_t ip;                   /* network byte order */
     uint8_t mac[ETH_ALEN];
     bool complete;
-    char ifname[8];
+    char ifname[16];
     bool fixed;                    /* set by hand (arp_set) */
 };
 /* Every entry in table order; writes at most `max` and returns how many

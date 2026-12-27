@@ -53,7 +53,7 @@ extern "C" {
     }
     struct netif {
         obj: kobject;
-        name: [u8; 8];
+        name: [u8; 16];
         mac: [u8; 6];
         mtu: u32;
         flags: u32;
@@ -371,7 +371,7 @@ unsafe fn message(raw: *mut Nic, at: usize, length: usize) {
         if (status == STATUS_MEDIA_CONNECT || status == STATUS_MEDIA_DISCONNECT) {
             n.link.storeWith(if (status == STATUS_MEDIA_CONNECT) 1 else 0, StoreOrdering.Release);
             klog(
-                KLOG_INFO, "netvsc: %s: link %s\0".ptr as *CChar, borrow n.nif.name as *[u8; 8] as *CChar,
+                KLOG_INFO, "netvsc: %s: link %s\0".ptr as *CChar, borrow n.nif.name as *[u8; 16] as *CChar,
                 (if (status == STATUS_MEDIA_CONNECT) "up\0" else "down\0").ptr as *CChar,
             );
         }
@@ -630,7 +630,7 @@ unsafe fn startNvs(raw: *mut Nic, relid: u32) -> bool {
 /// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
 unsafe fn pickName(nif: borrow mut netif) {
     for (i in 0..16u8) {
-        var name: [u8; 8] = [0; 8];
+        var name: [u8; 16] = [0; 16];
         name[0] = 0x65; // "eth"
         name[1] = 0x74;
         name[2] = 0x68;
@@ -640,7 +640,7 @@ unsafe fn pickName(nif: borrow mut netif) {
             name[3] = 0x31;
             name[4] = 0x30 + (i - 10);
         }
-        let taken = netif_find(borrow name as *[u8; 8] as *CChar);
+        let taken = netif_find(borrow name as *[u8; 16] as *CChar);
         if (taken.isNull()) {
             nif.name = name;
             return;
@@ -722,7 +722,7 @@ unsafe fn start(relid: u32, connection: u32) {
     let up = n.link.loadWith(LoadOrdering.Acquire) != 0;
     klog(
         KLOG_INFO, "netvsc: channel %u is %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, link %s, %u Mb/s\0".ptr as *CChar, relid,
-        borrow n.nif.name as *[u8; 8] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32,
+        borrow n.nif.name as *[u8; 16] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32,
         mac[4] as u32, mac[5] as u32, (if (up) "up\0" else "down\0").ptr as *CChar, speed,
     );
     let nif = borrow mut n.nif as *mut netif;

@@ -213,7 +213,7 @@ fn macOf(s: Slice<u8>) -> [u8; 6]? {
 // ---- Requests ----
 
 /// Interface `a`'s name, for the log.
-fn nameOf(a: borrow Eth) -> *CChar => borrow a.nif.name as *[u8; 8] as *CChar;
+fn nameOf(a: borrow Eth) -> *CChar => borrow a.nif.name as *[u8; 16] as *CChar;
 
 /// Gives the controller request `x` for `length` bytes of its buffer. Whether it took it.
 /// Safety: `x` is one of the device's requests, which it holds until remove has taken every one back; the caller holds
@@ -759,7 +759,7 @@ unsafe fn dropXfers(udev: *mut usb_device, raw: *mut Eth) -> bool {
 /// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
 fn pickName(a: borrow mut Eth) {
     for (i in 0..16u8) {
-        var name: [u8; 8] = [0; 8];
+        var name: [u8; 16] = [0; 16];
         name[0] = 0x65; // "eth"
         name[1] = 0x74;
         name[2] = 0x68;
@@ -769,7 +769,7 @@ fn pickName(a: borrow mut Eth) {
             name[3] = 0x31;
             name[4] = 0x30 + (i - 10);
         }
-        let taken = unsafe { netif_find(borrow name as *[u8; 8] as *CChar) };
+        let taken = unsafe { netif_find(borrow name as *[u8; 16] as *CChar) };
         if (taken.isNull()) {
             a.nif.name = name;
             return;

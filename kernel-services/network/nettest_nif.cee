@@ -42,7 +42,7 @@ extern "C" {
         addr: u32;
     }
     struct netif {
-        name: [u8; 8];
+        name: [u8; 16];
         mac: [u8; 6];
         mtu: u32;
         flags: u32;
@@ -76,7 +76,7 @@ extern "C" {
     fn netif_rx(nif: *mut netif, m: *mut mbuf);
     fn netif_rx_on(nif: *mut netif, m: *mut mbuf, cpu: u32);
     fn netif_transmit(nif: *mut netif, m: *mut mbuf) -> i32;
-    fn netif_loopback() -> *mut netif;
+    fn netif_loopback(net: u32) -> *mut netif;
     fn netif_cpu_stats(cpu: u32, out: *mut net_cpu_stats) -> bool;
     fn net_flow_hash(m: *mbuf, ether: bool) -> u32;
     fn tcp_get_stats(out: *mut tcp_stats);
@@ -763,7 +763,7 @@ unsafe fn csumOffload(reason: *mut *CChar) -> bool {
     // The loopback interface offloads both ways: a transfer computes no transport checksum at all (net-lo-tcp exercises
     // it).
     let lo = borrow mut CSUM_LO as *mut nt_netif_ref;
-    if (!nettest_netif_hold(lo, netif_loopback())) {
+    if (!nettest_netif_hold(lo, netif_loopback(0))) {
         return failed(reason, "check failed: net-csum-offload: a reference on lo\0");
     }
     let loNif = Ptr.toBorrow(lo as *nt_netif_ref).nif;

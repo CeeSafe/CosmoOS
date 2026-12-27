@@ -103,7 +103,7 @@ enum dhcp_state {
  * order; times in seconds as the server granted them, remaining_ms from
  * the read's `now` (0 when not bound). */
 struct dhcp_lease_info {
-    char ifname[8];
+    char ifname[16];
     uint8_t state;                 /* enum dhcp_state */
     uint8_t ndns;
     uint32_t addr, mask, router, server;

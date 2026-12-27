@@ -78,11 +78,11 @@ extern "C" {
     fn ksock_sendto(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64;
     fn ksock_recvfrom(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr) -> i64;
     fn ksock_shutdown(s: *mut socket, how: i32) -> i32;
-    fn netif_default() -> *mut netif;
+    fn netif_default(net: u32) -> *mut netif;
     fn netif_put(nif: *mut netif);
     fn netif_transmit(nif: *mut netif, m: *mut mbuf) -> i32;
     fn netif_set_forward(nif: *mut netif, on: bool);
-    fn ipv4_route(dst: u32) -> *mut netif;
+    fn ipv4_route(net: u32, dst: u32) -> *mut netif;
     fn ipv4_get_stats(out: *mut ip_stats);
     fn arp_input(nif: *mut netif, m: *mut mbuf);
     fn ether_output(nif: *mut netif, m: *mut mbuf, dst: *u8, kind: u16) -> i32;
@@ -562,7 +562,7 @@ unsafe fn tapTest(reason: *mut *CChar) -> bool {
 
     // A tap is a point-to-point owner link, never the machine's default interface -- even brought up, a tap cannot
     // swallow the host's outbound traffic.
-    let def = netif_default();
+    let def = netif_default(0);
     if (def as usize == nif as usize) {
         return failed(reason, "check failed: tap: a tap is never the default interface\0");
     }
@@ -688,7 +688,7 @@ unsafe fn route(reason: *mut *CChar) -> bool {
         return failed(reason, "check failed: net-route: the /24 tap\0");
     }
 
-    var r = ipv4_route(ip4(10, 9, 5, 7)); // in both: the /24 wins
+    var r = ipv4_route(0, ip4(10, 9, 5, 7)); // in both: the /24 wins
     let narrow = r as usize == tap_netif(b) as usize;
     if (!r.isNull()) {
         netif_put(r);
@@ -696,7 +696,7 @@ unsafe fn route(reason: *mut *CChar) -> bool {
     if (!narrow) {
         return failed(reason, "check failed: net-route: an address in both routes to the /24\0");
     }
-    r = ipv4_route(ip4(10, 9, 9, 9)); // only the /16
+    r = ipv4_route(0, ip4(10, 9, 9, 9)); // only the /16
     let broad = r as usize == tap_netif(a) as usize;
     if (!r.isNull()) {
         netif_put(r);
@@ -704,7 +704,7 @@ unsafe fn route(reason: *mut *CChar) -> bool {
     if (!broad) {
         return failed(reason, "check failed: net-route: an address only in the /16 routes to it\0");
     }
-    r = ipv4_route(ip4(127, 0, 0, 1)); // loopback unchanged
+    r = ipv4_route(0, ip4(127, 0, 0, 1)); // loopback unchanged
     let lo = !r.isNull() && (Ptr.toBorrow(r as *netif).flags & NETIF_LOOPBACK) != 0;
     if (!r.isNull()) {
         netif_put(r);

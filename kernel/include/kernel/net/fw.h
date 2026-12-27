@@ -104,7 +104,7 @@ struct fw_rule {
  * every flow that names its address (the tap's release, before the subnet is
  * reused). Both hold g_fw_lock, so they are strictly ordered against adds. */
 void fw_guest_attach(uint32_t guest_ip, uint32_t gateway_ip);
-void fw_guest_purge(uint32_t guest_ip);
+void fw_guest_purge(uint32_t guest_ip); void fw_bridge_attach(uint32_t subnet, uint32_t mask, uint32_t gateway_ip);
 
 /* Insert `r` into the guest's list at `at_index` (>= count appends). 0 on
  * success; -ENOENT (guest not attached), -EINVAL (bad field, or a direction
@@ -204,7 +204,7 @@ struct fw_host_flow {
 };
 bool fw_host_flow_of(struct netif *out, unsigned out_flags, struct mbuf *m, uint32_t src, uint32_t dst,
                      uint8_t proto, struct fw_host_flow *f);
-void fw_host_record(const struct fw_host_flow *f);
+void fw_host_record(uint32_t net, const struct fw_host_flow *f);
 
 /*
  * OUTPUT: the verdict for a datagram the host itself is about to send out

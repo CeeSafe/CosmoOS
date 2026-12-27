@@ -34,6 +34,7 @@ extern "C" {
         proto: u16;
         csum_flags: u16;
         csum_start: u16;
+        net: u32;
     }
     struct in6_addr {
         s6_addr: [u8; 16];
@@ -46,6 +47,7 @@ extern "C" {
         mtu: AtomicU32;
         flags: AtomicU32;
         ip6_ll: in6_addr;
+        net: AtomicU32;
     }
     /// ip.h's IPv6 header (packed: 40 bytes): a received copy's address, for the protocols.
     struct ipv6_hdr;
@@ -89,10 +91,10 @@ extern "C" {
     fn m_copydata(m: *mbuf, off: u32, len: u32, out: *mut void) -> bool;
     fn m_csum_complete(m: *mut mbuf) -> bool;
     fn netparse_ipv6(hdr: *u8, len: u32, plen: *mut u32) -> bool;
-    fn netif_loopback() -> *mut netif;
-    fn netif_default() -> *mut netif;
-    fn netif_owns_ipv6(a: *in6_addr) -> bool;
-    fn netif_find_index(index: u32) -> *mut netif;
+    fn netif_loopback(net: u32) -> *mut netif;
+    fn netif_default(net: u32) -> *mut netif;
+    fn netif_owns_ipv6(net: u32, a: *in6_addr) -> bool;
+    fn netif_find_index(net: u32, index: u32) -> *mut netif;
     fn netif_transmit(nif: *mut netif, m: *mut mbuf) -> i32;
     fn ether_output(nif: *mut netif, m: *mut mbuf, dst: *u8, etype: u16) -> i32;
     fn nd_resolve(nif: *mut netif, ip: *in6_addr, mac: *mut u8, m: *mut mbuf) -> i32;
@@ -109,7 +111,7 @@ extern "C" {
         proto: u8,
         f: *mut fw_host_flow6,
     ) -> bool;
-    fn fw_host_record6(f: *fw_host_flow6);
+    fn fw_host_record6(net: u32, f: *fw_host_flow6);
     fn udp_input(nif: *mut netif, m: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_hdr);
     fn tcp_input(nif: *mut netif, m: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_hdr);
     fn netparse_ipv6_chain(pkt: *u8, have: u32, out: *mut netparse_ip6);
@@ -121,12 +123,12 @@ extern "C" {
     fn random_u64() -> u64;
     /// icmp6.cee: what the path to an address takes, 0 when nothing has been learnt; an error about a packet, which
     /// stays the caller's; and its part of the statistics.
-    fn ipv6_pmtu_learnt(dst: *in6_addr) -> u32;
+    fn ipv6_pmtu_learnt(net: u32, dst: *in6_addr) -> u32;
     fn icmpv6_send_error(nif: *mut netif, orig: *mut mbuf, kind: u8, code: u8, last: u32);
     fn icmpv6_get_stats(out: *mut ip_stats);
     /// addr6.cee: the interface a destination goes out by, 0 for none, and the next hop; the address to send from; what a
     /// router said the link takes, or 0; whether an address of the interface's ends in these bytes.
-    fn addr6_route(dst: *in6_addr, hop: *mut in6_addr) -> u32;
+    fn addr6_route(net: u32, dst: *in6_addr, hop: *mut in6_addr) -> u32;
     fn addr6_source(index: u32, dst: *in6_addr, out: *mut in6_addr) -> bool;
     fn addr6_link_mtu(index: u32) -> u32;
     fn addr6_solicited(index: u32, a: u8, b: u8, c: u8) -> bool;
@@ -161,6 +163,7 @@ const IP6_PROBLEM: u8 = 2;
 const NETIF_UP: u32 = 1;
 const NETIF_LOOPBACK: u32 = 2;
 const NETIF_MASQUERADE: u32 = 64;
+const NETIF_MANY: u32 = 256;
 const FW_DROP: u32 = 0;
 const M_MCAST: u32 = 8;
 const M_FW_QUIET: u32 = 32;
@@ -237,21 +240,25 @@ unsafe fn put(nif: *mut netif) {
 /// Safety: `nif` is a registered interface.
 unsafe fn flagsOf(nif: *netif) -> u32 => Ptr.toBorrow(nif).flags.loadWith(LoadOrdering.Relaxed);
 
+/// The network that an interface is in (netns.cee).
+/// Safety: `nif` is a registered interface.
+unsafe fn netOf(nif: *mut netif) -> u32 => Ptr.toBorrow(nif).net.loadWith(LoadOrdering.Relaxed);
+
 // ---- Routing ----
 
 /// A referenced interface (netif_put when done) or NULL: the loopback for the loopback address and our own, the
 /// default interface for link-local and multicast ones, and the route's (addr6.cee) for the rest.
 /// Safety: `dst` points to an address.
 @export("ipv6_route")
-unsafe fn route(dst: *in6_addr) -> *mut netif {
+unsafe fn route(net: u32, dst: *in6_addr) -> *mut netif {
     let d = Slice.fromRaw(dst as *u8, 16);
-    if (isLoopback(d) || netif_owns_ipv6(dst)) {
-        return netif_loopback();
+    if (isLoopback(d) || netif_owns_ipv6(net, dst)) {
+        return netif_loopback(net);
     }
     if (isLinkLocal(d) || isMulticast(d)) {
-        return netif_default();
+        return netif_default(net);
     }
-    let nif = netif_find_index(addr6_route(dst, 0 as *mut in6_addr));
+    let nif = netif_find_index(net, addr6_route(net, dst, 0 as *mut in6_addr));
     if (!nif.isNull() && (flagsOf(nif as *netif) & NETIF_UP) == 0) {
         put(nif);
         return 0 as *mut netif;
@@ -264,14 +271,14 @@ unsafe fn route(dst: *in6_addr) -> *mut netif {
 /// link or when it has no other.
 /// Safety: `dst` points to an address and `src` to a writable one.
 @export("ipv6_source_for")
-unsafe fn sourceFor(dst: *in6_addr, src: *mut in6_addr) {
+unsafe fn sourceFor(net: u32, dst: *in6_addr, src: *mut in6_addr) {
     let out = Ptr.toBorrowMut(src);
     out.s6_addr = [0; 16];
-    let nif = route(dst);
+    let nif = route(net, dst);
     if (nif.isNull()) {
         return;
     }
-    if ((flagsOf(nif as *netif) & NETIF_LOOPBACK) != 0 && netif_owns_ipv6(dst)) {
+    if ((flagsOf(nif as *netif) & NETIF_LOOPBACK) != 0 && netif_owns_ipv6(net, dst)) {
         out.s6_addr = bytesOf(dst);
     } else if (!reachesFar(Slice.fromRaw(dst as *u8, 16)) || !addr6_source(Ptr.toBorrow(nif).index, dst, src)) {
         out.s6_addr = Ptr.toBorrow(nif).ip6_ll.s6_addr;
@@ -285,8 +292,8 @@ fn reachesFar(a: Slice<u8>) -> bool => !isLinkLocal(a) && !(isMulticast(a) && (a
 /// Whether what goes to `dst` leaves by interface `index`, or is for this host.
 /// Safety: `dst` points to an address; the route's interface is referenced until it is put.
 @export("ipv6_goes_by")
-unsafe fn goesBy(dst: *in6_addr, index: u32) -> bool {
-    let nif = route(dst);
+unsafe fn goesBy(net: u32, dst: *in6_addr, index: u32) -> bool {
+    let nif = route(net, dst);
     if (nif.isNull()) {
         return false;
     }
@@ -299,8 +306,8 @@ unsafe fn goesBy(dst: *in6_addr, index: u32) -> bool {
 /// what has been heard of the way; the least there may be where there is none.
 /// Safety: as goesBy.
 @export("ipv6_width")
-unsafe fn width(dst: *in6_addr, learnt: bool) -> u32 {
-    let nif = route(dst);
+unsafe fn width(net: u32, dst: *in6_addr, learnt: bool) -> u32 {
+    let nif = route(net, dst);
     if (nif.isNull()) {
         return IPV6_MTU_MIN;
     }
@@ -308,7 +315,7 @@ unsafe fn width(dst: *in6_addr, learnt: bool) -> u32 {
     let said = addr6_link_mtu(Ptr.toBorrow(nif).index);
     put(nif);
     let near = if (said != 0 && said < mtu) said else mtu;
-    let far = if (learnt) ipv6_pmtu_learnt(dst) else 0;
+    let far = if (learnt) ipv6_pmtu_learnt(net, dst) else 0;
     return if (far != 0 && far < near) far else near;
 }
 
@@ -317,17 +324,17 @@ unsafe fn width(dst: *in6_addr, learnt: bool) -> u32 {
 /// Safety: ip.h's contract: `m` is a packet the caller hands over; `src`, if not NULL, and `dst` point to addresses.
 @export("ipv6_output")
 unsafe fn output(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, hoplimit: u8) -> i32 =>
-    outputBy(route(dst), m, src, dst, proto, hoplimit);
+    outputBy(route(Ptr.toBorrow(m).pkt.net, dst), m, src, dst, proto, hoplimit);
 
 /// The interface an answer to `dst`, whose packet came by `nif`, goes out by, referenced: that one when the address
 /// means something on its link only, and otherwise the route's.
 /// Safety: `nif` is a registered interface; `dst` points to an address.
 unsafe fn answerRoute(nif: *mut netif, dst: *in6_addr) -> *mut netif {
     if (!isLinkLocal(Slice.fromRaw(dst as *u8, 16)) || (flagsOf(nif as *netif) & NETIF_LOOPBACK) != 0) {
-        return route(dst);
+        return route(netOf(nif), dst);
     }
-    if (netif_owns_ipv6(dst)) {
-        return netif_loopback();
+    if (netif_owns_ipv6(netOf(nif), dst)) {
+        return netif_loopback(netOf(nif));
     }
     kobject_get(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
     return nif;
@@ -364,7 +371,7 @@ unsafe fn outputBy(
     var chosen: [u8; 16] = [0; 16];
     var from = src;
     if (src.isNull() || isUnspecified(Slice.fromRaw(src as *u8, 16))) {
-        sourceFor(dst, borrow mut chosen as *mut [u8; 16] as *mut in6_addr);
+        sourceFor(netOf(nif), dst, borrow mut chosen as *mut [u8; 16] as *mut in6_addr);
         from = borrow chosen as *[u8; 16] as *in6_addr;
     }
     // The firewall's OUTPUT chain, then the flow whose reply the host chain is to let in, recorded once the datagram
@@ -381,7 +388,7 @@ unsafe fn outputBy(
     let track = fw_host_flow6_of(flags, m, from, dst, proto, flowAt);
     let rc = outputOn(nif, m, from, dst, proto, markOf(m, hoplimit));
     if (track && rc == 0) {
-        fw_host_record6(flowAt as *fw_host_flow6);
+        fw_host_record6(netOf(nif), flowAt as *fw_host_flow6);
     }
     put(nif);
     return rc;
@@ -521,7 +528,7 @@ unsafe fn outputOn(
     let loopback = (flagsOf(nif as *netif) & NETIF_LOOPBACK) != 0;
     let how = (mark >> 16) ^ 1; // IPV6_MTU_DISCOVER's numbers
     if (proto != IPPROTO_TCP && how <= 2 && total > IPV6_MTU_MIN as u64 && !loopback) {
-        let learnt = ipv6_pmtu_learnt(dst);
+        let learnt = ipv6_pmtu_learnt(netOf(nif), dst);
         limit = if (learnt != 0 && learnt < limit) learnt else limit;
     }
     if (length > 65535 || ((proto == IPPROTO_TCP || (how >= 2 && how <= 4)) && total > limit as u64)) {
@@ -554,7 +561,7 @@ unsafe fn outputOn(
         var hop = bytesOf(dst);
         let hopAt = borrow mut hop as *mut [u8; 16] as *mut in6_addr;
         if (reachesFar(Slice.fromRaw(dst as *u8, 16)) && !isMulticast(Slice.fromRaw(dst as *u8, 16)) &&
-            addr6_route(dst, hopAt) != Ptr.toBorrow(nif).index) {
+            addr6_route(netOf(nif), dst, hopAt) != Ptr.toBorrow(nif).index) {
             hop = bytesOf(dst);
         }
         let rc = nd_resolve(nif, hopAt as *in6_addr, borrow mut mac as *mut [u8; 6] as *mut u8, m);
@@ -609,12 +616,13 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
     let dst = hdr[24..40];
     let flags = flagsOf(nif as *netif); // once per packet (N26)
     if ((flags & NETIF_LOOPBACK) == 0 &&
-        (isLoopback(src) || isMulticast(src) || isMapped(src) || isMapped(dst) || netif_owns_ipv6(asIn6(src)))) {
+        (isLoopback(src) || isMulticast(src) || isMapped(src) || isMapped(dst) ||
+            netif_owns_ipv6(netOf(nif), asIn6(src)))) {
         count(borrow RX_BAD_HEADER);
         m_freem(m);
         return;
     }
-    var forUs = netif_owns_ipv6(asIn6(dst));
+    var forUs = netif_owns_ipv6(netOf(nif), asIn6(dst));
     if (isMulticast(dst)) {
         // All-nodes or our solicited-node group.
         let ll = Ptr.toBorrow(nif).ip6_ll.s6_addr;
@@ -672,14 +680,15 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
     let next = chain.proto;
     // The firewall: a guest's tap delivering to the host, or a real link; what the host chain drops goes on quiet, for
     // the transport to admit only into what exists (ipv4_input).
-    if ((flags & NETIF_MASQUERADE) != 0) {
-        if (fw_input_verdict6(nif, m, asIn6(src), asIn6(dst), next, chain.at) == FW_DROP) {
-            count(borrow IN_FILTERED);
-            m_freem(m);
-            return;
-        }
-    } else if ((flags & NETIF_LOOPBACK) == 0 &&
-        fw_host_verdict6(m, asIn6(src), asIn6(dst), next, chain.at) == FW_DROP) {
+    let guest = (flags & NETIF_MASQUERADE) != 0;
+    let refused = if (guest) fw_input_verdict6(nif, m, asIn6(src), asIn6(dst), next, chain.at) == FW_DROP
+        else (flags & NETIF_LOOPBACK) == 0 && fw_host_verdict6(m, asIn6(src), asIn6(dst), next, chain.at) == FW_DROP;
+    if (refused && guest && (flags & NETIF_MANY) == 0) {
+        count(borrow IN_FILTERED);
+        m_freem(m);
+        return;
+    }
+    if (refused) {
         if (chain.verdict == IP6_PROBLEM || (next != IPPROTO_TCP && next != IPPROTO_UDP)) {
             count(borrow HIN_FILTERED);
             m_freem(m);
