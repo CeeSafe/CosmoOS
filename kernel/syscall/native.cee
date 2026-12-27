@@ -285,6 +285,21 @@ extern "C" {
     fn sys_file_lock(a: *mut syscall_args) -> i64;
 }
 
+// kernel/arch/<arch>/spec.cee.
+extern "C" {
+    fn arch_spec_program();
+}
+
+/// vcpu_run, and what a guest that ran has taught the processor forgotten before the program goes on
+/// (docs/kernel/security/speculation.md).
+/// Safety: a system call's.
+@callback
+unsafe fn runGuest(a: *mut syscall_args) -> i64 {
+    let r = sys_vcpu_run(a);
+    arch_spec_program();
+    return r;
+}
+
 /// The table's length: SYS_COUNT, so a number added to the header without a call here is a null entry, which the
 /// dispatcher answers with -ENOSYS, and never an index past the end.
 const CALLS: usize = SYS_COUNT as usize;
@@ -339,7 +354,7 @@ static TABLE: [extern "C" fn(*mut syscall_args) -> i64; CALLS] = [
     SYS_vm_mem_rw: sys_vm_mem_rw,
     SYS_vcpu_create: sys_vcpu_create,
     SYS_vcpu_regs: sys_vcpu_regs,
-    SYS_vcpu_run: sys_vcpu_run,
+    SYS_vcpu_run: runGuest,
     SYS_vcpu_irq: sys_vcpu_irq,
     SYS_setresuid: sys_setresuid,
     SYS_setresgid: sys_setresgid,

@@ -21,7 +21,8 @@ machine at hand.
   machine's firmware does.
 - **Two threads of one core** share more than can be kept apart. Where they
   are not from the same owner, turn SMT off in the firmware.
-- **Guests of the hypervisor** are not treated as attackers yet: SEC-18.
+- **A guest of the hypervisor** is such an attacker too, with a kernel of its
+  own: it chooses its page tables, its branches and what it reads.
 
 ## What the image does on every machine
 
@@ -81,6 +82,28 @@ entry serves the neediest: a thread runs on any of them.
   share the predictor; `SMCCC_ARCH_WORKAROUND_1` empties it when a CPU goes to
   another program, where the firmware has it.
 
+### Guests
+
+A virtual processor runs in a program's thread, between two of the kernel's
+instructions, and the same three questions come up on each side of it.
+
+| Against | What | Where |
+|---|---|---|
+| Another guest's branches, or a program's, steering this one | IBPB (AArch64: the firmware's call) before the entry, when this guest processor was not the last to run on the CPU | `x86_spec_guest`, `aarch64_spec_guest` |
+| The guest's branches steering the program that runs it, or the next one | The same, when that program goes back to its own code (`vcpu_run` returns), or another gets the CPU | `arch_spec_program`, `x86_spec_run` |
+| The guest's branches steering the kernel | IBRS and retpolines, as for user code; x86-64 refills the return stack before the first return after an exit; AArch64 clears branch history before the first indirect branch | `svm_run.S`, `vmx_run.S`; `aarch64_spec_guest_left` |
+| The internal buffers | `VERW` as the last thing before the entry: on AMD always, on Intel where a way out to user mode does it | `svm_run.S`, `vmx_run.S` |
+| L1 terminal fault: a guest's own page table names any address, and the processor looks for it in the first cache | The first cache is emptied before each entry, on an Intel processor without `RDCL_NO` that does not say it need not be, after the kernel's own registers went to its stack | `vmx_run.S`, `IA32_FLUSH_CMD` |
+
+An exit that the kernel answers itself and then goes back in costs no IBPB:
+nobody else has run. Emptying the first cache at every entry is dearer than
+Linux's choice, which does it only after the kernel has done something it
+thinks worth hiding; those processors are old, and the simple rule is the one
+that cannot be wrong.
+
+A guest is not told of `IA32_SPEC_CTRL` or `IA32_PRED_CMD`: CPUID does not
+announce them, so between its own programs it has retpolines and no more.
+
 ## Page tables of their own
 
 The kernel is mapped, without access, while user code runs. An Intel processor
@@ -126,6 +149,11 @@ image is ([the slide](../arch/design.md)).
 The second line of the boot log names these for the processor it runs on, as a
 warning where one of the first three is among them.
 
+- **The first cache to guests** on an Intel processor without `RDCL_NO` whose
+  microcode has no `IA32_FLUSH_CMD`: update the firmware.
+- **The other thread of a guest's core** shares that cache and those buffers
+  while the guest runs. Turn SMT off where guests are not trusted.
+
 - **Meltdown** on Arm's Cortex-A75: the kernel is mapped, without access, while
   user code runs, and that core lets it be read all the same, SEC-16. Such a
   machine should run no code its owner does not trust.
@@ -149,6 +177,10 @@ warning where one of the first three is among them.
   and the boot log names what is open; a simulated x86 processor faults on
   anything it did not announce, over 200,000 random combinations; a machine
   with two kinds of core; firmware too old to be asked.
+  A guest processor among programs and other guests is played through on each:
+  who is forgotten when, and that nothing is when nobody else ran.
+- Every x86-64 debug boot runs its guests through `VERW` and the refill, and
+  every AArch64 boot on QEMU's Cortex-A72 through the history's branches.
 - `uaccess` and `uaccess-guard` (boot): the masked index over all 64 bits, and
   a page without access keeps its frame.
 - Every boot test requires both log lines. QEMU's Cortex-A72 needs the entry

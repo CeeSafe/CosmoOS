@@ -5443,3 +5443,16 @@ See the [history index](README.md).
   - A signal that waited while its timer was set anew kept the old setting's overruns.
   - `lxtimer`, parts `overrun` and `read`. Backlog LX-50. Report:
     `docs/audit/2026-12-27-timer-overrun-report.md`.
+- **A timer that is set anew** (2026-12-27, `timer-anew`):
+  - A POSIX timer's signal that waited while the timer was set anew kept the old setting's
+    overruns, and `timer_getoverrun` said none. Both count from nothing now, as on Linux.
+  - `lxtimer`, part `overrun`. Backlog LX-50. Report: `docs/audit/2026-12-27-timer-anew-report.md`.
+- **Guests and speculation** (2026-12-24, `guest-speculation`):
+  - What a guest taught a processor is forgotten before another guest or any
+    program runs there (`x86_spec_guest`, `aarch64_spec_guest`,
+    `arch_spec_program`); buffers are cleared and, on old Intel processors, the
+    first cache is emptied before each entry; the return stack or the branch
+    history is refilled after each exit.
+  - `test_spec` plays it through on 13 processors.
+  - Backlog SEC-18 closed.
+  - Report: `docs/audit/2026-12-24-guest-speculation-report.md`.
