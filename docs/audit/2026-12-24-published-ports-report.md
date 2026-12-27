@@ -34,6 +34,13 @@ A second reading of the unit found four points. Each is changed and has a test:
 4. The answers to a datagram socket that is connected to a published port came from the guest's address, not from the one
    that was asked for; and a connect that failed changed what `getpeername` says.
 
+The review of the pull request found two more, each with a test since:
+
+5. `nft` took a `daddr 127.0.0.1` in the rule that leads to a container's chain and did not count it for the rule that
+   publishes there. Netavark says it in both. It counts now whenever every way to a chain asks for it.
+6. A datagram socket bound to 127.0.0.1 that connects to a published port could get the address and port that another
+   socket has, and that one's answers. The connect is refused with `EADDRINUSE`.
+
 ## Validation
 
 - Whole boots with four CPUs under QEMU: x86-64 232.5 s, ARM64 284.4 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.

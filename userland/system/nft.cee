@@ -94,6 +94,8 @@ const PORTS: usize = 64;
 const SNAPSHOT: usize = 65536;
 /// Netavark's table. The rules are read as Netavark means them, chains and all; another's would be read wrong.
 const TABLE: StringView = "netavark";
+/// Its chain that leads each published port to a chain of the container's network.
+const HOSTPORTS: StringView = "NETAVARK-HOSTPORT-DNAT";
 
 // --- bytes that grow ---
 
@@ -295,13 +297,23 @@ struct Port {
     guest: u32;
 }
 
+/// What a rule publishes; and where it jumps to (a place in the text, or 0), with what it asks for before: a protocol or
+/// 0, the ports, and 127.0.0.1.
 struct Ports {
     list: [Port; PORTS];
     count: usize;
+    jump: usize;
+    proto: u8;
+    low: u64;
+    high: u64;
+    here: bool;
 }
 
 @constant
 fn noPort() -> Port => Port { proto: 0, here: false, port: 0, to: 0, guest: 0 };
+
+fn nothing() -> Ports =>
+    Ports { list: [noPort(); PORTS], count: 0, jump: 0, proto: 0, low: 0, high: 65535, here: false };
 
 /// Four numbers with points between, as the network has them, or null.
 fn ipv4Of(a: Slice<u8>) -> u32? {
@@ -348,8 +360,8 @@ fn rangeAt(s: Slice<u8>, i: usize) -> Range? {
     return if (a == 0 || b < a || b > 65535) null else Range { low: a, high: b };
 }
 
-/// What is wrong with a rule, or empty: it is one that the machine keeps by itself, or it publishes ports, which `out`
-/// gets.
+/// What is wrong with a rule, or empty: it is one that the machine keeps by itself, or it leads to ports or publishes
+/// them, which `out` gets.
 fn judge(s: Slice<u8>, rule: usize, out: borrow mut Ports) -> StringView<static> {
     let chain = word(s, member(s, rule, "chain"));
     let expr = member(s, rule, "expr");
@@ -381,7 +393,7 @@ fn judge(s: Slice<u8>, rule: usize, out: borrow mut Ports) -> StringView<static>
                 ports = rangeAt(s, right);
             } else if (is(field, "daddr") && equal && is(word(s, right), "127.0.0.1")) {
                 here = true;
-            } else {
+            } else if (!equal || !is(word(s, right), "local") || member(s, left, "fib") == 0) { // any of its own addresses
                 narrowed = true;
             }
         } else if (is(name, "dnat")) {
@@ -413,13 +425,21 @@ fn judge(s: Slice<u8>, rule: usize, out: borrow mut Ports) -> StringView<static>
                 };
                 out.count += 1;
             }
-        } else if (is(name, "jump") && is(chain, "NETAVARK-HOSTPORT-DNAT") && narrowed) {
-            return "a port is published for everybody or on 127.0.0.1, not on another address";
+        } else if (is(name, "jump")) {
+            out.jump = member(s, v, "target");
+            if (narrowed && (is(chain, HOSTPORTS) || is(word(s, out.jump), HOSTPORTS))) {
+                return "a port is published for everybody or on 127.0.0.1, not on another address";
+            }
+            let asked = ports ?? Range { low: 0, high: 65535 };
+            out.proto = proto;
+            out.low = asked.low;
+            out.high = asked.high;
+            out.here = here;
         } else if (is(name, "drop")) {
             if (!invalid && !is(chain, "NETAVARK-ISOLATION-2") && !is(chain, "NETAVARK-ISOLATION-3")) {
                 return "a rule that drops: vmctl filter has the machine's firewall";
             }
-        } else if (!is(name, "jump") && !is(name, "accept") && !is(name, "masquerade") && !is(name, "mangle")) {
+        } else if (!is(name, "accept") && !is(name, "masquerade") && !is(name, "mangle")) {
             return "a statement that CosmoOS has no counterpart of";
         }
         k = after(s, k);
@@ -448,15 +468,51 @@ fn lineOf(s: Slice<u8>, i: usize, kind: StringView, table: Slice<u8>, chain: Sli
     return if (chain.length == 0 || same(its, chain)) o else 0;
 }
 
-/// Every port that the rules of the state publish.
-fn published(s: Slice<u8>) -> Ports {
-    var out = Ports { list: [noPort(); PORTS], count: 0 };
+/// Whether every way to `chain` for this port asks for 127.0.0.1 somewhere. A chain that nothing jumps to is the
+/// machine's own to call, for everybody.
+fn inside(s: Slice<u8>, chain: Slice<u8>, proto: u8, port: u64, depth: u32) -> bool {
+    var ways = false;
     var i: usize = 0;
     while (i < s.length) {
         let rule = member(s, i, "rule");
+        var way = nothing();
         if (rule != 0) {
-            let _ = judge(s, rule, mut out);
+            let _ = judge(s, rule, mut way);
         }
+        if (way.jump != 0 && same(word(s, way.jump), chain) && (way.proto == 0 || way.proto == proto) &&
+            way.low <= port && port <= way.high) {
+            // Deeper than any that Netavark makes: not for everybody, whatever it is.
+            if (!way.here && depth != 0 && !inside(s, word(s, member(s, rule, "chain")), proto, port, depth - 1)) {
+                return false;
+            }
+            ways = true;
+        }
+        i = lineEnd(s, i);
+    }
+    return ways;
+}
+
+/// The ports that the line at `i` publishes, into `out`: on 127.0.0.1 alone as well when only what goes there comes to
+/// the line's chain.
+fn lineOut(s: Slice<u8>, i: usize, out: borrow mut Ports) {
+    let rule = member(s, i, "rule");
+    if (rule == 0) {
+        return;
+    }
+    let from = out.count;
+    let _ = judge(s, rule, out);
+    for (k in from..out.count) {
+        let p = borrow mut out.list[k];
+        p.here = p.here || inside(s, word(s, member(s, rule, "chain")), p.proto, p.port as u64, 4);
+    }
+}
+
+/// Every port that the rules of the state publish.
+fn published(s: Slice<u8>) -> Ports {
+    var out = nothing();
+    var i: usize = 0;
+    while (i < s.length) {
+        lineOut(s, i, mut out);
         i = lineEnd(s, i);
     }
     return out;
@@ -624,7 +680,7 @@ unsafe fn obey(t: borrow mut Text, line: borrow mut Text, doc: Slice<u8>, at: us
         return "something other than a table, a chain or a rule";
     }
     if (adds) {
-        var ports = Ports { list: [noPort(); PORTS], count: 0 };
+        var ports = nothing();
         let wrong = judge(doc, o, mut ports);
         if (wrong.length == 0) {
             keep(t, line, doc, o, "rule", is(verb, "insert"));
@@ -708,7 +764,7 @@ unsafe fn settle(t: borrow mut Text) -> isize {
     if (published(all(t)).count == 0) {
         return 0;
     }
-    var now = Ports { list: [noPort(); PORTS], count: 0 };
+    var now = nothing();
     let rc = inForce(mut now);
     if (rc < 0) {
         return rc;
@@ -717,11 +773,8 @@ unsafe fn settle(t: borrow mut Text) -> isize {
     while (i < t.used) {
         let s = all(t);
         let end = lineEnd(s, i);
-        var its = Ports { list: [noPort(); PORTS], count: 0 };
-        let rule = member(s, i, "rule");
-        if (rule != 0) {
-            let _ = judge(s, rule, mut its);
-        }
+        var its = nothing();
+        lineOut(s, i, mut its);
         var whole = true;
         for (k in 0..its.count) {
             whole = whole && has(borrow now, borrow its.list[k]);

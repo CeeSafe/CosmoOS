@@ -124,7 +124,8 @@ A port of the machine's can lead to a guest's (`nat_pf_add`, `design.md`,
 - **The machine's own programs reach it too**, by 127.0.0.1 or an address
   of the machine's. Their `connect` goes to the guest itself, with the
   address that the guest answers to, also when the socket was bound to
-  127.0.0.1, whose port it keeps; `getpeername`, and `recvfrom` of a
+  127.0.0.1, whose port it keeps (a datagram socket is refused with
+  `EADDRINUSE` when another one has that address and port); `getpeername`, and `recvfrom` of a
   datagram, say what was asked for (`nat_pf_dialled`, `socket.dialled`). A
   datagram that is sent without a
   `connect` is not led on.

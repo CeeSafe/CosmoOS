@@ -266,6 +266,47 @@ static void test_published(void)
     EXPECT(apply(DOC("{\"delete\":{\"table\":{\"family\":\"inet\",\"name\":\"netavark\"}}}")) == 0 && g_state_len == 0);
 }
 
+#define HOSTPORTS "NETAVARK-HOSTPORT-DNAT"
+#define HERE MATCH("daddr", "ip", "\"127.0.0.1\"")
+#define LOCAL "{\"match\":{\"left\":{\"fib\":{\"result\":\"type\",\"flags\":[\"daddr\"]}},\"right\":\"local\",\"op\":\"==\"}}"
+
+/* What a rule asks for on the way to the one that publishes counts for that one too. */
+static void test_ways(void)
+{
+    static const struct {
+        const char *ways;
+        int here;
+    } of[] = {
+        { RULE("add", HOSTPORTS, HERE "," MATCH("dport", "tcp", "80") "," JUMP(D)), 1 },
+        { RULE("add", HOSTPORTS, HERE "," JUMP(D)), 1 },
+        { RULE("add", HOSTPORTS, HERE "," MATCH("dport", "tcp", "{\"range\":[79,80]}") "," JUMP(D)), 1 },
+        { RULE("add", HOSTPORTS, HERE "," MATCH("dport", "tcp", "{\"range\":[80,81]}") "," JUMP(D)), 1 },
+        { RULE("add", HOSTPORTS, HERE "," MATCH("dport", "tcp", "80") "," JUMP(D)) "," RULE("add", HOSTPORTS, MATCH("dport", "tcp", "80") "," JUMP(D)), 0 },
+        { RULE("add", HOSTPORTS, MATCH("dport", "tcp", "80") "," JUMP(D)) "," RULE("add", HOSTPORTS, HERE "," MATCH("dport", "tcp", "80") "," JUMP(D)), 0 },
+        /* Those lead another port, another protocol and another chain. */
+        { RULE("add", HOSTPORTS, HERE "," MATCH("dport", "tcp", "81") "," JUMP(D)), 0 },
+        { RULE("add", HOSTPORTS, HERE "," MATCH("dport", "tcp", "79") "," JUMP(D)), 0 },
+        { RULE("add", HOSTPORTS, HERE "," MATCH("dport", "udp", "80") "," JUMP(D)), 0 },
+        { RULE("add", HOSTPORTS, HERE "," MATCH("dport", "tcp", "80") "," JUMP("X")), 0 },
+        /* The way to the way. */
+        { RULE("add", "OUTPUT", HERE "," JUMP(HOSTPORTS)) "," RULE("add", HOSTPORTS, MATCH("dport", "tcp", "80") "," JUMP(D)), 1 },
+        { RULE("add", "OUTPUT", HERE "," JUMP(HOSTPORTS)) "," RULE("add", "PREROUTING", LOCAL "," JUMP(HOSTPORTS)) ","
+          RULE("add", HOSTPORTS, MATCH("dport", "tcp", "80") "," JUMP(D)), 0 },
+        /* In a circle, which nft would not have: not for everybody. */
+        { RULE("add", "X", JUMP(D)) "," RULE("add", D, JUMP("X")), 1 },
+    };
+    for (unsigned i = 0; i < sizeof(of) / sizeof(of[0]); i++) {
+        char doc[4096];
+        fresh();
+        snprintf(doc, sizeof(doc), DOC("%s," RULE("add", D, MATCH("dport", "tcp", "80") "," DNAT("10.88.0.2", "8000"))), of[i].ways);
+        EXPECT(apply(doc) == 0 && g_forwards == 1);
+        if (!forwards(6, 80, "10.88.0.2", 8000, of[i].here))
+            fprintf(stderr, "way %u leads for the others\n", i);
+        EXPECT(forwards(6, 80, "10.88.0.2", 8000, of[i].here));
+        EXPECT(count(list("netavark"), "\"dnat\"") == 1); /* and it is known again as the one in force */
+    }
+}
+
 /* A container that went without a word: its network took the port along, and maybe somebody else has it since. */
 static void test_gone(void)
 {
@@ -329,6 +370,7 @@ static void test_refused(void)
         { DOC(RULE("add", D, MATCH("daddr", "ip", "\"10.0.2.15\"") "," MATCH("dport", "tcp", "80") "," DNAT("10.88.0.2", "80"))), "not on another address" },
         { DOC(RULE("add", D, MATCH("saddr", "ip", "\"127.0.0.1\"") "," MATCH("dport", "tcp", "80") "," DNAT("10.88.0.2", "80"))), "not on another address" },
         { DOC(RULE("add", "NETAVARK-HOSTPORT-DNAT", MATCH("saddr", "ip", "\"10.0.2.9\"") "," MATCH("dport", "tcp", "80") "," JUMP(D))), "not on another address" },
+        { DOC(RULE("add", "PREROUTING", MATCH("saddr", "ip", "\"10.0.2.9\"") "," JUMP("NETAVARK-HOSTPORT-DNAT"))), "not on another address" },
         { DOC("{\"add\":{\"chain\":{\"family\":\"inet\",\"table\":\"netavark\",\"name\":\"INPUT\",\"policy\":\"drop\"}}}"), "a chain that drops" },
         { DOC("{\"add\":{\"chain\":{\"family\":\"inet\",\"table\":\"filter\",\"name\":\"INPUT\"}}}"), "another name than netavark" },
         { DOC("{\"add\":{\"rule\":{\"family\":\"inet\",\"table\":\"filter\",\"chain\":\"INPUT\",\"expr\":[{\"accept\":null}]}}}"), "another name than netavark" },
@@ -451,6 +493,7 @@ static void test_cut(void)
 
 static const struct host_test tests[] = {
     { "ports published, listed and taken away", test_published },
+    { "the ways to a published port", test_ways },
     { "ports that went with their network", test_gone },
     { "ranges, and a machine that is full", test_ranges },
     { "the order of rules", test_order },

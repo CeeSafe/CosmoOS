@@ -740,6 +740,12 @@ static void test_connect(void)
     /* But a guest that a published port leads to answers to no loopback: the way's address, with the port it has. */
     EXPECT(udp_connect_guest(pcb(2), &far4) == -ENETUNREACH && netaddr_equal(&pcb(2)->local, &lo));
     g_policy = 0;
+    /* Not the address and port that another one has: of the two, one would get the other's answers. */
+    struct netaddr held = { .family = COSMO_AF_INET, .port = 5353, .v4 = A(10, 0, 2, 15) }, guest = far4;
+    guest.port = 80;
+    EXPECT(udp_bind(pcb(4), &held) == 0 && udp_connect_guest(pcb(2), &guest) == -EADDRINUSE);
+    EXPECT(netaddr_equal(&pcb(2)->local, &lo) && netaddr_equal(&pcb(2)->remote, &far4));
+    udp_unbind(pcb(4));
     EXPECT(udp_connect_guest(pcb(2), &far4) == 0 && netaddr_equal(&pcb(2)->remote, &far4));
     udp_local(pcb(2), &at);
     EXPECT(at.port == 5353 && at.v4 != lo.v4 && at.v4 != 0);

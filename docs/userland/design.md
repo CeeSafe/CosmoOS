@@ -615,7 +615,8 @@ commands, the two that Netavark gives:
   nothing. Rules that the machine keeps by itself are written down. A `dnat`
   rule publishes ports, which become forwards of the kernel's
   (`/dev/net/tapctl`): for everybody, or with `daddr 127.0.0.1` for the
-  machine alone. Ranges are taken, 64 ports in all, of which the kernel has
+  machine alone. That counts in the rule itself or in the rules that lead to
+  its chain, when every way there asks for it. Ranges are taken, 64 ports in all, of which the kernel has
   room for 16.
 - `nft -j list table inet NAME` shows what was written down, with the handles
   by which Netavark takes its own rules away again.
