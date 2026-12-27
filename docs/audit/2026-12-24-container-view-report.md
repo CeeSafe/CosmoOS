@@ -78,6 +78,16 @@ that a remount is refused, and `test-net-login` on ARM64, that `rm` of a file on
 there, its own call, had only ever said whether a name exists; it is `faccessat` now. And the analyser took a record
 that is allocated zeroed for one with garbage in it; the record is written whole.
 
+GitHub's reviewer found four more, which `lxns` has a part for each of now:
+
+- A file that was open when its mount went could be mapped to run though the mount had refused that; and one on a bind
+  could not be written any more though nothing had refused it. What a namespace refused through a mount it lets go of
+  stays with the mount.
+- After `pivot_root(".", ".")` the old root, which is then on the new one, could not be unmounted by `.`.
+- What was mounted on a directory of `/proc` through a bind of it was not seen, since such a directory is made anew at
+  each look, and the bind's own with it.
+- `/proc/PID/root` led nowhere for a process that had never had a namespace or a root of its own.
+
 ## Gaps
 
 - No user namespace: only a privileged program makes a container, and its root is uid 0 (SEC-22).

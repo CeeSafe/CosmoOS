@@ -210,7 +210,24 @@ static void here(void)
     CHECK(mount_(0, "/tmp/ns/a", 0, MS_BIND | MS_REMOUNT) == 0);
     at = sc6(LX_mmap, 0, 4096, 1 | 4, 2, fd, 0);
     CHECK(at > 0 && sc2(LX_munmap, at, 4096) == 0 && sc1(LX_close, fd) == 0);
-    CHECK(sc2(LX_umount2, "/tmp/ns/a", 0) == 0 && rmdir_("/tmp/ns/a") == 0);
+    /* What the mount refused it still does through a file that was open when it went, and only that. */
+    CHECK(mount_(0, "/tmp/ns/a", 0, MS_BIND | MS_REMOUNT | MS_NOEXEC) == 0 && made("/tmp/ns/b") == 0);
+    CHECK(mount_("/tmp/ns/a", "/tmp/ns/b", 0, MS_BIND) == 0 && mount_(0, "/tmp/ns/b", 0, MS_BIND | MS_REMOUNT) == 0);
+    fd = sc4(LX_openat, AT, "/tmp/ns/a/code", RDWR, 0);
+    long free_ = sc4(LX_openat, AT, "/tmp/ns/b/code", RDWR, 0);
+    CHECK(sc2(LX_umount2, "/tmp/ns/a", DETACH) == 0 && sc2(LX_umount2, "/tmp/ns/b", DETACH) == 0);
+    CHECK(sc6(LX_mmap, 0, 4096, 1 | 4, 2, fd, 0) == -E_PERM && sc3(LX_write, fd, "y", 1) == 1);
+    at = sc6(LX_mmap, 0, 4096, 1 | 4, 2, free_, 0);
+    CHECK(at > 0 && sc2(LX_munmap, at, 4096) == 0 && sc1(LX_close, fd) == 0 && sc1(LX_close, free_) == 0);
+
+    /* What is mounted on a directory of /proc is there through a bind of it, though such a directory is made anew at
+     * each look. And the root of a process that never had one of its own leads to the system's. */
+    CHECK(mount_("/proc", "/tmp/ns/a", 0, MS_BIND) == 0 && mount_("none", "/tmp/ns/a/sys", "tmpfs", 0) == 0);
+    CHECK(put("/tmp/ns/a/sys/mine", "1") == 1 && look("/tmp/ns/a/sys/mine") == 0 && look("/proc/sys/mine") == -E_NOENT);
+    CHECK(look("/tmp/ns/a/sys/kernel") == -E_NOENT && look("/proc/sys/kernel") == 0);
+    CHECK(sc2(LX_umount2, "/tmp/ns/a/sys", 0) == 0 && look("/tmp/ns/a/sys/kernel") == 0);
+    CHECK(look("/proc/self/root/tmp/ns") == 0 && look("/proc/1/root/tmp/ns") == 0);
+    CHECK(sc2(LX_umount2, "/tmp/ns/a", 0) == 0 && rmdir_("/tmp/ns/a") == 0 && rmdir_("/tmp/ns/b") == 0);
 }
 
 /* A root of its own on `/tmp/ns/r`, with /proc in it: what a container's first process does. */
@@ -256,9 +273,23 @@ static int in_root(long arg)
     return 0;
 }
 
+/* The other way to go in: the old root is put on the new one itself, and is the first to go from there. */
+static int same_place(long arg)
+{
+    (void)arg;
+    CHECK(sc1(LX_unshare, NEWNS) == 0 && mount_("none", "/tmp/ns/r", "tmpfs", 0) == 0 && put("/tmp/ns/r/mark", "in") == 2);
+    CHECK(sc1(LX_chdir, "/tmp/ns/r") == 0 && sc2(LX_pivot_root, ".", ".") == 0);
+    CHECK(look("/mark") == 0 && sc2(LX_umount2, ".", DETACH) == 0 && look("/mark") == 0 && look("/tmp/ns") == -E_NOENT);
+    CHECK(sc1(LX_chdir, "/") == 0 && look("mark") == 0 && look("../tmp") == -E_NOENT);
+    CHECK(sc2(LX_umount2, ".", DETACH) < 0 && look("/mark") == 0); /* the root itself stays */
+    return 0;
+}
+
 static void root(void)
 {
     long pid = start(0, in_root, 0);
+    CHECK(ended(pid));
+    pid = start(0, same_place, 0);
     CHECK(ended(pid));
     CHECK(look("/tmp/ns/r/mark") == -E_NOENT && !has(get("/proc/self/mountinfo"), "/tmp/ns"));
 }

@@ -62,6 +62,7 @@ extern "C" {
     fn cred_in_group(c: *credentials, gid: u32) -> bool;
     fn mountns_current() -> *mut mount_ns;
     fn vnode_lookup_cached(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vfs_bind_kept(vn: *mut vnode) -> *mut vnode;
     fn vnode_get(vn: *mut vnode);
     fn vnode_real(vn: *mut vnode) -> *mut vnode;
     fn vnode_settle(vnp: *mut *mut vnode);
@@ -203,11 +204,13 @@ unsafe fn findUp(dir: *mut vnode, out: *mut *mut vnode) -> i32 =>
 /// Safety: the caller holds a reference on `vn`; no vnode lock held.
 unsafe fn known(vn: *mut vnode) -> *mut vnode {
     let v = Ptr.toBorrow(vn as *vnode);
+    // A bind's own are kept, but not for a file that is made anew.
+    let of = if (v.real.isNull()) v else Ptr.toBorrow(v.real as *vnode);
     if (v.mnt.isNull() || Ptr.toBorrow(v.mnt as *mount).nr_vnodes == 0 ||
-        !List.isEmpty(borrow v.hash_link as *list_node)) {
+        !List.isEmpty(borrow of.hash_link as *list_node)) {
         return vn;
     }
-    let kept = vnode_lookup_cached(v.mnt, v.ino);
+    let kept = if (v.real.isNull()) vnode_lookup_cached(v.mnt, v.ino) else vfs_bind_kept(vn);
     if (kept.isNull()) {
         return vn;
     }
@@ -222,6 +225,7 @@ unsafe fn known(vn: *mut vnode) -> *mut vnode {
 /// mount is being decided: the walker must not fall through to the covered directory, since the unmount may yet be
 /// refused and the mount restored.
 /// Safety: *vnp is a vnode the caller holds a reference on; no vnode lock held.
+@export("vfs_follow_mount")
 unsafe fn followMount(vnp: *mut *mut vnode) -> i32 {
     var dir = known(taken(vnp));
     var depth: u32 = 0;

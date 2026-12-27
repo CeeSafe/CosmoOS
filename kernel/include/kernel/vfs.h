@@ -272,6 +272,7 @@ struct mount {
      * it. Set by the filesystem (vfs_mount_set_held) under g_claim_lock. */
     struct blkdev *held[MOUNT_HELD_MAX];
     unsigned nheld;
+    uint32_t left;            /* under `lock`: what namespaces that have let go of it refused through it (mountns.cee) */
     /* The namespaces that can see this mount and where, as struct
      * mount_ns_ref, under `lock`. The system's root needs none: a
      * namespace whose root is no other has it. */

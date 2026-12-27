@@ -225,6 +225,33 @@ unsafe fn wrap(mnt: *mut mount, r: *mut vnode, out: *mut *mut vnode) -> i32 {
     return 0;
 }
 
+/// Another vnode of a bind for the file that `vn` stands for, one that something is mounted on, referenced; null when
+/// there is none. A file system that makes its nodes anew at each lookup has the bind make its own anew as well.
+/// Safety: `vn` is a live vnode of a bind; no spinlock held.
+@export("vfs_bind_kept")
+unsafe fn keptOf(vn: *mut vnode) -> *mut vnode {
+    let ino = Ptr.toBorrow(vn as *vnode).ino;
+    let mnt = Ptr.toBorrow(vn as *vnode).mnt;
+    let lock = borrow mut Ptr.toBorrowMut(mnt).lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let head = (borrow mut Ptr.toBorrowMut(mnt).vnodes as *mut [list_node; 64] as *mut list_node).add(
+        (ino % VNODE_HASH) as usize,
+    );
+    var found = 0 as *mut vnode;
+    var node = List.first(head as *list_node);
+    while (!node.isNull() && found.isNull()) {
+        let w = containerOf(node, offsetOf<vnode>(hash_link)) as *mut vnode;
+        let x = Ptr.toBorrow(w as *vnode);
+        if (w != vn && x.ino == ino && !List.isEmpty(borrow x.covers as *list_node)) {
+            found = w;
+            vnode_get(w);
+        }
+        node = List.next(head as *list_node, node);
+    }
+    spin_unlock_irqrestore(lock, s);
+    return found;
+}
+
 /// `n` characters into a path.
 /// Safety: `p` holds more than `n` bytes.
 unsafe fn past(p: *CChar, n: usize) -> *mut CChar => (p as *u8 as *mut u8).add(n) as *mut CChar;

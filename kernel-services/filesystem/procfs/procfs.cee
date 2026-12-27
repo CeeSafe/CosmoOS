@@ -1763,8 +1763,9 @@ unsafe fn linkFollow(vn: *mut vnode, out: *mut *mut vnode) -> i32 {
     let may = mayInspect(p);
     let s = spin_lock_irqsave(lockOf(p));
     var at = if (inoKind(ino) == PROC_CWD) proc(p).cwd_locked else proc(p).root;
-    if (at.isNull() && inoKind(ino) == PROC_ROOT_LINK && !proc(p).mntns.isNull()) {
-        at = Ptr.toBorrow(mountns_root(proc(p).mntns as *mount_ns) as *mount).root;
+    if (at.isNull() && inoKind(ino) == PROC_ROOT_LINK) { // one that was given no namespace of its own is in the first
+        let ns = if (proc(p).mntns.isNull()) mountns_initial() else proc(p).mntns;
+        at = Ptr.toBorrow(mountns_root(ns as *mount_ns) as *mount).root;
     }
     if (!at.isNull()) {
         vnode_get(at);

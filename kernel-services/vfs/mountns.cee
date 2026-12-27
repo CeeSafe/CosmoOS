@@ -29,6 +29,7 @@ extern "C" {
     struct mount {
         root: *mut vnode;
         flags: u32;
+        left: u32;
         lock: spinlock_t;
         link: list_node;
         ns_refs: list_node;
@@ -61,6 +62,7 @@ extern "C" {
     fn mountns_of_file(vn: *mut vnode) -> *mut mount_ns;
     fn vnode_hash_insert(vn: *mut vnode);
     fn vnode_lookup_cached(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vfs_bind_kept(vn: *mut vnode) -> *mut vnode;
     fn vfs_mount_unlist(mnt: *mut mount);
     fn vfs_mount_orphaned(mnt: *mut mount);
 
@@ -193,25 +195,26 @@ unsafe fn sees(ns: *mut mount_ns, mnt: *mut mount) -> bool {
 }
 
 /// What is refused through `mnt` in the caller's namespace (MOUNT_RDONLY and the others of MOUNT_OPTS), a read-only
-/// filesystem's own refusal with it. A bind that the namespace has let go of, still reached from a directory opened on
-/// it, may be written no more: nothing says now whether it could be.
+/// filesystem's own refusal with it. One that the namespace does not hold (any more), still reached from a file or a
+/// directory opened on it, refuses what it does in any that holds it, and did in any that has let go of it: a mount here
+/// is one for all of them, and does not know by which it was reached.
 /// Safety: `mnt` is live; no spinlock of a mount held.
 @export("vfs_mount_opts")
 unsafe fn optsOf(mnt: *mut mount) -> u32 {
     let ns = current();
     let s = spin_lock_irqsave(refsLock(mnt));
     let r = refIn(ns, mnt);
-    let here = if (!r.isNull()) Ptr.toBorrow(r as *mount_ns_ref).opts else 0;
+    var here = if (!r.isNull()) Ptr.toBorrow(r as *mount_ns_ref).opts else Ptr.toBorrow(mnt as *mount).left;
+    let head = refsOf(mnt) as *list_node;
+    var node = if (r.isNull()) List.first(head) else 0 as *mut list_node;
+    while (!node.isNull()) {
+        here |= Ptr.toBorrow(refOfMntLink(node) as *mount_ns_ref).opts;
+        node = List.next(head, node);
+    }
     spin_unlock_irqrestore(refsLock(mnt), s);
     let m = Ptr.toBorrow(mnt as *mount);
     let all = m.flags & MOUNT_RDONLY;
-    if (!r.isNull()) {
-        return all | here;
-    }
-    if (mnt == rootOf(ns as *mount_ns)) {
-        return all | Ptr.toBorrow(ns as *mount_ns).root_opts;
-    }
-    return if (m.root.isNull() || Ptr.toBorrow(m.root as *vnode).real.isNull()) all else MOUNT_RDONLY;
+    return all | (if (r.isNull() && mnt == rootOf(ns as *mount_ns)) Ptr.toBorrow(ns as *mount_ns).root_opts else here);
 }
 
 /// The mount on `vn` in `ns`, or null: at most one, since a second is on the first one's root.
@@ -258,6 +261,13 @@ unsafe fn place(r: *mut mount_ns_ref, on: *mut vnode, fresh: bool) {
         if (kept.isNull()) {
             vnode_hash_insert(at);
         } else {
+            vnode_put(at);
+            at = kept;
+        }
+    }
+    if (!at.isNull() && !Ptr.toBorrow(at as *vnode).real.isNull()) { // and so with a bind of one
+        let kept = vfs_bind_kept(at);
+        if (!kept.isNull()) {
             vnode_put(at);
             at = kept;
         }
@@ -311,6 +321,10 @@ unsafe fn drop_(r: *mut mount_ns_ref, at: *mut *mut vnode) -> bool {
     *slot = lift(r);
     let s = spin_lock_irqsave(refsLock(mnt));
     List.remove(borrow mut Ptr.toBorrowMut(r).mnt_link as *mut list_node);
+    {
+        let m = Ptr.toBorrowMut(mnt);
+        m.left |= Ptr.toBorrow(r as *mount_ns_ref).opts;
+    }
     let last = List.isEmpty(refsOf(mnt) as *list_node);
     spin_unlock_irqrestore(refsLock(mnt), s);
     let leaf = borrow mut g_mount_list_lock as *mut spinlock_t;
