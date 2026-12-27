@@ -105,8 +105,8 @@ limitations](docs/guide/limitations.md) has the details, and
   VirtualBox, UTM and clouds have not been tried; the QCOW2, VMDK and ISO
   images exist for them.
 - **Desktop and devices.** No graphical desktop: a text console on the
-  framebuffer only. No Wi-Fi, Bluetooth, sound or GPU acceleration, and
-  no CD-ROM driver.
+  framebuffer only. No Wi-Fi, Bluetooth or GPU acceleration. Sound is
+  played on Intel HD Audio, by one program at a time, and not recorded.
 - **Scale.** No NUMA, no huge pages, no swap, and at most 64 CPUs. No
   CPU or memory hotplug, though PCIe disks can be added and removed.
 - **Security.** No KASLR. No UEFI Secure Boot signature. The root file

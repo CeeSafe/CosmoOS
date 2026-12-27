@@ -30,6 +30,7 @@
 #   make cloud-image  the cloud image, cosmoos-ARCH-cloud.qcow2 (an install made in QEMU; not in the release set)
 #   make test-net-login roadmap M4: DHCP, wget by address and by name on the installed system (CI: BUILD=release)
 #   make test-pkg-net  roadmap 1.1 P6: pkg against HTTPS repositories served by the harness (CI: BUILD=release)
+#   make test-sound    /dev/dsp on an Intel HD Audio card: what is played is recorded and measured (CI: BUILD=release)
 #   make test-display  virtio-gpu: the console on the display's own size, read back from a screendump (CI: BUILD=release)
 #   make test-crash   build a deliberately faulting kernel, verify panic path
 #   make test-crash-cee SA1: a CeeSafe bounds check failing on purpose must panic naming its CeeSafe file:line
@@ -64,7 +65,7 @@ include $(ROOT)/build/cee.mk
 include $(ROOT)/build/toolchain.mk
 include $(ROOT)/build/rules.mk
 
-.PHONY: FORCE all kernel boot modules image vm-images cloud-image test-cloud iso run test test-images test-entropy test-modcycle test-install test-encrypt test-encrypt-b1b4 test-snapshot test-fsck test-pci-hotplug test-tpm test-tpm-unlock test-floor test-mirror test-pkgtx test-be test-large test-fill test-selfhost test-upgrade test-security test-busybox test-net-login test-pkg-net test-display test-gic test-platforms test-guard test-smp2 test-crash test-crash-cee test-stackprot test-wxn test-chaos test-harness-retry analyze analysis-gate reproducible release release-set compile-commands check-tools check-secrets check-docs cee cee-check dist clean help litmus
+.PHONY: FORCE all kernel boot modules image vm-images cloud-image test-cloud iso run test test-images test-entropy test-modcycle test-install test-encrypt test-encrypt-b1b4 test-snapshot test-fsck test-pci-hotplug test-tpm test-tpm-unlock test-floor test-mirror test-pkgtx test-be test-large test-fill test-selfhost test-upgrade test-security test-busybox test-net-login test-pkg-net test-display test-sound test-gic test-platforms test-guard test-smp2 test-crash test-crash-cee test-stackprot test-wxn test-chaos test-harness-retry analyze analysis-gate reproducible release release-set compile-commands check-tools check-secrets check-docs cee cee-check dist clean help litmus
 .DEFAULT_GOAL := all
 
 include $(ROOT)/kernel/kernel.mk
@@ -738,6 +739,13 @@ endif
 		--size $(DISPLAY_SIZE) --timeout $(BOOT_TIMEOUT) \
 		$(if $(filter x86_64,$(ARCH)),--panic-image $(OUT)-crash/cosmoos.img \
 		--panic-lockdep-image $(ROOT)/out/$(ARCH)-debug-paniclock/cosmoos.img)
+
+# Sound (tests/boot/sound_test.py, docs/drivers/audio/design.md): files played on an Intel HD Audio card, whose
+# recording is measured. CI: BUILD=release.
+test-sound: $(IMAGE)
+	$(Q)QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) \
+		$(PYTHON) $(ROOT)/tests/boot/sound_test.py --image $(IMAGE) --workdir $(OUT)/test-sound \
+		--timeout $(BOOT_TIMEOUT)
 
 # The same boot test with two CPUs. Every other boot here uses the
 # default four, and a test that needs a third CPU without saying so passes

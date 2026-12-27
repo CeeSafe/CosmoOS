@@ -1,10 +1,6 @@
-/*
- * netif_floor.c - What the interface layer, now CeeSafe
- * (kernel-services/network/netif.cee), keeps in C: its exports to modules
- * (module ABI v1, docs/kernel/module/api.md). A network driver built as a
- * module registers its interface, hands it received packets and configures it;
- * a debug build's test module installs the worker hooks.
- */
+/* netif_floor.c - What the interface layer, now CeeSafe (kernel-services/network/netif.cee), keeps in C: its exports to
+ * modules (module ABI v1, docs/kernel/module/api.md). A network driver built as a module registers its interface, hands
+ * it received packets and configures it; a debug build's test module installs the worker hooks. */
 
 #include <kernel/netif.h>
 #include <kernel/module.h>

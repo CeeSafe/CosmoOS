@@ -31,7 +31,9 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   system starts it by itself: `cp /usr/share/svc/ntpd /etc/svc/` and
   `svc start ntpd`, with the servers in `/etc/ntp.conf`. There is no time
   zone, and leap seconds are not inserted.
-- **No Wi-Fi, Bluetooth or sound.**
+- **No Wi-Fi or Bluetooth.**
+- **Sound is played, not recorded,** on Intel High Definition Audio, by one
+  program at a time, with no volume control ([how](shell.md#sound)).
 
 ## Boot and security
 

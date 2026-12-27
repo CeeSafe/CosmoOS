@@ -262,7 +262,7 @@ unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usi
     return -EINVAL;
 }
 
-/// /dev/input, /dev/display and the PS/2 controller (vfs.h).
+/// /dev/input, /dev/display, /dev/dsp and the PS/2 controller (vfs.h).
 /// Safety: called once the ramfs root exists.
 @export("input_dev_init")
 unsafe fn devInit() {
@@ -278,10 +278,12 @@ unsafe fn devInit() {
         KernelLog.send(LogLevel.Error, line);
     }
     display_dev_init();
+    dsp_dev_init();
     i8042_init();
 }
 
 extern "C" {
     fn display_dev_init();
+    fn dsp_dev_init();
     fn i8042_init();
 }
