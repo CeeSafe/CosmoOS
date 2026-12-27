@@ -464,9 +464,31 @@ int cfs_record_read(struct cfs *fs, struct cfs_inode *in, const struct cfs_exten
     return 0;
 }
 
+/* The kept blocks of cosmofs_buf.cee: none for the digest's rounds; test_kept has one. */
+static uint64_t g_kept_dva;
+static uint8_t g_kept[CFS_BLOCK];
+static unsigned g_keeps, g_verified;
+
+bool cfs_raw_get(struct cfs *fs, uint64_t blkno, void *buf)
+{
+    EXPECT(fs == &g_fs);
+    if (g_kept_dva == 0 || blkno != g_kept_dva)
+        return false;
+    memcpy(buf, g_kept, CFS_BLOCK);
+    return true;
+}
+
+void cfs_raw_keep(struct cfs *fs, uint64_t blkno, const void *buf)
+{
+    EXPECT(fs == &g_fs && blkno != 0 && buf != NULL);
+    memcpy(g_kept, buf, CFS_BLOCK);
+    g_keeps++;
+}
+
 int cfs_data_read_verified(struct cfs *fs, struct cfs_inode *in, uint64_t lblk, uint64_t dva, void *buf)
 {
     EXPECT(fs == &g_fs);
+    g_verified++;
     note(33, in->ino);
     note(34, lblk);
     note(35, dva);
@@ -972,11 +994,38 @@ static void bench(void)
     }
 }
 
+/* A directory's or a link's block: read and checked once, then the one that is kept; a read that fails keeps none. */
+static void test_kept(void)
+{
+    static uint8_t want[CFS_BLOCK], got[CFS_BLOCK];
+    g_faults = false;
+    g_keeps = g_verified = 0;
+    fill(900, want, CFS_BLOCK);
+    EXPECT(cfs_data_read_kept(&g_fs, &g_in, 0, 900, got) == 0 && memcmp(got, want, CFS_BLOCK) == 0);
+    EXPECT(g_verified == 1 && g_keeps == 1 && memcmp(g_kept, want, CFS_BLOCK) == 0);
+    g_kept_dva = 900;
+    memset(got, 0, sizeof(got));
+    EXPECT(cfs_data_read_kept(&g_fs, &g_in, 0, 900, got) == 0 && memcmp(got, want, CFS_BLOCK) == 0);
+    EXPECT(g_verified == 1 && g_keeps == 1);
+    EXPECT(cfs_data_read_kept(&g_fs, &g_in, 1, 901, got) == 0 && g_verified == 2 && g_keeps == 2);
+    g_kept_dva = 0;
+    g_faults = true;
+    unsigned failed = 0, tries = 0;
+    g_keeps = 0;
+    while (failed < 3 && tries < 1000) {
+        tries++;
+        failed += cfs_data_read_kept(&g_fs, &g_in, 0, 902, got) != 0;
+    }
+    EXPECT(failed == 3 && g_keeps == tries - 3);
+    g_faults = false;
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "data_digest", test_digest },
         { "a long file", test_long_file },
+        { "a kept block", test_kept },
     };
     int rc = harness_run(tests, sizeof(tests) / sizeof(tests[0]));
     if (getenv("DATA_BENCH") != NULL)

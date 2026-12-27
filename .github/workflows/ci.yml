@@ -931,7 +931,7 @@ jobs:
   # "test-selfhost"): on this build installed, cc builds and runs static,
   # dynamic and dlopen programs; tcc's tests/tests2 pass, less the listed
   # exclusions; tcc rebuilds itself and the rebuilt compiler builds the same
-  # hello byte for byte; GNU make builds itself there. Release
+  # hello byte for byte; GNU make builds itself there, and BusyBox. Release
   # builds, both architectures.
   selfhost:
     name: selfhost test (${{ matrix.arch }})
@@ -946,7 +946,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, aarch64]
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       COSMO_KEYDIR: /tmp/cosmo-ci-keys
     steps:

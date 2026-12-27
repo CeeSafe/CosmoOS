@@ -264,6 +264,15 @@ int cfs_buf_get(struct cfs *fs, uint64_t blkno, uint32_t kind, struct cfs_buf **
     return 0;
 }
 
+/* What the mount remembers goes before anything is read, and before any buffer is held. */
+static unsigned g_trims;
+
+void cfs_bufs_trim(struct cfs *fs)
+{
+    EXPECT(fs != NULL && g_bufs == 0);
+    g_trims++;
+}
+
 void cfs_buf_put(struct cfs *fs, struct cfs_buf *b)
 {
     (void)fs;
@@ -1526,7 +1535,9 @@ static void test_digest(void)
             g_fail_in = fail_in;
             if (starved)
                 starve(left);
+            g_trims = 0;
             rc = cosmofs_check(&mnt, so == 0 ? NULL : &rep, flags);
+            EXPECT(g_trims <= 1 && (rc != 0 || g_trims == 1));
             unstarve();
             if (so != 0 && rc == 0 && g_deep && !rep.partial)   /* walked to its end, which is no fault of it */
                 EXPECT(rep.chain_cycle.count == 0 && rep.dirs_seen == g_k);

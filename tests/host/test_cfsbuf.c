@@ -14,6 +14,7 @@
 
 #include <kernel/cosmofs.h>
 #include <kernel/errno.h>
+#include <kernel/pmm.h>
 #include <kernel/kmalloc.h>
 #include <kernel/list.h>
 #include <kernel/log.h>
@@ -45,8 +46,10 @@ _Static_assert(sizeof(struct cfs_mac) <= 5 * 8, "cosmofs_buf.cee's stack slot");
 /* The digest of the C (cosmofs_buf.c, 2026-11-07), which the CeeSafe port gave at version 15.
  * The number is the one recorded when CFS_VERSION became 16 (CFS-40, 2026-12-23), which changes what the rounds see
  * only where a version is compared with the newest the kernel reads: with the constant put back to 15 and nothing
- * else changed, the digest was still the C's (0x42be94733b86cd16). */
-#define BUF_DIGEST 0x659e9a6c31b18671ull
+ * else changed, the digest was still the C's (0x42be94733b86cd16).
+ * And again on 2026-12-26 (CFS-45), when a buffer that finds no memory began to take a clean one's: without that
+ * loop in bufMake the digest is the one before it (0x659e9a6c31b18671), with the hash and without. */
+#define BUF_DIGEST 0xeb16bc20ca65d772ull
 #define ROUNDS 2000u
 #define SEED 0xB0F5CACE2026B0F5ull
 
@@ -97,7 +100,7 @@ void *kmalloc(size_t size, unsigned flags)
     if (size == 0)
         return NULL;   /* as kernel/memory/kmalloc.c */
     if (g_fail_in >= 0 && g_fail_in-- == 0) {
-        note(2, size);
+        note(2, size == sizeof(struct cfs_buf) ? 40 : size);   /* its size when the digest was recorded */
         return NULL;
     }
     void *p = malloc(size);
@@ -114,6 +117,16 @@ void kfree(void *p)
     if (p != NULL)
         g_live--;
     free(p);
+}
+
+/* ---- the machine's memory, which bounds the cache ---- */
+
+static uint64_t g_pages;
+
+void pmm_get_stats(struct pmm_stats *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->total_pages = g_pages;
 }
 
 /* ---- the pool: up to two members of NB blocks, a good copy of each and, now and then, a bad one ---- */
@@ -694,7 +707,11 @@ static void op(struct cfs *fs)
     note(83, fs->free_blocks);
 }
 
-static void test_digest(void)
+/* The digest's rounds, with the list alone and with the hash beside it, few enough buckets that they are shared:
+ * the same answers, reads and evictions. */
+#define DIGEST_BUCKETS 8u
+
+static void digest_rounds(bool hash)
 {
     g_rng = SEED;
     g_digest = 0xcbf29ce484222325ull;
@@ -706,6 +723,11 @@ static void test_digest(void)
     fs->bitmap = calloc(1, (NMEM * NB + 7) / 8);
     fs->bitmap_dirty = calloc(1, 4);
     EXPECT(fs->mem != NULL && fs->bitmap != NULL && fs->bitmap_dirty != NULL);
+    if (hash) {
+        fs->buf_hash = calloc(DIGEST_BUCKETS, sizeof(*fs->buf_hash));
+        fs->buf_hash_mask = DIGEST_BUCKETS - 1;
+        fs->buf_limit = CFS_BUF_CACHE;
+    }
     for (unsigned round = 0; round < ROUNDS; round++) {
         build(fs);
         g_nheld = 0;
@@ -715,12 +737,15 @@ static void test_digest(void)
         while (g_nheld > 0)
             cfs_buf_put(fs, g_held[--g_nheld]);
         teardown(fs);
+        if (hash)
+            memset(fs->buf_hash, 0, DIGEST_BUCKETS * sizeof(*fs->buf_hash));
         mix(fs->bitmap, (NMEM * NB + 7) / 8);
         mix(fs->bitmap_dirty, 4);
         for (unsigned v = 0; v < g_nmem; v++)
             note(90, fs->mem[v].free_blocks);
         EXPECT(g_live == 0);
     }
+    free(fs->buf_hash);
     free(fs->bitmap_dirty);
     free(fs->bitmap);
     free(fs->mem);
@@ -731,10 +756,200 @@ static void test_digest(void)
     EXPECT(g_digest == BUF_DIGEST);
 }
 
+static void test_digest(void)
+{
+    digest_rounds(false);
+    digest_rounds(true);
+}
+
+/* ---- the cache itself: its size, the blocks without a header, and what a block handed out again leaves ---- */
+
+static struct cfs *cache_fs(uint64_t pages)
+{
+    struct cfs *fs = calloc(1, sizeof(*fs));
+    EXPECT(fs != NULL);
+    fs->mem = calloc(NMEM, sizeof(*fs->mem));
+    EXPECT(fs->mem != NULL);
+    g_faults = false;
+    g_read_fail = 0;
+    g_nmem = fs->nmembers = 1;
+    fs->nblocks = NB;
+    fs->mem[0].nblocks = NB;
+    fs->mem[0].first_usable = 2;
+    fs->gen = 40;
+    list_init(&fs->bufs);
+    g_pages = pages;
+    cfs_bufs_init(fs);
+    return fs;
+}
+
+static void cache_end(struct cfs *fs)
+{
+    cfs_bufs_free(fs, true);
+    EXPECT(list_empty(&fs->bufs) && fs->nr_bufs == 0 && fs->nr_dirty == 0 && fs->buf_hash == NULL && g_live == 0);
+    free(fs->mem);
+    free(fs);
+}
+
+static unsigned listed(struct cfs *fs)
+{
+    unsigned n = 0;
+    for (struct list_node *p = fs->bufs.next; p != &fs->bufs; p = p->next)
+        n++;
+    return n;
+}
+
+static bool keeps(struct cfs *fs, uint64_t blk, uint8_t want)
+{
+    uint8_t got[CFS_BLOCK];
+    if (!cfs_raw_get(fs, blk, got))
+        return false;
+    for (unsigned i = 0; i < CFS_BLOCK; i++)
+        EXPECT(got[i] == want);
+    return true;
+}
+
+static void keep(struct cfs *fs, uint64_t blk, uint8_t v)
+{
+    uint8_t b[CFS_BLOCK];
+    memset(b, v, sizeof(b));
+    cfs_raw_keep(fs, blk, b);
+}
+
+static void test_bound(void)
+{
+    /* A 32nd of the memory, at least 64 buffers, at most 16384. */
+    static const struct { uint64_t pages; unsigned limit; } want[] = {
+        { 0, 64 },          { 64 * 32, 64 },       { 65 * 32, 65 },     { 65536, 2048 },
+        { 16384 * 32, 16384 }, { 16385 * 32, 16384 }, { 1ull << 40, 16384 },
+    };
+    for (unsigned i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        struct cfs *fs = cache_fs(want[i].pages);
+        EXPECT(fs->buf_limit == want[i].limit);
+        EXPECT((fs->buf_hash != NULL) == (want[i].limit > CFS_BUF_CACHE));
+        if (fs->buf_hash != NULL)
+            EXPECT(((fs->buf_hash_mask + 1) & fs->buf_hash_mask) == 0 && fs->buf_hash_mask + 1 >= fs->buf_limit / 2);
+        cache_end(fs);
+    }
+    /* No memory for the hash: a small cache, and the list. */
+    g_fail_in = 0;
+    struct cfs *fs = cache_fs(65536);
+    g_fail_in = -1;
+    EXPECT(fs->buf_hash == NULL && fs->buf_limit == CFS_BUF_CACHE);
+    keep(fs, 7, 1);
+    EXPECT(!keeps(fs, 7, 1) && fs->nr_bufs == 0);
+    cfs_buf_forget(fs, 7, 1);
+    cache_end(fs);
+}
+
+static void test_evict(void)
+{
+    const unsigned limit = 100;
+    struct cfs *fs = cache_fs(limit * 32);
+    EXPECT(fs->buf_limit == limit);
+    for (unsigned i = 0; i < limit; i++)
+        keep(fs, 1000 + i, (uint8_t)i);
+    EXPECT(fs->nr_bufs == limit && listed(fs) == limit);
+    EXPECT(keeps(fs, 1000, 0));            /* used: 1001 is the oldest now */
+    keep(fs, 5000, 0xEE);
+    EXPECT(fs->nr_bufs == limit && listed(fs) == limit);
+    EXPECT(keeps(fs, 1000, 0) && !keeps(fs, 1001, 1) && keeps(fs, 1002, 2) && keeps(fs, 5000, 0xEE));
+    /* A dirty buffer and one that is held stay, however old. */
+    struct cfs_buf *dirty = cfs_buf_alloc(fs, 9000), *held = cfs_buf_alloc(fs, 9001);
+    EXPECT(dirty != NULL && held != NULL);
+    cfs_buf_mark_dirty(fs, dirty);
+    cfs_buf_put(fs, dirty);
+    for (unsigned i = 0; i < 3 * limit; i++)
+        keep(fs, 20000 + i, (uint8_t)i);
+    EXPECT(cfs_buf_find(fs, 9000) == dirty && cfs_buf_find(fs, 9001) == held && fs->nr_bufs == limit);
+    /* No memory: the clean ones make room, and a block that cannot be kept is no error. */
+    g_fail_in = 0;
+    keep(fs, 30000, 3);
+    g_fail_in = -1;
+    EXPECT(keeps(fs, 30000, 3) && fs->nr_bufs < limit);
+    cfs_buf_mark_clean(fs, dirty);
+    cfs_buf_put(fs, held);
+    cache_end(fs);
+}
+
+/* Before a check: what is read next comes from the disk. What is dirty or held stays. */
+static void test_trim(void)
+{
+    struct cfs *fs = cache_fs(65536);
+    for (unsigned i = 0; i < 300; i++)
+        keep(fs, 1000 + i, 1);
+    struct cfs_buf *dirty = cfs_buf_alloc(fs, 9000), *held = cfs_buf_alloc(fs, 9001), *clean = cfs_buf_alloc(fs, 9002);
+    EXPECT(dirty != NULL && held != NULL && clean != NULL);
+    cfs_buf_mark_dirty(fs, dirty);
+    cfs_buf_put(fs, dirty);
+    cfs_buf_put(fs, clean);
+    cfs_bufs_trim(fs);
+    EXPECT(fs->nr_bufs == 2 && listed(fs) == 2 && !keeps(fs, 1000, 1) && cfs_buf_find(fs, 9002) == NULL);
+    EXPECT(cfs_buf_find(fs, 9000) == dirty && cfs_buf_find(fs, 9001) == held);
+    cfs_buf_put(fs, held);
+    cache_end(fs);
+}
+
+static void test_raw(void)
+{
+    struct cfs *fs = cache_fs(65536);
+    keep(fs, 40, 1);
+    EXPECT(keeps(fs, 40, 1) && !keeps(fs, 41, 0));
+    keep(fs, 40, 2);                       /* kept again: the newer bytes, one buffer */
+    EXPECT(keeps(fs, 40, 2) && fs->nr_bufs == 1);
+    /* It has no header: whoever asks for a metadata block there reads the disk, as before. */
+    EXPECT(cfs_buf_find(fs, 40) == NULL && !cfs_buf_is_dirty(fs, 40));
+    for (unsigned i = 0; i < NB; i++)
+        g_disk[i].made = false;
+    g_fs = fs;
+    struct cfs_buf *b = NULL;
+    EXPECT(cfs_buf_get(fs, 40, 0, &b) == 0 && b != NULL && !b->raw && b->blkno == 40);
+    EXPECT(keeps(fs, 40, 2) && fs->nr_bufs == 2);
+    cfs_buf_put(fs, b);
+    cache_end(fs);
+}
+
+static void test_forget(void)
+{
+    struct cfs *fs = cache_fs(65536);
+    /* Addresses that share buckets with their neighbours, some with a header's buffer as well. */
+    for (unsigned i = 0; i < 3000; i++) {
+        keep(fs, 100 + i, (uint8_t)i);
+        if (i % 7 == 0) {
+            struct cfs_buf *b = cfs_buf_alloc(fs, 100 + i);
+            EXPECT(b != NULL);
+            cfs_buf_put(fs, b);
+        }
+    }
+    unsigned before = fs->nr_bufs;
+    EXPECT(before == fs->buf_limit && listed(fs) == before);
+    uint64_t last = 100 + 2999;
+    EXPECT(keeps(fs, last, (uint8_t)2999) && keeps(fs, last - 10, (uint8_t)2989));
+    cfs_buf_forget(fs, last - 9, 9);       /* neither neighbour */
+    for (unsigned i = 1; i <= 9; i++)
+        EXPECT(!keeps(fs, last - i, 0) && cfs_buf_find(fs, last - i) == NULL);
+    EXPECT(keeps(fs, last, (uint8_t)2999) && keeps(fs, last - 10, (uint8_t)2989));
+    EXPECT(listed(fs) == fs->nr_bufs && fs->nr_bufs < before);
+    /* One in use, or not yet written, is not this function's to take. */
+    struct cfs_buf *held = cfs_buf_alloc(fs, 50000), *dirty = cfs_buf_alloc(fs, 50001);
+    EXPECT(held != NULL && dirty != NULL);
+    cfs_buf_mark_dirty(fs, dirty);
+    cfs_buf_put(fs, dirty);
+    cfs_buf_forget(fs, 50000, 2);
+    EXPECT(cfs_buf_find(fs, 50000) == held && cfs_buf_find(fs, 50001) == dirty);
+    cfs_buf_put(fs, held);
+    cache_end(fs);
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "buf_digest", test_digest },
+        { "bound", test_bound },
+        { "evict", test_evict },
+        { "trim", test_trim },
+        { "raw", test_raw },
+        { "forget", test_forget },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

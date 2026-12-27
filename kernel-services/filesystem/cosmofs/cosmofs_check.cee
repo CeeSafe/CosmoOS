@@ -172,6 +172,7 @@ extern "C" {
         rollback_target: [u8; 32];
     }
 
+    fn cfs_bufs_trim(fs: *mut cfs);
     fn cfs_buf_get(fs: *mut cfs, blkno: u64, kind: u32, out: *mut *mut cfs_buf) -> i32;
     fn cfs_buf_put(fs: *mut cfs, b: *mut cfs_buf);
     fn cfs_dva_lin(fs: *cfs, dva: u64) -> u64;
@@ -1820,6 +1821,7 @@ unsafe fn check(mnt: *mut mount, out: *mut cosmofs_check_report, flags: u32) -> 
         kfree(rep as *mut void);
         return -EIO;
     }
+    cfs_bufs_trim(fs); // a check reads what the devices hold, not what the mount remembers of it
     let nblocks = fsOf(fs).nblocks;
     let inos = fsOf(fs).sb.next_ino.wrappingAdd(2);
     var rc = bitsAlloc(ck.seen, nblocks);

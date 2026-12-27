@@ -198,6 +198,8 @@ extern "C" {
     fn cfs_keys_load(fs: *mut cfs, key: *void, len: usize) -> i32;
     fn cfs_buf_get(fs: *mut cfs, blkno: u64, kind: u32, out: *mut *mut cfs_buf) -> i32;
     fn cfs_buf_put(fs: *mut cfs, b: *mut cfs_buf);
+    fn cfs_bufs_init(fs: *mut cfs);
+    fn cfs_bufs_free(fs: *mut cfs, hash: bool);
     fn cfs_freelog_replay(fs: *mut cfs) -> i32;
     fn cfs_snapshot_list(fs: *mut cfs, out: *mut cfs_snapshot, max: u32, count: *mut u32) -> i32;
     fn cfs_clones_load(fs: *mut cfs) -> i32;
@@ -705,21 +707,6 @@ unsafe fn loadBitmap(fs: *mut cfs) -> i32 {
     return cfs_freelog_replay(fs);
 }
 
-/// Every buffer of the cache, freed.
-/// Safety: `fs` is a filesystem's state that nothing else is using.
-unsafe fn freeBufs(fs: *mut cfs) {
-    let head = borrow mut fsOf(fs).bufs as *mut list_node;
-    var node = List.first(head as *list_node);
-    while (!node.isNull()) {
-        let after = List.next(head as *list_node, node);
-        List.remove(node);
-        let b = bufOfLink(node);
-        kfree(Ptr.toBorrow(b as *cfs_buf).data as *mut void);
-        kfree(b as *mut void);
-        node = after;
-    }
-}
-
 /// Stop the writeback thread, if there is one.
 /// Safety: `fs` is a filesystem's state.
 unsafe fn wbStop(fs: *mut cfs) {
@@ -738,7 +725,7 @@ unsafe fn destroy(fs: *mut cfs) {
     // thread; a mount that failed has none to stop, and this says so rather than trusting it.
     cfs_resilver_stop(fs);
     wbStop(fs);
-    freeBufs(fs);
+    cfs_bufs_free(fs, true);
     let f = fsOf(fs);
     kfree(f.bitmap as *mut void);
     kfree(f.bitmap_dirty as *mut void);
@@ -763,10 +750,8 @@ unsafe fn destroy(fs: *mut cfs) {
 /// Drop every buffer and the bitmap so a different root can be loaded.
 /// Safety: `fs` is a mounting filesystem's state.
 unsafe fn resetRoot(fs: *mut cfs) {
-    freeBufs(fs);
+    cfs_bufs_free(fs, false);
     let f = fsOf(fs);
-    f.nr_bufs = 0;
-    f.nr_dirty = 0;
     kfree(f.bitmap as *mut void);
     kfree(f.bitmap_dirty as *mut void);
     f.bitmap = 0 as *mut u8;
@@ -1166,6 +1151,7 @@ unsafe fn mountFs(fst: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mo
     // a replay or a refused repair before then (Codex on #434).
     let detached = (flags & MOUNT_DETACHED) != 0;
     List.init(borrow mut f.bufs as *mut list_node);
+    cfs_bufs_init(fs);
     mutex_init(lockOf(fs), "cosmofs\0".ptr as *CChar);
     f.mnt = mnt;
     f.wb_enabled = !detached;
@@ -1175,6 +1161,7 @@ unsafe fn mountFs(fst: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mo
     var rc = pool_open(bdev, borrow mut pool as *mut *mut spool);
     f.pool = pool;
     if (rc != 0) {
+        cfs_bufs_free(fs, true);
         kfree(fs as *mut void);
         return rc;
     }

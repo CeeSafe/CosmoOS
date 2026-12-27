@@ -111,7 +111,7 @@ extern "C" {
     fn cfs_csum_free(fs: *mut cfs, inode: *mut cfs_inode);
     fn cfs_free_block_deferred(fs: *mut cfs, blk: u64);
     fn cfs_map(fs: *mut cfs, inode: *cfs_inode, lblk: u64, pblk: *mut u64) -> i32;
-    fn cfs_data_read_verified(fs: *mut cfs, inode: *mut cfs_inode, lblk: u64, dva: u64, buf: *mut void) -> i32;
+    fn cfs_data_read_kept(fs: *mut cfs, inode: *mut cfs_inode, lblk: u64, dva: u64, buf: *mut void) -> i32;
     fn cfs_orphan_reserve(fs: *mut cfs) -> bool;
     fn cfs_orphan_add(fs: *mut cfs, ino: u64);
     fn cfs_fail(fs: *mut cfs, rc: i32);
@@ -588,7 +588,7 @@ unsafe fn readlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32 {
     var pblk: u64 = 0;
     var rc = cfs_map(fs, inodeOf(vn) as *cfs_inode, 0, borrow mut pblk as *mut u64);
     if (rc > 0) {
-        rc = cfs_data_read_verified(fs, inodeOf(vn), 0, pblk, block as *mut void);
+        rc = cfs_data_read_kept(fs, inodeOf(vn), 0, pblk, block as *mut void);
     } else if (rc == 0) {
         rc = -EIO; // a link with no block is not a link
     }

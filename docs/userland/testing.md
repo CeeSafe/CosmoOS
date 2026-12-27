@@ -782,7 +782,7 @@ source the installed tcc was built from -- the pinned tarball with
 `ports/tcc`'s patches, `$(TCC_DIR)/src` packed as `tinycc.tar.gz` -- and
 `tests/tcc` over HTTP; the guest fetches them into `/root/selfhost`, and
 `tests/tcc/selfhost.sh` runs three stages there and
-`tests/makeport/check.sh` a fourth, each one command with its own 30-minute budget (release builds in CI, job `selfhost`, both
+`tests/makeport/check.sh` two more, each one command with its own 30-minute budget (release builds in CI, job `selfhost`, both
 architectures):
 
 - **`programs`**: `cc -static` and `cc` build `tests/tcc/hello.c`, and
@@ -809,6 +809,12 @@ architectures):
   package's program and `cc` build GNU make from its source, and the result
   builds it again: the two must be the same bytes. `/dev/null` must still be
   a device.
+- **`busybox`** (the same, part `busybox`): that make and `cc` build BusyBox
+  1.37.0 from the pinned archive with `ports/busybox`'s patches and
+  configuration. BusyBox's own tests, by the files that `make test-busybox`
+  runs, must say the same of it as of the system's BusyBox, and more than 250
+  must pass. Then `tests/busybox/ash.sh`, `test-busybox`'s script, runs in
+  the new one's `sh` with its applets first in `PATH`.
 
 Measured (2026-10-27, release, QEMU TCG on the development Mac): x86-64
 programs 3 s, tests2 125 passed and 16 excluded in 93 s, rebuild 9 s

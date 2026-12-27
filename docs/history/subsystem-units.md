@@ -5602,3 +5602,8 @@ See the [history index](README.md).
   - The ssh server's definition comes from the archive; a changed console session leaves the login.
   - `make test-programs`, two stages more.
   - Backlog SEC-1 closed. Report: `docs/audit/2026-12-25-start-scripts-report.md`.
+- **A mount remembers its directories** (2026-12-26, `metadata-cache`):
+  - CosmoFS keeps up to a 32nd of the memory in blocks of metadata, directories and links,
+    found by a hash; it was 256 KB in a list, and directories were read from the disk each time.
+  - `make test-selfhost` builds BusyBox on the installed system, with its tests: roadmap 1.2 A2.
+  - Backlog CFS-45. Report: `docs/audit/2026-12-26-metadata-cache-report.md`.

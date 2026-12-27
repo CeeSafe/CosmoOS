@@ -130,7 +130,8 @@ void *kmalloc(size_t size, unsigned flags)
     if (size == 0)
         return NULL;
     if (g_fail_in >= 0 && g_fail_in-- == 0) {
-        note(2, size);
+        /* The sizes these two had when the digest was recorded: the hash of the buffers made them larger. */
+        note(2, size == sizeof(struct cfs) ? 896 : size == sizeof(struct cfs_buf) ? 40 : size);
         return NULL;
     }
     void *p = malloc(size);
@@ -528,11 +529,13 @@ int cfs_keys_load(struct cfs *fs, const void *user_key, size_t user_len)
 }
 
 static int g_bufs;   /* held */
+static struct cfs_buf *g_hash[1];   /* a cache's hash: there from the mount's start to the state's end */
 
 int cfs_buf_get(struct cfs *fs, uint64_t blkno, uint32_t kind, struct cfs_buf **out)
 {
     note(38, blkno);
     note(39, kind);
+    EXPECT(fs->buf_hash == g_hash);
     if (chance(40)) {
         note(40, 0);
         return -EIO;
@@ -572,6 +575,26 @@ int cfs_buf_get(struct cfs *fs, uint64_t blkno, uint32_t kind, struct cfs_buf **
     g_bufs++;
     *out = b;
     return 0;
+}
+
+void cfs_bufs_init(struct cfs *fs)
+{
+    EXPECT(list_empty(&fs->bufs) && fs->buf_hash == NULL);
+    fs->buf_hash = g_hash;
+}
+
+void cfs_bufs_free(struct cfs *fs, bool hash)
+{
+    EXPECT(fs->buf_hash == g_hash);
+    if (hash)
+        fs->buf_hash = NULL;
+    while (!list_empty(&fs->bufs)) {
+        struct cfs_buf *b = list_entry(fs->bufs.next, struct cfs_buf, link);
+        list_remove(&b->link);
+        kfree(b->data);
+        kfree(b);
+    }
+    fs->nr_bufs = fs->nr_dirty = 0;
 }
 
 void cfs_buf_put(struct cfs *fs, struct cfs_buf *b)

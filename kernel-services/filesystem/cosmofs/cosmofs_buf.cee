@@ -11,7 +11,7 @@
 // struct cfs, the buffers and the set-aside stay C (cosmofs_internal.h). The metadata MAC is this file's too: its
 // domain is a C char (ADR 0080 §3.5), and its BLAKE2b state a C local (§3.4).
 
-@header("kernel/blake2b.h", "kernel/kmalloc.h", "kernel/string.h", "cosmofs_internal.h")
+@header("kernel/blake2b.h", "kernel/kmalloc.h", "kernel/pmm.h", "kernel/string.h", "cosmofs_internal.h")
 extern "C" {
     struct spool {
         nmembers: u32;
@@ -40,14 +40,22 @@ extern "C" {
         bufs: list_node;
         nr_bufs: u32;
         nr_dirty: u32;
+        buf_limit: u32;
+        buf_hash_mask: u32;
+        buf_hash: *mut *mut cfs_buf;
         mac: cfs_mac;
+    }
+    struct pmm_stats {
+        total_pages: u64;
     }
     struct cfs_buf {
         link: list_node;
         blkno: u64;
         data: *mut u8;
         dirty: bool;
+        raw: bool;
         refs: u32;
+        hash_next: *mut cfs_buf;
     }
     struct cfs_mhdr {
         magic: u32;
@@ -87,6 +95,7 @@ extern "C" {
     fn cfs_free_block_exempt(fs: *mut cfs, blk: u64);
     fn cfs_note_dirty(fs: *mut cfs);
     fn kzalloc(size: usize) -> *mut void;
+    fn pmm_get_stats(out: *mut pmm_stats);
     fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
     fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
     /// kernel/blake2b.h: a keyed BLAKE2b, its state a C struct.
@@ -389,15 +398,38 @@ unsafe fn dataWrite(fs: *mut cfs, blk: u64, buf: *void) -> i32 {
 
 // ---- The buffer cache ----
 
-/// The cached buffer of `blkno`, or null.
-/// Safety: `fs` is a mounted filesystem's state, its lock held.
-@export("cfs_buf_find")
-unsafe fn bufFind(fs: *mut cfs, blkno: u64) -> *mut cfs_buf {
+/// A mount keeps at most a 32nd of the machine's memory in clean buffers, at least CFS_BUF_CACHE of them and at most
+/// this many (64 MiB).
+const BUF_LIMIT_MAX: u64 = 16384;
+const BUF_MEMORY_PART: u64 = 32;
+
+/// The bucket of `blkno`.
+/// Safety: `fs` is a mounted filesystem's state with a hash.
+unsafe fn bucketOf(fs: *mut cfs, blkno: u64) -> *mut *mut cfs_buf {
+    let f = fsOf(fs);
+    let h = truncate<u32>(blkno.wrappingMul(0x9E3779B97F4A7C15) >> 32) & f.buf_hash_mask;
+    return f.buf_hash.add(h as usize);
+}
+
+/// The newest buffer of `blkno`, one with a header or a raw one, or null.
+/// Safety: as bufFind.
+unsafe fn findIn(fs: *mut cfs, blkno: u64, raw: bool) -> *mut cfs_buf {
+    if (!fsOf(fs).buf_hash.isNull()) {
+        var b = bucketOf(fs, blkno).read();
+        while (!b.isNull()) {
+            let k = bufOf(b);
+            if (k.blkno == blkno && k.raw == raw) {
+                return b;
+            }
+            b = k.hash_next;
+        }
+        return b;
+    }
     let head = bufsOf(fs);
     var node = List.first(head as *list_node);
     while (!node.isNull()) {
         let b = bufOfLink(node);
-        if (bufOf(b).blkno == blkno) {
+        if (bufOf(b).blkno == blkno) { // none is raw without a hash (rawKeep)
             return b;
         }
         node = List.next(head as *list_node, node);
@@ -405,36 +437,121 @@ unsafe fn bufFind(fs: *mut cfs, blkno: u64) -> *mut cfs_buf {
     return 0 as *mut cfs_buf;
 }
 
-/// The least recently used clean buffer nobody holds goes, once the cache is full.
-/// Safety: as bufFind.
-unsafe fn bufEvictClean(fs: *mut cfs) {
-    if (fsOf(fs).nr_bufs < CFS_BUF_CACHE) {
+/// The cached buffer of `blkno`, or null.
+/// Safety: `fs` is a mounted filesystem's state, its lock held.
+@export("cfs_buf_find")
+unsafe fn bufFind(fs: *mut cfs, blkno: u64) -> *mut cfs_buf => findIn(fs, blkno, false);
+
+/// The cache's bound and its hash, at mount. Without memory for the hash the list is walked, as a small cache's is.
+/// Safety: `fs` is a mounting filesystem's state, its cache empty.
+@export("cfs_bufs_init")
+unsafe fn bufsInit(fs: *mut cfs) {
+    var pages: pmm_stats;
+    pmm_get_stats(borrow mut pages as *mut pmm_stats);
+    let part = pages.total_pages / BUF_MEMORY_PART;
+    let limit = truncate<u32>(if (part > BUF_LIMIT_MAX) BUF_LIMIT_MAX else part);
+    let f = fsOf(fs);
+    f.buf_limit = CFS_BUF_CACHE;
+    if (limit <= CFS_BUF_CACHE) {
         return;
     }
+    // A power of two of buckets, two buffers or fewer to one when the cache is full.
+    var buckets: u32 = CFS_BUF_CACHE;
+    while (buckets < limit / 2) {
+        buckets *= 2;
+    }
+    f.buf_hash = kzalloc(buckets as usize * layoutOf<*mut cfs_buf>().size) as *mut *mut cfs_buf;
+    if (!f.buf_hash.isNull()) {
+        f.buf_hash_mask = buckets - 1;
+        f.buf_limit = limit;
+    }
+}
+
+/// Every buffer freed, and with `hash` the table.
+/// Safety: `fs` is a filesystem's state that nothing else is using.
+@export("cfs_bufs_free")
+unsafe fn bufsFree(fs: *mut cfs, hash: bool) {
+    let head = bufsOf(fs);
+    var node = List.first(head as *list_node);
+    while (!node.isNull()) {
+        bufDrop(fs, bufOfLink(node));
+        node = List.first(head as *list_node);
+    }
+    let f = fsOf(fs);
+    f.nr_dirty = 0;
+    if (hash) {
+        kfree(f.buf_hash as *mut void);
+        f.buf_hash = 0 as *mut *mut cfs_buf;
+    }
+}
+
+/// Every clean buffer nobody holds, freed: what is read next comes from the devices.
+/// Safety: as bufFind.
+@export("cfs_bufs_trim")
+unsafe fn bufsTrim(fs: *mut cfs) {
+    let head = bufsOf(fs);
+    var node = List.first(head as *list_node);
+    while (!node.isNull()) {
+        let after = List.next(head as *list_node, node);
+        let b = bufOfLink(node);
+        if (!bufOf(b).dirty && bufOf(b).refs == 0) {
+            bufDrop(fs, b);
+        }
+        node = after;
+    }
+}
+
+/// A buffer out of the cache, and freed.
+/// Safety: as bufFind; `b` is in the cache and nobody uses it.
+unsafe fn bufDrop(fs: *mut cfs, b: *mut cfs_buf) {
+    if (!fsOf(fs).buf_hash.isNull()) {
+        let bucket = bucketOf(fs, bufOf(b).blkno);
+        if (bucket.read() == b) {
+            bucket.write(bufOf(b).hash_next);
+        } else {
+            var before = bucket.read();
+            while (bufOf(before).hash_next != b) {
+                before = bufOf(before).hash_next;
+            }
+            let k = bufOf(before);
+            k.hash_next = bufOf(b).hash_next;
+        }
+    }
+    List.remove(linkOf(b));
+    let f = fsOf(fs);
+    f.nr_bufs -= 1;
+    kfree(bufOf(b).data as *mut void);
+    kfree(b as *mut void);
+}
+
+/// The least recently used clean buffer nobody holds goes; false when there is none.
+/// Safety: as bufFind.
+unsafe fn bufEvictOne(fs: *mut cfs) -> bool {
     let head = bufsOf(fs);
     var node = Ptr.toBorrow(head as *list_node).prev;
     while (node as *list_node != head as *list_node) {
         let b = bufOfLink(node);
-        let k = bufOf(b);
-        if (!k.dirty && k.refs == 0) {
-            List.remove(node);
-            let f = fsOf(fs);
-            f.nr_bufs -= 1;
-            kfree(k.data as *mut void);
-            kfree(b as *mut void);
-            return;
+        if (!bufOf(b).dirty && bufOf(b).refs == 0) {
+            bufDrop(fs, b);
+            return true;
         }
         node = Ptr.toBorrow(node as *list_node).prev;
     }
+    return false;
 }
 
-/// A buffer not yet in the cache: the half of cfs_buf_alloc that can fail, so a set-aside (cfs_prep_meta) can do it
-/// before anything changes.
+/// One goes once the cache is full.
 /// Safety: as bufFind.
-unsafe fn bufMake(fs: *mut cfs, blkno: u64) -> *mut cfs_buf {
-    // A clean buffer goes back first: memory the cache holds for nobody is what a new buffer should be made from
-    // (Codex on #433).
-    bufEvictClean(fs);
+unsafe fn bufEvictClean(fs: *mut cfs) {
+    let limit = fsOf(fs).buf_limit;
+    if (fsOf(fs).nr_bufs >= (if (limit == 0) CFS_BUF_CACHE else limit)) {
+        let _ = bufEvictOne(fs);
+    }
+}
+
+/// A buffer's two allocations, or null.
+/// Safety: none beyond kmalloc's.
+unsafe fn bufMemory(blkno: u64) -> *mut cfs_buf {
     let b = kzalloc(layoutOf<cfs_buf>().size) as *mut cfs_buf;
     if (b.isNull()) {
         return b;
@@ -452,12 +569,98 @@ unsafe fn bufMake(fs: *mut cfs, blkno: u64) -> *mut cfs_buf {
     return b;
 }
 
+/// A buffer not yet in the cache: the half of cfs_buf_alloc that can fail, so a set-aside (cfs_prep_meta) can do it
+/// before anything changes.
+/// Safety: as bufFind.
+unsafe fn bufMake(fs: *mut cfs, blkno: u64) -> *mut cfs_buf {
+    // A clean buffer goes back first: memory the cache holds for nobody is what a new buffer should be made from
+    // (Codex on #433). Where the machine has no more, all of them do, one after the other.
+    bufEvictClean(fs);
+    var b = bufMemory(blkno);
+    while (b.isNull() && bufEvictOne(fs)) {
+        b = bufMemory(blkno);
+    }
+    return b;
+}
+
 /// And the half that cannot.
 /// Safety: as bufFind; `b` is on no list.
 unsafe fn bufInsert(fs: *mut cfs, b: *mut cfs_buf) {
+    if (!fsOf(fs).buf_hash.isNull()) {
+        let bucket = bucketOf(fs, bufOf(b).blkno);
+        let k = bufOf(b);
+        k.hash_next = bucket.read();
+        bucket.write(b);
+    }
     List.pushFront(bufsOf(fs), linkOf(b));
     let f = fsOf(fs);
     f.nr_bufs += 1;
+}
+
+/// Blocks just handed out: what the cache still has of their last life goes. Without it a directory's block could be
+/// answered from the one that was there before, and a large cache keeps those for long.
+/// Safety: as bufFind.
+@export("cfs_buf_forget")
+unsafe fn bufForget(fs: *mut cfs, start: u64, n: u64) {
+    if (fsOf(fs).buf_hash.isNull()) {
+        return; // no hash, so no raw buffers (rawKeep), and bufFind finds the newest of an address
+    }
+    for (i in 0u64..n) {
+        var b = bucketOf(fs, start + i).read();
+        while (!b.isNull()) {
+            let k = bufOf(b);
+            let after = k.hash_next;
+            if (k.blkno == start + i && !k.dirty && k.refs == 0) {
+                bufDrop(fs, b);
+            }
+            b = after;
+        }
+    }
+}
+
+// ---- Blocks without a header: a directory's, a link's ----
+//
+// Their checksums are in the file's tree, and cfs_data_read_verified has checked them before one is kept. A block is
+// never written in place, so what is kept stays true until the block is handed out again (bufForget).
+
+/// The kept block of `blkno`, copied to `buf`; false when it is not kept.
+/// Safety: as bufFind; `buf` CFS_BLOCK writable bytes.
+@export("cfs_raw_get")
+unsafe fn rawGet(fs: *mut cfs, blkno: u64, buf: *mut void) -> bool {
+    if (fsOf(fs).buf_hash.isNull()) {
+        return false;
+    }
+    let b = findIn(fs, blkno, true);
+    if (b.isNull()) {
+        return false;
+    }
+    List.remove(linkOf(b));
+    List.pushFront(bufsOf(fs), linkOf(b));
+    memcpy(buf, bufOf(b).data as *void, CFS_BLOCK);
+    return true;
+}
+
+/// Keep a block that was just read and checked, or written. Nothing where there is no memory.
+/// Safety: as bufFind; `buf` CFS_BLOCK readable bytes.
+@export("cfs_raw_keep")
+unsafe fn rawKeep(fs: *mut cfs, blkno: u64, buf: *void) {
+    if (fsOf(fs).buf_hash.isNull()) {
+        return;
+    }
+    let kept = findIn(fs, blkno, true);
+    if (!kept.isNull()) {
+        memcpy(bufOf(kept).data as *mut void, buf, CFS_BLOCK);
+        return;
+    }
+    let b = bufMake(fs, blkno);
+    if (b.isNull()) {
+        return;
+    }
+    let k = bufOf(b);
+    k.raw = true;
+    k.refs = 0;
+    memcpy(k.data as *mut void, buf, CFS_BLOCK);
+    bufInsert(fs, b);
 }
 
 /// A new buffer for `blkno`, in the cache and held, its block zero; null without memory.
@@ -573,11 +776,7 @@ unsafe fn bufGet(fs: *mut cfs, blkno: u64, kind: u32, out: *mut *mut cfs_buf) ->
             line.text(")");
             KernelLog.send(LogLevel.Error, line);
         }
-        List.remove(linkOf(b));
-        let f = fsOf(fs);
-        f.nr_bufs -= 1;
-        kfree(data as *mut void);
-        kfree(b as *mut void);
+        bufDrop(fs, b);
         return rc;
     }
     out.write(b);

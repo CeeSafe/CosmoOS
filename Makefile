@@ -452,11 +452,11 @@ test-cloud: $(CLOUD_IMAGE)
 # tcc rebuilds itself from the source it was built from (the pinned
 # tarball with ports/tcc's patches), and the rebuilt compiler
 # builds the same hello byte for byte. (CI: BUILD=release.)
-test-selfhost: $(IMAGE) $(TCC_ELF) $(GMAKE_ELF) $(GMAKE_TAR)
+test-selfhost: $(IMAGE) $(TCC_ELF) $(GMAKE_ELF) $(GMAKE_TAR) $(BUSYBOX_TAR)
 	$(Q)QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) \
 		$(PYTHON) $(ROOT)/tests/boot/selfhost_test.py --image $(IMAGE) --workdir $(OUT)/test-selfhost \
-		--tcc-src $(TCC_DIR)/src --make $(GMAKE_ELF) --make-source $(GMAKE_TAR) \
-		--timeout $(BOOT_TIMEOUT)
+		--tcc-src $(TCC_DIR)/src --make $(GMAKE_ELF) --timeout $(BOOT_TIMEOUT) \
+		--make-sources $(GMAKE_TAR) $(BUSYBOX_TAR) $(BUSYBOX_CONFIG) $(BUSYBOX_PATCHES)
 
 # MEM-9 (tests/boot/fill_test.py): on a 256 MiB guest with this build
 # installed, 512 MiB written with no sync to a data pool, and the root

@@ -47,9 +47,10 @@ _Static_assert(CFS_BLOCK == 4096 && CFS_ROOT_INO == 1 && CFS_TYPE_REG == 1 && CF
 _Static_assert(sizeof(struct cfs_inode) <= 32 * 8 && sizeof(struct cfs_snapshot) <= 16 * 8,
                "cosmofs_dir.cee's stack slots");
 
-/* Recorded again when a listing told a link as a link (CFS-46): with its kind noted as a file's again it is the digest
- * of the C (cosmofs_dir.c, 2026-11-07), 0x00fc036656d8ef7b. */
-#define DIR_DIGEST 0x7a52e24debdb16f3ull
+/* The digest of the C (cosmofs_dir.c, 2026-11-07) was 0x00fc036656d8ef7b. Recorded again twice on 2026-12-26: when a
+ * listing told a link as a link (CFS-46; with its kind noted as a file's it is still the C's), 0x7a52e24debdb16f3, and
+ * when a directory's block that was written began to be kept (CFS-45; without that call it is the one before). */
+#define DIR_DIGEST 0x9ca2a2b7f5ba662eull
 #define ROUNDS 30000u
 #define SEED 0xD1D1D1D12026D1D1ull
 
@@ -221,7 +222,7 @@ int cfs_map(struct cfs *fs, const struct cfs_inode *in, uint64_t lblk, uint64_t 
     return 1;
 }
 
-int cfs_data_read_verified(struct cfs *fs, struct cfs_inode *in, uint64_t lblk, uint64_t dva, void *buf)
+int cfs_data_read_kept(struct cfs *fs, struct cfs_inode *in, uint64_t lblk, uint64_t dva, void *buf)
 {
     EXPECT(fs == &g_fs && g_locked == 1);
     note(16, dva);
@@ -230,6 +231,11 @@ int cfs_data_read_verified(struct cfs *fs, struct cfs_inode *in, uint64_t lblk, 
     struct node *n = node_of(in->ino);
     memcpy(buf, n ? n->blk[lblk] : (const uint8_t *)"", n ? CFS_BLOCK : 1);
     return 0;
+}
+
+void cfs_raw_keep(struct cfs *fs, uint64_t blkno, const void *buf)
+{
+    EXPECT(fs == &g_fs && g_locked == 1 && blkno != 0 && buf != NULL);
 }
 
 static unsigned vslot(const struct vnode *vn)

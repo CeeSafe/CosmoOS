@@ -2,9 +2,12 @@
 # GNU make as the `make` package installs it, on a system whose compiler is `cc` (ports/make/README.md):
 #   check.sh DIR package ZLIB.tar.gz                   a project, and zlib (make test-ports, step m)
 #   check.sh DIR itself MAKE.tar.xz                    GNU make, twice (make test-selfhost, stage make)
+#   check.sh DIR busybox BUSYBOX.tar.bz2 CONFIG PATCH...   BusyBox, by the make that `itself` built (the same, stage busybox)
 # It needs nothing but the system's own programs, so it runs on Linux too. It works in DIR, which it leaves.
 # One line for each part, "NAME ok"; what went wrong otherwise, and status 1.
 set -u
+# BusyBox's tests, by the files that hold them: those that `make test-busybox` runs.
+SUITE="cut sed grep tr sort uniq head tail expr seq basename dirname wc xargs tar"
 mkdir -p "$1" && cd "$1" || exit 1
 part=$2
 shift 2
@@ -81,6 +84,30 @@ cmp make ../make1 || fail "the two builds differ"
 ./make --version | head -n 1
 cd ..
 echo "itself ok";;
+busybox)
+busybox=$1 config=$2
+shift 2   # the patches are left
+
+# ---- BusyBox, all that /bin has, and that one's shell and commands at work ----
+mkdir busybox && bunzip2 -c "$busybox" | tar -xf - -C busybox || fail "unpacking BusyBox"
+cd busybox/* || fail "BusyBox's source"
+for change in "$@"; do
+    patch -p1 < "$change" > ../../log 2>&1 || fail "patching BusyBox: $(cat ../../log)"
+done
+cp "$config" .config || fail "BusyBox's configuration"
+# Its headers take attributes away from a compiler that does not say which gcc it is like.
+KCONFIG_NOTIMESTAMP=1 ../../make1 "$jobs" CC="cc -D__GNUC__=3 -D__GNUC_MINOR__=2" HOSTCC=cc SKIP_STRIP=y > ../../log 2>&1 ||
+    fail "BusyBox: $(tail -n 5 ../../log)"
+# Its own tests, and the same with the BusyBox that the system has: they must say the same of both.
+mkdir ../../theirs && cp -r testsuite .config ../../theirs/ && cp /bin/busybox ../../theirs/ || fail "a second copy"
+for tree in "$PWD" "$PWD/../../theirs"; do
+    (cd "$tree/testsuite" && ./runtest $SUITE 2>&1) | grep '^PASS\|^FAIL' > ../../suite.$(basename "$tree")
+done
+cd ../..
+cmp suite.busybox-* suite.theirs || fail "BusyBox's tests: $(diff suite.theirs suite.busybox-*)"
+[ "$(grep -c '^PASS' suite.theirs)" -gt 250 ] || fail "BusyBox's tests: too few: $(wc -l < suite.theirs)"
+echo "busybox: $(grep -c '^PASS' suite.theirs) tests passed, by both"
+echo "busybox ok";;
 *) fail "no part $part";;
 esac
 

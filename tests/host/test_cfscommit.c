@@ -19,6 +19,7 @@
 #include <kernel/kmalloc.h>
 #include <kernel/list.h>
 #include <kernel/log.h>
+#include <kernel/pmm.h>
 #include <kernel/storage.h>
 
 #include "cosmofs_internal.h"   /* before the C library's headers, as test_cfsparse.c: its signal.h is the kernel's */
@@ -26,6 +27,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* A small machine: the cache's smallest size. */
+void pmm_get_stats(struct pmm_stats *out) { memset(out, 0, sizeof(*out)); }
 
 /* The values the CeeSafe port writes as its own constants. */
 _Static_assert(EIO == 5 && ENOMEM == 12 && ENOSPC == 28 && KMEM_ZERO == 1 && BIO_PREFLUSH == 1 && BIO_FUA == 2 &&
@@ -47,8 +51,10 @@ _Static_assert(sizeof(struct cfs_inode) <= 32 * 8 && sizeof(struct cfs_res) <= 2
 
 /* The digest of the C (cosmofs_commit.c, 2026-11-07) was 0xddff362db23559a0, which the CeeSafe port gave. Recorded
  * again when the line for a block the free list has no memory for changed its words and came to be said once and at each
- * doubling (CFS-41, cosmofs_alloc.cee): with the old line put back, the old digest. */
-#define COMMIT_DIGEST 0x3f62a03f67fa5a35ull
+ * doubling (CFS-41, cosmofs_alloc.cee): with the old line put back, the old digest. And when a buffer that finds no
+ * memory came to take a clean one's and try again, and grew by a pointer (CFS-45): without the second try, and with the
+ * size a failed allocation notes for a buffer as it was, 0x3f62a03f67fa5a35 as before. */
+#define COMMIT_DIGEST 0xc27eb06803f8e2f4ull
 #define ROUNDS 2000u
 #define SEED 0xC0331722026B11ADull
 

@@ -15,7 +15,7 @@
 
 #include "cosmofs_format.h"
 
-#define CFS_BUF_CACHE 64u
+#define CFS_BUF_CACHE 64u          /* the fewest buffers a mount may keep; its bound is in buf_limit */
 #define CFS_MIN_BLOCKS 64u
 
 /* The metadata MAC's key (format version 14). `on` false: CRC32C. */
@@ -28,15 +28,14 @@ struct cfs_buf {
     struct list_node link;
     uint64_t blkno;
     uint8_t *data;          /* CFS_BLOCK bytes, DMA-able */
-    bool dirty; uint16_t runs;   /* runs: a map block's, once checked (cosmofs_data.cee), else 0 */
-    unsigned refs;
+    bool dirty; bool raw; uint16_t runs;   /* runs: a map block's, once checked (cosmofs_data.cee), else 0 */
+    unsigned refs;          /* raw: a directory's or a link's block, which has no header; never dirty, never held */
+    struct cfs_buf *hash_next;
 };
 
-/* Per-member state. The allocator works on a linear index that
- * concatenates the members, so that one flat bitmap and every algorithm
- * over it stay as they were; `base` is where this member starts in that
- * space and is a whole number of bitmap chunks, so no chunk straddles
- * two members (design.md, "One bitmap, many members"). */
+/* Per-member state. The allocator works on a linear index that concatenates the members, so that one flat bitmap and
+ * every algorithm over it stay as they were; `base` is where this member starts in that space and is a whole number
+ * of bitmap chunks, so no chunk straddles two members (design.md, "One bitmap, many members"). */
 struct cfs_memstate {
     uint64_t nblocks;        /* blocks on the device */
     uint64_t first_usable;   /* 2 on member 0 (the superblocks), 1 elsewhere (the label) */
@@ -51,12 +50,10 @@ struct cfs_memstate {
 };
 
 /*
- * A clone (design.md, "Clones"): a writable tree in the snapshot list,
- * whose roots the commits advance. The list entry holds them as of the
- * last commit; this holds them as the open transaction has them, and
- * `dirty` says the entry is behind. `origin_reach` is every block the
- * origin's tree reaches, built on first need -- the origin is a snapshot
- * and does not change, so the set does not either.
+ * A clone (design.md, "Clones"): a writable tree in the snapshot list, whose roots the commits advance. The list
+ * entry holds them as of the last commit; this holds them as the open transaction has them, and `dirty` says the
+ * entry is behind. `origin_reach` is every block the origin's tree reaches, built on first need -- the origin is a
+ * snapshot and does not change, so the set does not either.
  */
 struct cfs_clone {
     uint64_t id;
@@ -88,38 +85,34 @@ struct cfs {
 
     uint64_t *pending_free; /* blocks freed in this transaction, reusable after commit */
     unsigned nr_pending, pending_cap;
-    /* The same, for blocks no snapshot may hold: a superseded free
-     * record. A snapshot's recorded bitmap marks one allocated, but no
-     * snapshot's *tree* can reach it (a snapshot preserves imap_root
-     * and alloc_root, never free_root), so the filter phase 7 applies
-     * to pending_free would keep it for a reader that cannot exist
+    /* The same, for blocks no snapshot may hold: a superseded free record. A snapshot's recorded bitmap marks one
+     * allocated, but no snapshot's *tree* can reach it (a snapshot preserves imap_root and alloc_root, never
+     * free_root), so the filter phase 7 applies to pending_free would keep it for a reader that cannot exist
      * (docs/audit/next-subsystem-unmount-leak.md). */
     uint64_t *pending_exempt;
     unsigned nr_exempt, exempt_cap;
     /*
-     * Inodes this mount has unlinked to zero links and not yet evicted:
-     * their names are gone and their blocks are not free. Derived state,
-     * written out whole by each commit rather than edited on disk, so
-     * nothing here is copy-on-write (docs/audit/next-subsystem-orphan.md).
-     * Usually empty, because an ordinary unlink's eviction lands in the
-     * same transaction and the pair cancels here before anything is
-     * written.
+     * Inodes this mount has unlinked to zero links and not yet evicted: their names are gone and their blocks are not
+     * free. Derived state, written out whole by each commit rather than edited on disk, so nothing here is
+     * copy-on-write (docs/audit/next-subsystem-orphan.md). Usually empty, because an ordinary unlink's eviction lands
+     * in the same transaction and the pair cancels here before anything is written.
      */
     uint64_t *orphans;
     unsigned nr_orphans, orphan_cap;
 
     struct list_node bufs;  /* metadata buffer cache, MRU first */
     unsigned nr_bufs, nr_dirty;
+    unsigned buf_limit;     /* the clean buffers kept, a part of the machine's memory (design.md); 0: CFS_BUF_CACHE */
+    unsigned buf_hash_mask; /* buckets of buf_hash less one */
+    struct cfs_buf **buf_hash;   /* by address, the newest of an address first; NULL: the list is walked */
 
     struct mutex lock;
     bool discard_on_unmount;
-    /* Test hook: freelog_fill returns -EIO, so a commit fails after the
-     * record's blocks have been reserved. What that must not leave
-     * behind is the reservation (docs/audit/next-subsystem-unmount-leak.md). */
+    /* Test hook: freelog_fill returns -EIO, so a commit fails after the record's blocks have been reserved. What that
+     * must not leave behind is the reservation (docs/audit/next-subsystem-unmount-leak.md). */
     bool test_fail_freelog;
-    /* Test hook: cfs_snapshot_fill returns -EIO after its first append,
-     * so a commit fails with part of the deadlist written and the whole
-     * reservation outstanding (docs/audit/next-subsystem-snap-deadlist.md). */
+    /* Test hook: cfs_snapshot_fill returns -EIO after its first append, so a commit fails with part of the deadlist
+     * written and the whole reservation outstanding (docs/audit/next-subsystem-snap-deadlist.md). */
     bool test_fail_snapfill;
     /* Test hook: orphan_fill returns -EIO, so a commit fails with the
      * record's blocks reserved (docs/audit/next-subsystem-orphan.md). */
@@ -127,22 +120,19 @@ struct cfs {
 #if CONFIG_DEBUG
     /* Test hook: no raise to version 12; snapshots taken are version 11's. */
     bool test_no_raise;
-    /* Test hook: while armed, `test_commits_left` more commits are
-     * published and the next one abandons the transaction, as if the
-     * machine stopped there; the unmount then drops what is open. */
+    /* Test hook: while armed, `test_commits_left` more commits are published and the next one abandons the
+     * transaction, as if the machine stopped there; the unmount then drops what is open. */
     bool test_commit_armed;
     unsigned test_commits_left;
 #endif
-    /* Clones, and the one this operation writes (NULL: the live tree).
-     * While one is entered its roots are in `sb` and the live tree's are
-     * in `live_*` (cfs_clone_enter); a commit leaves it first. */
+    /* Clones, and the one this operation writes (NULL: the live tree). While one is entered its roots are in `sb` and
+     * the live tree's are in `live_*` (cfs_clone_enter); a commit leaves it first. */
     struct cfs_clone *clones;
     unsigned nclones, clone_cap;
     struct cfs_clone *cur_clone;
     uint64_t live_imap_root, live_next_ino, live_inode_count;
-    /* A rollback switch whose transaction failed was abandoned, and the
-     * mount loads the current tree again without trying it (design.md,
-     * "Rollback"). */
+    /* A rollback switch whose transaction failed was abandoned, and the mount loads the current tree again without
+     * trying it (design.md, "Rollback"). */
     bool rollback_off;
     bool rollback_failed;
     /* The switch's commit is in progress: the seam CONFIG_COSMOFS_STOP
@@ -361,6 +351,12 @@ void cfs_buf_mark_dirty(struct cfs *fs, struct cfs_buf *b);
 void cfs_mhdr_seal(struct cfs *fs, uint8_t *block, uint32_t kind, uint64_t blkno);
 void cfs_super_seal(const struct cfs_mac *mac, uint8_t *block);
 struct cfs_buf *cfs_buf_find(struct cfs *fs, uint64_t blkno);
+void cfs_bufs_init(struct cfs *fs);      /* at mount: the bound, and the hash */
+void cfs_bufs_free(struct cfs *fs, bool hash);   /* every buffer, and with `hash` the table */
+void cfs_bufs_trim(struct cfs *fs);      /* the clean ones nobody holds */
+void cfs_buf_forget(struct cfs *fs, uint64_t start, uint64_t n);   /* blocks just handed out: no old copy stays */
+bool cfs_raw_get(struct cfs *fs, uint64_t blkno, void *buf);
+void cfs_raw_keep(struct cfs *fs, uint64_t blkno, const void *buf);
 struct cfs_buf *cfs_buf_alloc(struct cfs *fs, uint64_t blkno);
 void cfs_buf_mark_clean(struct cfs *fs, struct cfs_buf *b);
 /* cosmofs_core.c: the open transaction is no longer empty -- its age starts,
@@ -806,6 +802,7 @@ int cfs_aead_get(struct cfs *fs, struct cfs_inode *in, uint64_t lblk, struct cfs
  * inode records, taking another copy of a mirrored member when the
  * first does not match and repairing what did not. */
 int cfs_data_read_verified(struct cfs *fs, struct cfs_inode *in, uint64_t lblk, uint64_t dva, void *buf);
+int cfs_data_read_kept(struct cfs *fs, struct cfs_inode *in, uint64_t lblk, uint64_t dva, void *buf);
 /* The same block, every copy of it: what a scrub reads. */
 int cfs_data_scrub_block(struct cfs *fs, struct cfs_inode *in, uint64_t lblk, uint64_t dva, void *buf,
                          bool repair, unsigned *bad, unsigned *repaired);

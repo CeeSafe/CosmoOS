@@ -38,4 +38,5 @@ source is the archive above, unchanged.
 (step m, `docs/pkg/testing.md`) the installed package builds a small project
 and zlib. In `make BUILD=release test-selfhost` (stage `make`,
 `docs/userland/testing.md`) GNU make is built from its source by this make and
-the system's `cc`, and by the result again, the same byte for byte.
+the system's `cc`, and by the result again, the same byte for byte; that one
+builds BusyBox (stage `busybox`).
