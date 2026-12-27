@@ -220,8 +220,7 @@ unsafe fn isMine(slot: borrow Slot, t: borrow Timer) -> bool {
 unsafe fn isPending(slot: borrow Slot, t: borrow Timer) -> bool =>
     (slot.pending.read() >> truncate<u32>((t.sig - 1) as i64) & 1) != 0;
 
-/// Whether a signal of `t`'s waits in `slot` to be taken. A quiet timer has none, and its signal's number is whatever its
-/// program wrote there.
+/// Whether a signal of `t`'s waits in `slot` to be taken: never one of a quiet timer's.
 /// Safety: as slotOf.
 unsafe fn waits(slot: borrow Slot, t: borrow Timer) -> bool =>
     !t.quiet && !slot.pending.isNull() && isPending(slot, t) && isMine(slot, t);
@@ -387,7 +386,7 @@ unsafe fn create(p: *mut process, kind: *ptimer_kind) -> i32 {
     n.cpuTid = k.cpu_tid;
     n.quiet = k.quiet;
     n.realtime = k.realtime;
-    n.sig = k.sig;
+    n.sig = if (k.quiet) 1 else k.sig; // whatever a program wrote for a signal that is never sent: a number it can be
     n.tid = k.tid;
     timer_setup(kernelOf(t), fired, t as *mut void);
     mutex_lock(opOf(set));
