@@ -146,6 +146,9 @@ static void a_file(void)
     CHECK(sc1(LX_close, f) == 0 && heard(w, OPEN, 0) && heard(w, CLOSE_NOWRITE, 0) && silent());
     CHECK(sc5(NR_linkat, -100, file, -100, other, 0) == 0 && heard(w, ATTRIB, 0));
     CHECK(sc3(LX_unlinkat, -100, other, 0) == 0 && heard(w, ATTRIB, 0) && silent());
+    /* A name that starts from the working directory. */
+    CHECK(sc1(LX_chdir, dir) == 0 && watch("file", MODIFY) == w && watch("./file", ALL) == w && sc1(LX_chdir, "/") == 0);
+    CHECK(watch("file", MODIFY) == -E_NOENT);
     /* The watch's end is told, and nothing after it. */
     CHECK(sc2(NR_inotify_rm_watch, g_fd, w) == 0 && heard(w, IGNORED, 0));
     put(file, "x");

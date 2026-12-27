@@ -130,6 +130,7 @@ struct vnode_ops {
 
 #define VNODE_PINNED (1u << 0)   /* the filesystem holds a reference while linked */
 #define VNODE_DEAD   (1u << 1)   /* unlinked; no new lookups */
+#define VNODE_OPAQUE (1u << 2)   /* a directory through which an overlay shows nothing below it (overlay.cee) */
 
 struct vnode {
     struct kobject obj;
@@ -154,7 +155,7 @@ struct vnode {
     struct list_node covers;
     struct list_node hash_link;
     unsigned flags;
-    struct vnode *real;           /* a bind's: the file it stands for, which alone holds what is above (vnode_real) */
+    struct vnode *real;           /* a bind's, and an overlay's file's: what it stands for, which alone holds what is above (vnode_real) */
 };
 
 struct cosmofs_check_report;
@@ -180,6 +181,7 @@ struct vfs_statfs {
 
 struct fs_type {
     const char *name;
+    bool keeps_opaque;        /* setattr stores VNODE_OPAQUE */
     uint32_t magic;           /* statfs's f_type: Linux's value where Linux has this kind of filesystem */
     int (*mount)(struct fs_type *fs, struct blkdev *bdev, unsigned flags, struct mount *mnt);
     int (*unmount)(struct mount *mnt);
@@ -387,7 +389,7 @@ bool vfs_sealed(struct vnode *vn);
 struct vnode *vnode_real(struct vnode *vn);
 void vnode_settle(struct vnode **vnp);
 /* The vnode `f` was opened as, borrowed: what a change of its mode or owner is asked of. */
-struct vnode *file_named(struct file *f);
+struct vnode *file_named(struct file *f), *file_vnode(struct file *f);
 static inline int vfs_umount(const char *path) { return vfs_umount2(path, 0); }
 int vfs_sync(void);
 

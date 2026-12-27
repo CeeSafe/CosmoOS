@@ -957,7 +957,11 @@ calls it is goes by the flags, in Linux's order:
   `/dev/NAME` names the block device `NAME`, and one with no such device
   is `-ENOENT`. A source without a slash is the label a filesystem with
   no device ignores; any other path is `-ENOENT`. The type `proc` is
-  procfs and `tmpfs` is ramfs. A tmpfs takes the options `mode`,
+  procfs and `tmpfs` is ramfs. `overlay` shows the directories of its
+  options as one (`docs/kernel-services/vfs/design.md`, "Overlays"):
+  `lowerdir=`, `upperdir=` and `workdir=`, with a backslash before a comma
+  or a colon in a name; its other options say how Linux is to keep its
+  marks, and are ignored. A tmpfs takes the options `mode`,
   `uid`, `gid` and `size` (a limit on its file pages), given to the new
   mount's own root whatever the target was called, and those that
   only say how Linux is to do it change nothing; no other filesystem here

@@ -128,6 +128,7 @@ extern "C" {
     fn vfs_open_vnode(vn: *mut vnode, flags: u32, out: *mut *mut file) -> i32;
     fn vfs_ftruncate(vn: *mut vnode, size: u64) -> i32;
     fn file_put(f: *mut file);
+    fn file_named(f: *mut file) -> *mut vnode;
     fn lx_file_of(h: i32, rights: u32) -> *mut file;
     fn lx_ns_from_timespec(uptr: u64, ns: *mut u64) -> i32;
     fn lx_put_timespec(uptr: u64, ns: u64) -> i64;
@@ -399,7 +400,7 @@ unsafe fn ftruncate(a: *mut syscall_args) -> i64 {
     if (f.isNull()) {
         return -EBADF as i64;
     }
-    let rc = vfs_ftruncate(Ptr.toBorrow(f as *file).vn, truncate<u64>(len));
+    let rc = vfs_ftruncate(file_named(f), truncate<u64>(len));
     file_put(f);
     return rc as i64;
 }

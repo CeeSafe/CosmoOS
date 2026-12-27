@@ -5135,6 +5135,18 @@ See the [history index](README.md).
     somebody who had not written it: 14 findings.
   - Backlog SEC-10, SEC-23 and NET-17 narrowed.
   - Report: `docs/audit/2026-12-24-container-network-report.md`.
+- **Overlays** (2026-12-24, `overlay-mounts`):
+  - `overlay.cee`: `mount -t overlay`, the layers of an image shown as one
+    tree and written in without changing them. A file is a vnode that stands
+    for a layer's; what is about to change is copied up first (`vfs_lift`);
+    whiteouts, and opaque directories, whose mark ramfs and cosmofs keep.
+  - VFS-21: a rename, or a `mkdir`, that cannot tell whether the new name is
+    taken says so. LX-49: a relative path to watch is one from the
+    working directory.
+  - `test_overlay` on the host, against a plain tree; `lxns` part `overlays`;
+    `cosmofs-ops`.
+  - Backlog VFS-5 narrowed.
+  - Report: `docs/audit/2026-12-24-overlay-mounts-report.md`.
 - **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
   version 16):
   - CFS-40: a file's map was a list of at most 4096 runs, loaded and

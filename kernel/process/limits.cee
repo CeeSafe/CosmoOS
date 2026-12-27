@@ -4,7 +4,7 @@
 
 @header(
     "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/pmm.h", "kernel/process.h", "kernel/rlimit.h",
-    "kernel/spinlock.h", "kernel/vmm.h",
+    "kernel/spinlock.h", "kernel/thread.h", "kernel/vmm.h",
 )
 extern "C" {
     struct vm_space;
@@ -24,6 +24,11 @@ extern "C" {
         handles: handle_table;
         space: *mut vm_space;
     }
+    struct thread {
+        proc: *mut process;
+        fsacts: bool;
+    }
+    static cred_kernel: credentials;
     const EPERM: i32 = 1;
     const EINVAL: i32 = 22;
     const PRIV_PROC: u32 = 8;
@@ -39,9 +44,22 @@ extern "C" {
     @cvalue("sizeof(struct pmm_stats) <= 16 * 8 && offsetof(struct pmm_stats, total_pages) == 0")
     const PMM_TOTAL_FIRST: bool = true;
     fn process_current() -> *mut process;
+    fn thread_current() -> *mut thread;
     fn cred_has(c: *credentials, privilege: u32) -> bool;
     fn pmm_get_stats(out: *mut pmm_stats);
     fn vm_space_set_limits(space: *mut vm_space, mappedPages: u64, anonPages: u64);
+}
+
+/// Whose rights the running thread has: its process's, or the kernel's for a thread that has none, and for one that
+/// does the kernel's own work in a file system just now (vfs/overlay.cee).
+/// Safety: only the thread itself changes its `fsacts`; the answer lives as long as the thread does.
+@export("cred_current")
+unsafe fn credentialsNow() -> *credentials {
+    let t = thread_current();
+    if (t.isNull() || Ptr.toBorrow(t as *thread).proc.isNull() || Ptr.toBorrow(t as *thread).fsacts) {
+        return borrow cred_kernel as *credentials;
+    }
+    return borrow Ptr.toBorrow(Ptr.toBorrow(t as *thread).proc as *process).cred as *credentials;
 }
 
 const PAGE: u64 = 4096;

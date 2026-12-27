@@ -367,6 +367,8 @@ PORTS = [
      "Mount namespaces: the views, their copies and references, and visibility (mountns.h)", None, True),
     ("kernel-services/vfs/bind.cee", "kernel-services/vfs/bind.c",
      "Binds: a directory or a file mounted a second time (vfs.h)", None, True),
+    ("kernel-services/vfs/overlay.cee", "kernel-services/vfs/overlay.c",
+     "Overlays: directories shown as one, the topmost over the rest (vfs.h)", None, True),
     ("kernel-services/vfs/memdev.cee", "kernel-services/vfs/memdev.c",
      "/dev/null and /dev/zero (vfs.h)", None, True),
     ("kernel-services/vfs/devnodes.cee", "kernel-services/vfs/devnodes.c",

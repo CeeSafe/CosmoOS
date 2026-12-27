@@ -727,9 +727,10 @@ LINUXTEST_MARKERS = [
     r"^lxext: file ok$",
     r"^lxext: refused ok$",
     r"^lxext: ok$",
-    # lxns: binds, pivot_root and namespaces.
+    # lxns: binds, overlays, pivot_root and namespaces.
     r"^lxns: binds ok$",
     r"^lxns: here ok$",
+    r"^lxns: overlays ok$",
     r"^lxns: root ok$",
     r"^lxns: name ok$",
     r"^lxns: processes ok$",

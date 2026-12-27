@@ -35,6 +35,7 @@ extern "C" {
         setattr: extern "C" fn(*mut vnode) -> i32;
     }
     struct vnode {
+        flags: u32;
         ino: u64;
         mode: u32;
         uid: u32;
@@ -47,6 +48,7 @@ extern "C" {
         fs_priv: *mut void;
     }
     struct cfs_inode {
+        flags: u32;
         mode: u32;
         nlink: u32;
         uid: u32;
@@ -109,9 +111,13 @@ extern "C" {
     fn cfs_vnode_setattr(vn: *mut vnode) -> i32;
     /// faultinject.h's seam (cosmofs-nomem): the inode's map path cannot be had.
     enum fi_kind: u32;
+    const VNODE_OPAQUE: u32 = 4;
     const FI_COSMOFS_INODE_NOMEM: fi_kind = 23;
     fn faultinject_should_fail(kind: fi_kind) -> bool;
 }
+
+/// cfs_inode's flags: a directory through which an overlay shows nothing (VNODE_OPAQUE).
+const CFS_INODE_OPAQUE: u32 = 1;
 
 /// A directory's operations, `extern const struct vnode_ops cfs_dir_ops` (cosmofs_internal.h).
 @export("cfs_dir_ops")
@@ -184,6 +190,9 @@ unsafe fn fillVnode(vn: *mut vnode, inp: *cfs_inode) {
     v.size = i.size;
     v.mtime_ns = i.mtime_ns;
     v.ctime_ns = i.ctime_ns;
+    if (t == VNODE_DIR && (i.flags & CFS_INODE_OPAQUE) != 0) {
+        v.flags = v.flags | VNODE_OPAQUE;
+    }
     v.ops = if (t == VNODE_DIR) borrow DIR_OPS as *vnode_ops else if (t == VNODE_LNK) borrow LNK_OPS as *vnode_ops
         else borrow FILE_OPS as *vnode_ops;
 }
@@ -283,6 +292,9 @@ unsafe fn vnodeInodeSync(fs: *mut cfs, vn: *mut vnode) -> i32 {
     i.mode = (kind << 12) | (perm & PERM_MASK);
     i.uid = v.uid;
     i.gid = v.gid;
+    if (t == VNODE_DIR) {
+        i.flags = if ((v.flags & VNODE_OPAQUE) != 0) i.flags | CFS_INODE_OPAQUE else i.flags & ~CFS_INODE_OPAQUE;
+    }
     // Not expected to fail: every caller made the inode's map path writable before its first change
     // (cfs_vnode_prepare), so this writes into dirty buffers. Anything else is a defect, and the transaction goes
     // rather than publish what the caller half did.

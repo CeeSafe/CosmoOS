@@ -2297,12 +2297,6 @@ struct process *process_current(void)
     return t ? t->proc : NULL;
 }
 
-const struct credentials *cred_current(void)
-{
-    struct process *p = process_current();
-    return p ? &p->cred : &cred_kernel;
-}
-
 /*
  * The root of the calling process, referenced. A kernel thread, and any
  * caller before there are processes, gets the global root.

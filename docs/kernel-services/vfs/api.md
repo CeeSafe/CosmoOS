@@ -109,6 +109,29 @@ a file or a file on a directory; `-EINVAL` a mount namespace's file in that
 namespace or a newer one; a lookup's error; `-ENOMEM`, with nothing
 mounted. This and the next three take their paths as `vfs_mount_at` does.
 
+**`int vfs_overlay_at(start, startname, const char *target, const char
+*lower, const char *upper, const char *work, unsigned opts)`** The directories
+that `lower` names, the topmost first with `:` between them (`\:` for one in a
+name), shown as one tree on `target`, with `upper` over them where it is not
+null (design.md, "Overlays"). `work` is a directory of `upper`'s mount for the
+overlay's own use. Without `upper` the mount is read-only. `-EINVAL` no `work`,
+one that is `upper`, in it or around it, an empty name, more than 126 layers or
+a layer that is an overlay's;
+`-EXDEV` `work` on another mount; `-EROFS` an `upper` that cannot be written;
+`-ENOTDIR`, a lookup's error, `-ENOMEM`.
+
+**`int vfs_lift(struct vnode *vn, bool whole)`** Before a change to what `vn`
+names: a file or directory that an overlay has from a lower layer is copied
+into the topmost, without its bytes when not `whole` (they are about to be cut
+off), and `vnode_real(vn)` is the copy after it. 0 for every other vnode. No
+vnode's lock is held.
+
+**`bool vfs_is_opaque(struct vnode *dir)`**, **`int vfs_set_opaque(struct
+vnode *dir, bool yes)`** Whether an overlay shows nothing below `dir` through
+it. `-EOPNOTSUPP` where the file system cannot keep that, and for an overlay's
+own directory. **`bool vfs_is_whiteout(struct vnode *vn)`**, **`int
+vfs_whiteout(start, path)`** A name's mark that it is gone, and one made.
+
 **`int vfs_mount_move(...from, to)`** The mount whose root is `from` is at
 `to` from now on, in this namespace alone. `-EINVAL` not a mount's root, the
 namespace's own, or `to` below it.
@@ -130,9 +153,13 @@ vnode from a walk, from being changed.
 
 **`struct vnode *vnode_real(struct vnode *vn)`**, **`void
 vnode_settle(struct vnode **vnp)`** The file that a vnode from a walk stands
-for (itself, but for a bind's), borrowed; and a reference on the one made a
+for (itself, but for a bind's and an overlay's file's), borrowed; and a reference on the one made a
 reference on the other. Whoever touches a file's content or attributes
-does it to that one.
+does it to that one. **`struct vnode *vnode_unbound(struct vnode *vn)`** The
+same, but an overlay's file is itself: what a file's locks, watchers and
+binds go by, since a copy to the topmost layer does not change it. **`struct
+vnode *file_vnode(struct file *f)`** `vnode_real` of what `f` is open on, at
+this moment.
 
 **`int vfs_release_old_root(struct mount *old)`** Release a detached old
 root: `-EBUSY` (kept, logged) while any of its vnodes is referenced

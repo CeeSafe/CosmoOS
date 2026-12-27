@@ -381,7 +381,7 @@ struct cfs_inode {
     uint32_t csum_pad;
     uint64_t csum_root;    /* CFS_KIND_CSUMIDX block or 0 (no block written yet) */
     uint32_t compress_algo;/* CFS_COMPRESS_*: what new records of this file are written with */
-    uint32_t reserved;
+    uint32_t flags;        /* cosmofs_vnode.cee; 0 in all that older kernels made, which leave it as it is */
 };
 
 /* One pool member. Its allocation metadata lives on the member it

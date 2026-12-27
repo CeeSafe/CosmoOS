@@ -263,6 +263,7 @@ Open lines (struck lines are not counted):
 - ~~**LX-44** correctness, S. A listing of `/proc`, or of a directory in it, that did not fit one buffer came out empty: `ps` with BusyBox showed nothing from about 70 processes on, and an older CPython's `subprocess` left files open in the child.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)).
 - ~~**LX-46** correctness, S. On ARM64 a program that read the processor's counter itself (`CNTVCT_EL0`, `CNTFRQ_EL0`) was ended by a SIGILL: `CNTKCTL_EL1.EL0VCTEN` was never set. Valkey does it at its start, and so could not start.~~ Done 2026-12-24: `arch_timer_start_tick` sets it on every CPU; `lxtimer` part `counter`, `tools/user-counter-probe.py`.
 - ~~**LX-47** correctness, S. `open` with `O_PATH` was `-EINVAL`, so a program that walks a path one directory at a time to follow no link (musl's `O_SEARCH`; ceessh's rsync) failed at `/`.~~ Done 2026-12-25 for directories (`linux-o-path`, docs/audit/2026-12-25-linux-o-path-report.md). `O_PATH` without `O_DIRECTORY` is still refused.
+- ~~**LX-49** correctness, S. `inotify_add_watch` looked a relative path up from the root and not from the working directory: a watch of `.` was one of `/`.~~ Found by `lxns` and fixed 2026-12-27 by the `overlay-mounts` unit; `lxwatch` has both.
 
 ## Lock validator and concurrency
 
@@ -487,7 +488,7 @@ Open lines (struck lines are not counted):
 - **VFS-2** correctness, S. `chown`/`chmod` on procfs or devfs changes only the cached vnode.
 - **VFS-3** correctness, M. A read whose copy-out faults loses what the object took from its source (pipes, console, pty), except signalfd.
 - ~~**VFS-4** usability, M. No hard links (`link`/`linkat`).~~ Done by roadmap 1.2 A2, its second PR: `link`/`linkat` and the native `SYS_link` over `vfs_link`, on ramfs and cosmofs; a file dies with its last name (`docs/kernel-services/vfs/design.md`, "Hard links").
-- **VFS-5** usability, M. No overlay filesystem, no mount propagation (`MS_SHARED` is `-EINVAL`), and no options but tmpfs's; and a bind of one file of `/proc` shows the text of the moment it was made, where Linux makes it anew at each open. (Remount, bind, move, `nosuid`, `nodev`, `noexec`, `MNT_DETACH`, `UMOUNT_NOFOLLOW` and `pivot_root`: done 2026-12-24, `container-view`.)
+- **VFS-5** usability, M. No mount propagation (`MS_SHARED` is `-EINVAL`), and no options but tmpfs's and an overlay's; and a bind of one file of `/proc` shows the text of the moment it was made, where Linux makes it anew at each open. (Overlays: done 2026-12-24, `overlay-mounts`. Remount, bind, move, `nosuid`, `nodev`, `noexec`, `MNT_DETACH`, `UMOUNT_NOFOLLOW` and `pivot_root`: done 2026-12-24, `container-view`.)
 - ~~**VFS-6** usability, S. The native ABI has no `chmod`, `chown`, `chroot`, `utimes` or `umask`; the Linux umask is not applied to native creation.~~ Done by roadmap 1.2 A2, its second PR: `SYS_chmod`, `SYS_chown`, `SYS_chroot`, `SYS_utimes` and `SYS_umask`, and every native creation takes the umask (`docs/kernel/syscall/api.md`).
 - **VFS-7** nice-to-have, S. Character devices have no numbers (`st_rdev` 0), so `ps` cannot name a terminal. (Disks have them since 2026-12-23, `disk-nodes`.)
 - ~~**VFS-8** usability, S. No `/proc/filesystems` (BusyBox `mount` without `-t` fails).~~ Done 2026-12-23 ([report](audit/2026-12-23-fat-files-report.md)).
@@ -503,6 +504,7 @@ Open lines (struck lines are not counted):
 - ~~**VFS-18** correctness, S. A path of more than 40 names was refused as a loop of links, and a directory could be moved into itself where that was more than 40 levels below: the tree then hung on nothing. Links were followed 8 deep, 40 on Linux. An unmount of a `ramfs` some hundred levels deep overflowed the kernel's stack.~~ Done 2026-12-25 ([report](audit/2026-12-25-deep-dirs-report.md)).
 - **VFS-19** usability, M. A path is 1023 bytes long at most, on Linux 4095 (`PATH_MAX`). Longer ones are `ENAMETOOLONG`; a program gets there a directory at a time. The system calls keep a path on the kernel's stack, where 4 KiB have no room.
 - ~~**VFS-20** correctness, S. A directory on a `ramfs` (`/tmp`, the live system) that a program changed while it listed it was told with holes: each entry removed hid one of those not told yet. `rm -r` removed a buffer of names, missed as many and ended with "Directory not empty", from some 60 files on.~~ Found and fixed 2026-12-26 ([report](audit/2026-12-26-tmp-listing-report.md)).
+- ~~**VFS-21** correctness, S. A rename, or a `mkdir`, whose look at the new name failed for another reason than that nothing is there (no memory, a read error) went on as if nothing were: a file system was told that nothing is replaced, and `RENAME_NOREPLACE` was not asked.~~ Found 2026-12-26 by `test_overlay`, where a directory took a full one's place, and fixed by the `overlay-mounts` unit: the call says the error.
 
 ## Virtualisation
 

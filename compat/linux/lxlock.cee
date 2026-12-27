@@ -43,6 +43,7 @@ extern "C" {
     fn file_flags(f: *file) -> u32;
     const COSMO_O_PATH: u32 = 0x80000;
     fn file_seek(f: *mut file, off: i64, whence: i32) -> i64;
+    fn file_vnode(f: *mut file) -> *mut vnode;
 }
 
 // vfs_file.cee's own.
@@ -126,7 +127,7 @@ unsafe fn baseOf(f: *mut file, whence: u16) -> i64 {
         let pos = file_seek(f, 0, 1);
         return if (pos < 0) 0 else pos; // a stream has no position: Linux's f_pos is 0
     }
-    return if (whence == SEEK_END) truncate<i64>(Ptr.toBorrow(Ptr.toBorrow(f as *file).vn as *vnode).size)
+    return if (whence == SEEK_END) truncate<i64>(Ptr.toBorrow(file_vnode(f) as *vnode).size)
         else 0;
 }
 

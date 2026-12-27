@@ -92,6 +92,19 @@ ask the others. `test_vfs.c` has binds, detached mounts and `pivot_root` with th
 twice with a mount on one of the two, a directory renamed out of a bind and `..` from it, a tree bound inside itself,
 a read-only bind of a writable file, and a namespace whose root is a bind while the machine's stays.
 
+`tests/host/test_overlay.c` holds an overlay, over the VFS and ramfs themselves, against a plain tree. The same random
+calls are made in both, and answer the same and leave the same, whatever the layers have, but for the renames of
+directories that are `-EXDEV`. At the end the lower layers are as they were, and a mount made anew over the same
+directories shows the same. No lock of an overlay is taken under one of a layer, and where the allocator fails nothing
+is lost or kept: each call is made with its first allocation failing, then its second, until it has enough, and a
+single failure leaves nothing in the work directory. Named cases have what is refused as a layer, the whiteouts and opaque directories in the topmost layer, a directory's
+number across a copy and a new mount, an overlay that can only be read, a bind of a part of one, a directory of 400
+names, and what is held open across renames. `overlay_meanwhile` has what goes on beside a copy: a listing in which each
+name is told once, a bind of a file that is written, a file open to be read and its lock, two overlays with one work
+directory, the work directories that are refused, and a pipe, which is not copied.
+In the system `lxns` has a part for it (`overlays`): a program run from a lower layer, a watcher and a bind of a file
+that another copies, and layers with a colon in their names are there too; and `cosmofs-ops` keeps an opaque directory through a remount.
+
 `tests/host/test_blkctl.c` holds `/dev/blkctl` (`blkctl.cee`, roadmap 2.0 SA7) to a digest recorded from the C over
 random sessions: files opened with and without the privilege and while the allocator fails; commands of every op,
 well formed and not -- short, of the wrong version, with data an op does not take, names without their NUL, labels

@@ -2,6 +2,8 @@
  * lxns.c - What a container is made of: mounts shown twice, and namespaces (docs/compat/linux/testing.md).
  *   binds      a directory and a file mounted a second time, read-only through one name; moved; seen in mountinfo
  *   here       a tmpfs with options on `.`, and a mount that no program runs from, by a mapping either
+ *   overlays   directories shown as one (mount -t overlay): written in, while the lower ones stay as they are; and a
+ *              file in it run, watched, mounted elsewhere, and read by who had it open before another wrote it
  *   root       a mount namespace whose root is a mount of its own (pivot_root), and what the machine sees of it
  *   name       a host name of its own
  *   processes  numbers of its own from 1, a /proc that says the same, orphans, signals to its first process, its end
@@ -14,13 +16,13 @@
 #include "lxabi.h"
 
 #ifdef __x86_64__
-enum { SIGTIMEDWAIT = 128 };
+enum { SIGTIMEDWAIT = 128, EXECVE = 59, INOTIFY = 294, WATCH = 254 };
 #else
-enum { SIGTIMEDWAIT = 137 };
+enum { SIGTIMEDWAIT = 137, EXECVE = 221, INOTIFY = 26, WATCH = 27 };
 #endif
 
 enum { AT = -100, RDONLY = 0, RDWR = 2, CREAT = 0100, CHLD = 17, NOHANG = 1 };
-enum { E_PERM = 1, E_NOENT = 2, E_SRCH = 3, E_XDEV = 18, E_BUSY = 16, E_INVAL = 22, E_ROFS = 30, E_ACCES = 13 };
+enum { E_PERM = 1, E_NOENT = 2, E_SRCH = 3, E_XDEV = 18, E_BUSY = 16, E_INVAL = 22, E_ROFS = 30, E_ACCES = 13, E_NOTEMPTY = 39 };
 enum { MS_RDONLY = 1, MS_NOEXEC = 8, MS_REMOUNT = 32, MS_BIND = 4096, MS_MOVE = 8192, DETACH = 2 };
 enum { NEWNS = 0x20000, NEWUTS = 0x4000000, NEWIPC = 0x8000000, NEWUSER = 0x10000000, NEWPID = 0x20000000 };
 
@@ -234,6 +236,75 @@ static void here(void)
     CHECK(sc2(LX_umount2, "/tmp/ns/a/sys", 0) == 0 && look("/tmp/ns/a/sys/kernel") == 0);
     CHECK(look("/proc/self/root/tmp/ns") == 0 && look("/proc/1/root/tmp/ns") == 0);
     CHECK(sc2(LX_umount2, "/tmp/ns/a", 0) == 0 && rmdir_("/tmp/ns/a") == 0 && rmdir_("/tmp/ns/b") == 0);
+}
+
+static long overlay(const char *options) { return sc5(LX_mount, "none", "/tmp/ns/r/all", "overlay", 0, options); }
+
+/* This program as `path`; and the end of it, run from there: 7. */
+static long copied(const char *path)
+{
+    long from = sc4(LX_openat, AT, "/proc/self/exe", RDONLY, 0), to = sc4(LX_openat, AT, path, RDWR | CREAT, 0755), n, all = 0;
+    while (from >= 0 && to >= 0 && (n = sc3(LX_read, from, g_text, sizeof(g_text))) > 0)
+        all += sc3(LX_write, to, g_text, n);
+    sc1(LX_close, from);
+    sc1(LX_close, to);
+    return all;
+}
+static int runs(long path)
+{
+    const char *const args[] = { (const char *)path, "there", 0 }, *const none[] = { 0 };
+    return (int)sc3(EXECVE, path, args, none);
+}
+
+/* What the layers have of a file is one file to whoever has it open, runs it, watches it or mounts it elsewhere. */
+static void overlay_files(void)
+{
+    unsigned event[80];
+    char text[8] = "";
+    int status = 0;
+    CHECK(copied("one/prog") > 4096 && put("one/open", "old") == 3 && put("one/bound", "old") == 3 && put("place", "") == 0);
+    CHECK(made("u:p") == 0 && made("w:k") == 0 && overlay("lowerdir=one,upperdir=u\\:p,workdir=w\\:k") == 0);
+    long pid = start(0, runs, (long)"all/prog");
+    CHECK(pid > 0 && sc4(LX_wait4, pid, &status, 0, 0) == pid && status == 7 << 8 && look("u:p/prog") == -E_NOENT);
+    long fd = sc4(LX_openat, AT, "all/open", RDONLY, 0), in = sc1(INOTIFY, 04000); /* IN_NONBLOCK */
+    long w = sc3(WATCH, in, "all/open", 2);                                      /* IN_MODIFY */
+    CHECK(fd >= 0 && w > 0 && put("all/open", "new") == 3 && look("u:p/open") == 0);
+    CHECK(sc3(LX_read, fd, text, 3) == 3 && same(text, "new"));
+    CHECK(sc3(LX_read, in, event, sizeof(event)) >= 16 && event[0] == (unsigned)w && event[1] == 2);
+    sc1(LX_close, in);
+    sc1(LX_close, fd);
+    CHECK(mount_("all/bound", "place", 0, MS_BIND) == 0 && put("place", "new") == 3);
+    CHECK(same(get("all/bound"), "new") && same(get("one/bound"), "old") && same(get("u:p/bound"), "new"));
+    CHECK(sc2(LX_umount2, "place", 0) == 0 && sc2(LX_umount2, "all", 0) == 0);
+}
+
+static void overlays(void)
+{
+    CHECK(mount_("none", "/tmp/ns/r", "tmpfs", 0) == 0 && sc1(LX_chdir, "/tmp/ns/r") == 0);
+    CHECK(made("one") == 0 && made("two") == 0 && made("up") == 0 && made("work") == 0 && made("all") == 0);
+    CHECK(made("one/d") == 0 && made("two/d") == 0 && put("one/d/x", "x") == 1 && put("two/d/y", "y") == 1);
+    CHECK(put("one/f", "1") == 1 && put("one/g", "g") == 1 && put("two/f", "2") == 1);
+    CHECK(overlay("upperdir=up,workdir=work") == -E_INVAL && overlay("lowerdir=one,upperdir=up") == -E_INVAL);
+    CHECK(overlay("lowerdir=none") == -E_NOENT);
+    CHECK(overlay("lowerdir=two:one,upperdir=up,workdir=work") == 0);
+    CHECK(same(get("all/f"), "2") && same(get("all/g"), "g") && same(get("all/d/x"), "x") && same(get("all/d/y"), "y"));
+    /* What is written goes to the topmost layer. */
+    CHECK(put("all/g", "G") == 1 && same(get("all/g"), "G") && same(get("one/g"), "g") && same(get("up/g"), "G"));
+    CHECK(put("all/d/new", "n") == 1 && look("up/d/new") == 0 && look("two/d/new") == -E_NOENT);
+    /* What is taken away is away, and in its layer still. */
+    CHECK(gone("all/f") == 0 && look("all/f") == -E_NOENT && same(get("two/f"), "2") && same(get("one/f"), "1"));
+    CHECK(put("all/f", "3") == 1 && same(get("all/f"), "3"));
+    CHECK(sc4(LX_renameat, AT, "all/g", AT, "all/h") == 0 && look("all/g") == -E_NOENT && same(get("all/h"), "G"));
+    CHECK(sc4(LX_renameat, AT, "all/d", AT, "all/e") == -E_XDEV); /* mv(1) copies then, as on Linux */
+    CHECK(rmdir_("all/d") == -E_NOTEMPTY && gone("all/d/x") == 0 && gone("all/d/y") == 0 && gone("all/d/new") == 0);
+    CHECK(rmdir_("all/d") == 0 && look("all/d") == -E_NOENT && made("all/d") == 0 && look("all/d/x") == -E_NOENT);
+    CHECK(look("one/d/x") == 0 && sc2(LX_umount2, "all", 0) == 0 && look("all/f") == -E_NOENT);
+    /* The same layers another time, and only to be read. */
+    CHECK(overlay("lowerdir=up:two:one") == 0 && same(get("all/f"), "3") && look("all/g") == -E_NOENT);
+    CHECK(look("all/d/x") == -E_NOENT && put("all/f", "4") == -E_ROFS && gone("all/f") == -E_ROFS);
+    CHECK(sc2(LX_umount2, "all", 0) == 0);
+    overlay_files();
+    CHECK(sc1(LX_chdir, "/") == 0 && sc2(LX_umount2, "/tmp/ns/r", 0) == 0);
 }
 
 /* A root of its own on `/tmp/ns/r`, with /proc in it: what a container's first process does. */
@@ -574,13 +645,16 @@ static void refused(void)
 
 int main(int argc, char **argv)
 {
-    (void)argc, (void)argv;
+    (void)argv;
+    if (argc > 1)
+        return 7;
     if (made("/tmp/ns") != 0 || made("/tmp/ns/r") != 0) {
         lx_puts("lxns: FAIL no place for it\n");
         return 1;
     }
     part("binds", binds);
     part("here", here);
+    part("overlays", overlays);
     part("root", root);
     part("name", name);
     part("processes", processes);

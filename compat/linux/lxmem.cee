@@ -142,6 +142,7 @@ extern "C" {
     fn file_put(f: *mut file);
     fn file_flags(f: *file) -> u32;
     fn file_named(f: *mut file) -> *mut vnode;
+    fn file_vnode(f: *mut file) -> *mut vnode;
     fn vfs_mount_opts(mnt: *mut mount) -> u32;
     fn vnode_put(vn: *mut vnode);
     fn ramfs_anon_reg(mode: u32, out: *mut *mut vnode) -> i32;
@@ -444,7 +445,7 @@ unsafe fn mmap(a: *mut syscall_args) -> i64 {
             kobject_put(obj);
             return -EBADF as i64;
         }
-        if (Ptr.toBorrow(Ptr.toBorrow(f as *file).vn as *vnode).kind != VNODE_REG) {
+        if (Ptr.toBorrow(file_vnode(f) as *vnode).kind != VNODE_REG) {
             file_put(f);
             return -ENODEV as i64;
         }
@@ -483,7 +484,7 @@ unsafe fn mmap(a: *mut syscall_args) -> i64 {
         }
         off = 0;
     }
-    let vn = if (!f.isNull()) Ptr.toBorrow(f as *file).vn else anonVn;
+    let vn = if (!f.isNull()) file_vnode(f) else anonVn;
     let at = place(
         (flags & LX_MAP_FIXED) != 0,
         hint,

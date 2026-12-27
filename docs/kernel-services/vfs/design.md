@@ -424,6 +424,71 @@ namespace that has no mount there goes on with the node that it was given,
 whose text is new, and not with the one that is kept. (A bind of one file
 of `/proc` shows the text of the moment it was made: backlog VFS-5.)
 
+### Overlays
+
+`vfs_overlay_at` (`overlay.cee`) shows up to 126 directories as one tree on a
+mount point, the topmost over the rest: what the images of containers need,
+which are layers of files that many containers share and none may change.
+Its layers are directories of any mounted file systems. The topmost, and a
+work directory of the same mount, are given when the tree is to be written
+in; without them it can only be read.
+
+- **A file is a vnode that stands for a layer's**, as a bind's does
+  (`vnode_real`). Nothing is kept twice: whoever reads or maps it has the
+  layer's own pages.
+- **A directory is a vnode of the overlay's own**, which knows the directory
+  of each layer that it is made of. A listing goes through them, topmost
+  first, and tells each name at the lowest layer that has it, as what the
+  highest has there: what is copied up meanwhile is then neither left out nor
+  told twice. A place in a listing says which layer in its top bits.
+- **What is about to change is copied up first** (`vfs_lift`): the
+  directories on the way, then the file, whole, into the work directory, and
+  from there by a rename to its name, so no one ever sees half of it. The
+  vnode stands for the copy after that. Opening for writing, truncating, a
+  change of mode, owner or time, a link and a rename lift; opening a pipe,
+  whose bytes are in no file, does not. A file that is open to be read when it
+  is copied reads the copy from then on (`file_vnode`), as on Linux; a mapping
+  of before keeps the lower file's pages. Its locks, its watchers and a bind of
+  it go by the overlay's vnode (`vnode_unbound`), which stays the same.
+- **A new thing takes a whiteout's place when it is whole**: it is made in the
+  work directory and comes by a rename, and a rename whose old name needs a
+  whiteout has that ready first. What fails on the way is put back, so nothing
+  that was hidden comes to light for want of room. A directory and a whiteout
+  cannot take each other's place at once: there a crash between two renames
+  leaves the name as the lower layer has it.
+- **The work directory** is in none of the overlay's own and has none in it
+  (`-EINVAL`). Names in it are never the same twice, so two overlays may be
+  given one. What a crash or a lack of memory left there goes at the next
+  mount, unless another overlay works there then.
+- **A layer that cannot be read is not an empty one**: a look that fails for
+  another reason than that nothing is there fails the call.
+- **What is taken away and is in a lower layer** leaves a whiteout in the
+  topmost: a symbolic link to a text that no program would write. A walk does
+  not follow one, and opening one is `-ENXIO`, so in the layer itself it is a
+  thing of its own as Linux's device 0:0 is.
+- **A directory made where a lower layer has something** is opaque
+  (`VNODE_OPAQUE`): nothing is shown through it. The mark is kept with the
+  directory, by the file systems that can (`keeps_opaque`: ramfs and cosmofs,
+  in a word of the inode that was reserved and that older kernels leave as it
+  is). On another such a directory cannot be made (`-EOPNOTSUPP`).
+- **A directory of a lower layer cannot be renamed** (`-EXDEV`, as on Linux,
+  where `mv` then copies). Its inode number is made from its name, so it is
+  the same before and after it is copied and at each look.
+- **Its count of links is 1**, which tells `find` that the directories in it
+  cannot be counted from it.
+
+**Whose rights.** The VFS asks of the overlay's own vnode whether the caller
+may do a thing. What the overlay then does in the layers it does as the
+kernel: `cred_current` gives the kernel's credentials while the thread's
+`fsacts` is set, which is only inside `overlay.cee`. The layers may be outside
+the caller's root.
+
+**Locks.** An overlay's vnodes, its rename lock and its tree lock have lock
+classes of their own, all taken before any lock of a layer. Under the tree lock
+what the overlay is made of stands still. The bytes of a large file are copied
+before it is taken. An overlay cannot be a layer of another (`-EINVAL`), since
+their locks would be of the same kind.
+
 ### Unmounting a filesystem somebody is walking
 
 A maintenance pass (`docs/audit/next-subsystem-fsctl.md`) walks a whole

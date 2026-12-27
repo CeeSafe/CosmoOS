@@ -65,7 +65,12 @@ extern "C" {
     fn vfs_bind_kept(vn: *mut vnode) -> *mut vnode;
     fn vnode_get(vn: *mut vnode);
     fn vnode_real(vn: *mut vnode) -> *mut vnode;
+    fn vnode_unbound(vn: *mut vnode) -> *mut vnode;
+    fn vfs_as_kernel() -> bool;
+    fn vfs_is_whiteout(vn: *mut vnode) -> bool;
     fn vnode_settle(vnp: *mut *mut vnode);
+    fn vfs_store_of(vn: *mut vnode) -> *mut mount;
+    fn vfs_lift(vn: *mut vnode, whole: bool) -> i32;
     fn vfs_bind_wrap(mnt: *mut mount, r: *mut vnode, out: *mut *mut vnode) -> i32;
     fn vfs_bind_parent(dir: *mut vnode, out: *mut *mut vnode) -> i32;
     fn vfs_mount_opts(mnt: *mut mount) -> u32;
@@ -292,7 +297,7 @@ unsafe fn sealed(vn: *mut vnode) -> bool {
     if (mnt.isNull()) {
         return false;
     }
-    let r = mountOf(vnode_real(vn));
+    let r = vfs_store_of(vn);
     return (vfs_mount_opts(mnt) & MOUNT_RDONLY) != 0 || (Ptr.toBorrow(r as *mount).flags & MOUNT_RDONLY) != 0;
 }
 
@@ -306,7 +311,7 @@ unsafe fn store(vn: *mut vnode) -> i32 {
 /// Safety: `vn` is a live vnode the caller holds; no vnode lock held.
 @export("vfs_setattr")
 unsafe fn setattr(named: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32 {
-    let vn = vnode_real(named);
+    var vn = vnode_real(named);
     let c = cred_current();
     let owner = has(c, PRIV_SYS_ADMIN) || Ptr.toBorrow(c).euid == Ptr.toBorrow(vn as *vnode).uid;
     if ((what & (VFS_SET_MODE | VFS_SET_MTIME)) != 0 && !owner) {
@@ -315,9 +320,11 @@ unsafe fn setattr(named: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32 
     if ((what & VFS_SET_MTIME_NOW) != 0 && !owner && permission(vn as *vnode, VFS_MAY_WRITE) != 0) {
         return -EACCES;
     }
-    if (sealed(named)) {
-        return -EROFS;
+    let lifted = if (sealed(named)) -EROFS else vfs_lift(named, true);
+    if (lifted != 0) {
+        return lifted;
     }
+    vn = vnode_real(named);
     mutex_lock(lockOf(vn));
     let now = vfs_now_ns();
     {
@@ -336,7 +343,7 @@ unsafe fn setattr(named: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32 
     let rc = store(vn);
     mutex_unlock(lockOf(vn));
     if (rc == 0) {
-        notify_file(vn, NOTIFY_ATTRIB);
+        notify_file(vnode_unbound(named), NOTIFY_ATTRIB);
     }
     return rc;
 }
@@ -344,12 +351,19 @@ unsafe fn setattr(named: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32 
 /// Safety: `vn` is a live vnode the caller holds; no vnode lock held.
 @export("vfs_chown")
 unsafe fn chown(named: *mut vnode, uid: u32, gid: u32) -> i32 {
-    let vn = vnode_real(named);
     let c = cred_current();
     let admin = has(c, PRIV_SYS_ADMIN);
     if (sealed(named)) {
         return -EROFS;
     }
+    // Copied up for whoever may change it; anybody else is refused below, by the lower layer's file.
+    if (admin || Ptr.toBorrow(c).euid == Ptr.toBorrow(vnode_real(named) as *vnode).uid) {
+        let lifted = vfs_lift(named, true);
+        if (lifted != 0) {
+            return lifted;
+        }
+    }
+    let vn = vnode_real(named);
     // The rule reads the owner and group under the lock the change is made under: checked outside it, a group change
     // could be authorised by an owner another chown had already replaced (found in review).
     mutex_lock(lockOf(vn));
@@ -399,7 +413,7 @@ unsafe fn chown(named: *mut vnode, uid: u32, gid: u32) -> i32 {
     }
     mutex_unlock(lockOf(vn));
     if (rc == 0) {
-        notify_file(vn, NOTIFY_ATTRIB);
+        notify_file(vnode_unbound(named), NOTIFY_ATTRIB);
     }
     return rc;
 }
@@ -791,7 +805,7 @@ unsafe fn walkParent(
         // A confined walk starts only from inside its root: a directory renamed out from under the root after it was
         // entered or opened would otherwise be a base whose `..` never meets the root (P39; found in review, and
         // older than chroot -- a root given at spawn had it too).
-        if (!withinRoot(start, walkRoot(mut w))) {
+        if (!withinRoot(start, walkRoot(mut w)) && !vfs_as_kernel()) { // an overlay's layers may be outside it
             return -EACCES;
         }
         cur = start;
@@ -980,7 +994,8 @@ unsafe fn resolve(start: *mut vnode, pathIn: *u8, w: borrow mut Walk, flags: u32
             vnode_put(parent);
             return rc;
         }
-        if (Ptr.toBorrow(vn as *vnode).kind != VNODE_LNK || (flags & RESOLVE_FOLLOW) == 0) {
+        // An overlay's mark for a name that is gone leads nowhere: it is a thing of its own, as Linux's device is.
+        if (Ptr.toBorrow(vn as *vnode).kind != VNODE_LNK || (flags & RESOLVE_FOLLOW) == 0 || vfs_is_whiteout(vn)) {
             vnode_put(parent);
             nameStep(mut w, namePtr as *u8, len);
             // `name/` names a directory, whatever the name resolved to.
@@ -1198,7 +1213,7 @@ unsafe fn openWalk(
             vnode_put(parent);
             break;
         }
-        if (Ptr.toBorrow(vn as *vnode).kind != VNODE_LNK) {
+        if (Ptr.toBorrow(vn as *vnode).kind != VNODE_LNK || vfs_is_whiteout(vn)) {
             if (mountOf(vn) == mountOf(parent)) {
                 notify_name(parent, vn, lastPtr as *CChar, len);
             }
@@ -1263,6 +1278,10 @@ unsafe fn openChecked(vn: *mut vnode, flags: u32, created: bool, out: *mut *mut 
         vnode_put(vn);
         return -ENOTDIR;
     }
+    if (Ptr.toBorrow(vn as *vnode).kind == VNODE_LNK) { // an overlay's mark for a name that is gone
+        vnode_put(vn);
+        return -ENXIO;
+    }
     if (Ptr.toBorrow(vn as *vnode).kind == VNODE_SOCK) {
         vnode_put(vn);
         return -ENXIO; // a socket's name is connected to, not opened (Linux's answer)
@@ -1297,6 +1316,14 @@ unsafe fn openChecked(vn: *mut vnode, flags: u32, created: bool, out: *mut *mut 
             return rc;
         }
     }
+    // Of a pipe, a device or a socket nothing is written to the file: all who open it have the one there is.
+    if (acc != COSMO_O_RDONLY && !created && Ptr.toBorrow(vn as *vnode).kind == VNODE_REG) {
+        rc = vfs_lift(vn, (flags & COSMO_O_TRUNC) == 0);
+        if (rc != 0) {
+            vnode_put(vn);
+            return rc;
+        }
+    }
     if ((flags & COSMO_O_TRUNC) != 0 && Ptr.toBorrow(vn as *vnode).kind == VNODE_REG && acc != COSMO_O_RDONLY) {
         let real = vnode_real(vn);
         mutex_lock(lockOf(real));
@@ -1310,7 +1337,7 @@ unsafe fn openChecked(vn: *mut vnode, flags: u32, created: bool, out: *mut *mut 
             vnode_put(vn);
             return rc;
         }
-        notify_file(real, NOTIFY_MODIFY);
+        notify_file(vnode_unbound(vn), NOTIFY_MODIFY);
     }
     return openVnodeAs(vn, flags, out);
 }
@@ -1328,7 +1355,7 @@ unsafe fn openVnodeAs(vn: *mut vnode, flags: u32, out: *mut *mut file) -> i32 {
         return orc;
     }
     if ((flags & COSMO_O_PATH) == 0) {
-        notify_file(vnode_real(vn), NOTIFY_OPEN);
+        notify_file(vnode_unbound(vn), NOTIFY_OPEN);
     }
     let slot = Ptr.toBorrowMut(out);
     *slot = f;
