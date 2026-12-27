@@ -285,11 +285,13 @@ unsafe fn setOne(req: u32, r: borrow Ifreq, f: borrow netif_info) -> i64 {
     }
     var rc: i64 = 0;
     if (req == LX_SIOCSIFFLAGS) {
-        // UP is the one flag a caller sets; RUNNING follows it (Linux ignores it too). Asking for anything else --
-        // PROMISC, NOARP -- is refused rather than pretended.
+        // UP is the one flag a caller sets. What the device is (RUNNING, LOOPBACK, BROADCAST) isn't a caller's, and is
+        // ignored as on Linux. A flag that it has and the caller leaves out stays, since many name UP alone. Asking for
+        // one that it hasn't -- PROMISC -- is refused rather than pretended.
         let have = lxFlags(f);
         let want = le16(u, IFR_FAMILY);
-        if (((have ^ want) as u32 & ((LX_IFF_UP | LX_IFF_RUNNING) ^ 0xFFFFFFFF)) != 0) {
+        let its = LX_IFF_UP | LX_IFF_RUNNING | LX_IFF_LOOPBACK | LX_IFF_BROADCAST;
+        if (((want & (have ^ 0xFFFF)) as u32 & (its ^ 0xFFFFFFFF)) != 0) {
             rc = -EINVAL as i64;
         } else {
             let up = (want as u32 & LX_IFF_UP) != 0;

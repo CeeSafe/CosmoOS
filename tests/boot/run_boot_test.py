@@ -736,6 +736,8 @@ LINUXTEST_MARKERS = [
     r"^lxns: processes ok$",
     r"^lxns: memory ok$",
     r"^lxns: files ok$",
+    r"^lxns: terminals ok$",
+    r"^lxns: programs ok$",
     r"^lxns: threads ok$",
     r"^lxns: join ok$",
     r"^lxns: refused ok$",
@@ -747,6 +749,7 @@ LINUXTEST_MARKERS = [
     r"^lxcgroup: time ok$",
     r"^lxcgroup: stop ok$",
     r"^lxcgroup: watch ok$",
+    r"^lxcgroup: devices ok$",
     r"^lxcgroup: view ok$",
     r"^lxcgroup: ok$",
     # lxnet: networks of their own.

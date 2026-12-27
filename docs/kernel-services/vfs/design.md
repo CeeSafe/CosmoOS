@@ -795,6 +795,32 @@ and the node's inode number as the minor; a loop device has Linux's 7 and its
 number. `/sys/block/*/dev` and `/proc/partitions` say the same
 (`disk_nodes_number`).
 
+## Device numbers (`devnum.cee`)
+
+A device of bytes is a node that its driver makes in `/dev`, and CosmoOS's
+own programs need no number for it. Linux's do: they know `/dev/null` by
+major 1 and minor 3, whoever starts a container makes the nodes of its
+`/dev` by number, and a control group's program is asked about numbers.
+
+So a node has the number that Linux gives the device of its name, and
+`stat` tells it to a Linux program: `null`, `zero`, `full`, `random`,
+`urandom`, `tty`, `console`, `ptmx` and `loop-control`, and 136 with the
+slave's number for a pseudo-terminal. Any other gets major 240, which Linux
+keeps for local use. Disks have theirs from `disknodes.cee`.
+
+`mknod` finds a device again by its number, on a ramfs alone, and with
+Linux's `CAP_MKNOD`. A number that no device has makes a node whose open is
+`ENXIO`, as on Linux. That goes for a device whose node carries something of
+its driver's own, too (a terminal's, every `ptmx`'s, which is one file system
+of terminals'), since only the driver can make it: a container gets those from
+a `devpts` of its own, and one made by number would have led to the machine's.
+An overlay that copies a device's node keeps its number. A disk's node is
+`EPERM`, because it has to go when the disk goes.
+
+An open asks the control group's programs
+([devices](../../kernel/process/cgroups.md)) before the driver, and so do
+`mount` and `swapon` of a disk.
+
 ## Files as disks (`loopdev.cee`)
 
 A file can be a disk, `/dev/loop0` and on: what `mount -o loop` and `losetup` do

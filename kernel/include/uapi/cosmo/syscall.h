@@ -544,6 +544,7 @@ struct cosmo_procinfo {
 #define COSMO_SOCK_STREAM 1
 #define COSMO_SOCK_DGRAM  2
 #define COSMO_SOCK_RAW    3   /* raw ICMP or ICMPv6, made only by the Linux door (PRIV_NET) */
+#define COSMO_SOCK_SEQPACKET 5  /* of COSMO_AF_UNIX: a connection whose sends stay apart */
 #define COSMO_SOCK_NONBLOCK 0x800   /* ORed into the type: the socket starts non-blocking */
 
 /*

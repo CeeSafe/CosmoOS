@@ -1,0 +1,249 @@
+// lxbpf.cee - The Linux personality's bpf(2), as far as device filters go (kernel/process/devfilter.cee;
+// docs/compat/linux/design.md), in CeeSafe.
+//
+// What starts a container on version 2 of the control groups loads a program that says which devices it may have, and
+// attaches it to the container's group by that group's directory. Every other kind of program, and maps, are -EINVAL,
+// as in a Linux built without them.
+
+/// devfilter.cee's and cgroupfs.cee's, which no header has.
+extern "C" {
+    fn dev_program_make(insns: *void, count: u32, out: *mut *mut kobject) -> i32;
+    fn dev_program_is(obj: *mut kobject) -> bool;
+    fn dev_program_find(id: u32) -> *mut kobject;
+    fn dev_filter_attach(group: u32, program: *mut kobject, old: *mut kobject, alone: bool) -> i32;
+    fn dev_filter_detach(group: u32, program: *mut kobject) -> i32;
+    fn dev_filter_list(group: u32, ids: *mut u32, room: u32) -> u32;
+    fn cgroupfs_group(vn: *mut vnode, group: *mut u32) -> bool;
+    fn cgroup_ask(id: u32, what: u32) -> u64;
+}
+const CGROUP_THERE: u32 = 17;
+
+@header(
+    "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/object.h", "kernel/process.h",
+    "kernel/syscall.h", "kernel/uaccess.h", "kernel/vfs.h",
+)
+extern "C" {
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct handle_table;
+    struct process {
+        handles: handle_table;
+    }
+    struct credentials;
+    struct vnode;
+    struct file {
+        vn: *mut vnode;
+    }
+    const HANDLE_FLAG_CLOEXEC: u32 = 1;
+    @cvalue("HANDLE_RIGHT_OWNER")
+    const HANDLE_RIGHT_OWNER: u32 = 0x1C;
+    const PRIV_SYS_ADMIN: u32 = 2;
+    const EPERM: i32 = 1;
+    const ENOENT: i32 = 2;
+    const E2BIG: i32 = 7;
+    const EBADF: i32 = 9;
+    const ENOMEM: i32 = 12;
+    const EFAULT: i32 = 14;
+    const EINVAL: i32 = 22;
+    const ENOSPC: i32 = 28;
+
+    fn process_current() -> *mut process;
+    fn cred_current() -> *credentials;
+    fn cred_has(c: *credentials, priv: u32) -> bool;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn handle_lookup(t: *mut handle_table, h: i32, rights: u32) -> *mut kobject;
+    fn handle_install_flags(t: *mut handle_table, obj: *mut kobject, rights: u32, flags: u32) -> i32;
+    fn file_from_kobject(obj: *mut kobject) -> *mut file;
+}
+
+const PROG_LOAD: u64 = 5;
+const PROG_ATTACH: u64 = 8;
+const PROG_DETACH: u64 = 9;
+const PROG_GET_FD_BY_ID: u64 = 13;
+const PROG_QUERY: u64 = 16;
+const TYPE_CGROUP_DEVICE: u32 = 15;
+const AT_CGROUP_DEVICE: u32 = 6;
+const F_OVERRIDE: u32 = 1;
+const F_ALLOW_MULTI: u32 = 2;
+const F_REPLACE: u32 = 4;
+const INSNS_MAX: u32 = 4096;
+const INSN: usize = 8;
+/// As much of a union bpf_attr as these commands have words in; the caller's may be longer, all zero there.
+const ATTR: usize = 128;
+
+struct Attr {
+    words: [u32; 32];
+}
+
+/// Two words as the number of 64 bits that they are.
+fn wide(x: borrow Attr, at: usize) -> u64 => x.words[at] as u64 | (x.words[at + 1] as u64 << 32);
+
+/// Safety: in a process's thread.
+unsafe fn table() -> *mut handle_table => borrow mut Ptr.toBorrowMut(process_current()).handles as *mut handle_table;
+
+/// The caller's attribute, zero where it has nothing. -E2BIG: it has something past what is known.
+/// Safety: in a process's thread.
+unsafe fn attrOf(at: u64, size: u64, out: borrow mut Attr) -> i32 {
+    if (size > 4096) {
+        return -E2BIG;
+    }
+    let n = truncate<usize>(size);
+    if (copy_from_user(borrow mut out.words as *mut [u32; 32] as *mut void, at, if (n < ATTR) n else ATTR) != 0) {
+        return -EFAULT;
+    }
+    var more = ATTR;
+    while (more < n) {
+        var b: u8 = 0;
+        if (copy_from_user(borrow mut b as *mut u8 as *mut void, at.wrappingAdd(more as u64), 1) != 0) {
+            return -EFAULT;
+        }
+        if (b != 0) {
+            return -E2BIG;
+        }
+        more += 1;
+    }
+    return 0;
+}
+
+/// Safety: in a process's thread; `obj`'s reference is given up.
+unsafe fn descriptor(obj: *mut kobject) -> i64 {
+    let h = handle_install_flags(table(), obj, HANDLE_RIGHT_OWNER, HANDLE_FLAG_CLOEXEC);
+    kobject_put(obj);
+    return h as i64;
+}
+
+/// Safety: in a process's thread.
+unsafe fn load(x: borrow Attr) -> i64 {
+    let count = x.words[1];
+    if (x.words[0] != TYPE_CGROUP_DEVICE) {
+        return -EINVAL as i64;
+    }
+    if (count == 0 || count > INSNS_MAX) {
+        return -E2BIG as i64;
+    }
+    let bytes = count as usize * INSN;
+    let insns = kmalloc(bytes, 0);
+    if (insns.isNull()) {
+        return -ENOMEM as i64;
+    }
+    var program = 0 as *mut kobject;
+    let rc = if (copy_from_user(insns, wide(x, 2), bytes) != 0) -EFAULT
+        else dev_program_make(insns as *void, count, borrow mut program as *mut *mut kobject);
+    kfree(insns);
+    return if (rc != 0) rc as i64 else descriptor(program);
+}
+
+/// The program that `fd` is, referenced, or null.
+/// Safety: in a process's thread.
+unsafe fn programOf(fd: u32) -> *mut kobject {
+    let obj = handle_lookup(table(), truncate<i32>(fd), 0);
+    if (!obj.isNull() && !dev_program_is(obj)) {
+        kobject_put(obj);
+        return 0 as *mut kobject;
+    }
+    return obj;
+}
+
+/// attach, detach and query: the group's directory, held for as long as the command runs, and what it does there.
+/// Safety: in a process's thread; `uattr` is the caller's attribute.
+unsafe fn atGroup(cmd: u64, x: borrow Attr, uattr: u64) -> i64 {
+    let dir = handle_lookup(table(), truncate<i32>(x.words[0]), 0);
+    if (dir.isNull()) {
+        return -EBADF as i64;
+    }
+    var group: u32 = 0;
+    let f = file_from_kobject(dir);
+    var rc = -EBADF;
+    if (!f.isNull() && cgroupfs_group(Ptr.toBorrow(f as *file).vn, borrow mut group as *mut u32)) {
+        rc = if (cmd == PROG_ATTACH) attach(group, x) else if (cmd == PROG_DETACH) detach(group, x) else query(group, x, uattr);
+    }
+    kobject_put(dir);
+    return rc as i64;
+}
+
+/// Safety: as atGroup.
+unsafe fn attach(group: u32, x: borrow Attr) -> i32 {
+    let flags = x.words[3];
+    if (x.words[2] != AT_CGROUP_DEVICE || (flags & ~(F_OVERRIDE | F_ALLOW_MULTI | F_REPLACE)) != 0) {
+        return -EINVAL;
+    }
+    let program = programOf(x.words[1]);
+    let old = if ((flags & F_REPLACE) != 0) programOf(x.words[4]) else 0 as *mut kobject;
+    var rc = -EBADF;
+    if (!program.isNull() && ((flags & F_REPLACE) == 0 || !old.isNull())) {
+        rc = if (cgroup_ask(group, CGROUP_THERE) == 0) -ENOENT
+            else dev_filter_attach(group, program, old, (flags & F_ALLOW_MULTI) == 0);
+        if (rc == 0 && cgroup_ask(group, CGROUP_THERE) == 0) {
+            let _ = dev_filter_detach(group, program); // removed meanwhile, with nobody left to take it off
+            rc = -ENOENT;
+        }
+    }
+    if (!program.isNull()) {
+        kobject_put(program);
+    }
+    if (!old.isNull()) {
+        kobject_put(old);
+    }
+    return rc;
+}
+
+/// Safety: as atGroup.
+unsafe fn detach(group: u32, x: borrow Attr) -> i32 {
+    if (x.words[2] != AT_CGROUP_DEVICE) {
+        return -EINVAL;
+    }
+    let program = programOf(x.words[1]);
+    let rc = dev_filter_detach(group, program); // the only one when none is named, as Linux
+    if (!program.isNull()) {
+        kobject_put(program);
+    }
+    return rc;
+}
+
+/// How many programs the group has, and their numbers, as many as there is room for.
+/// Safety: as atGroup.
+unsafe fn query(group: u32, x: borrow Attr, uattr: u64) -> i32 {
+    if (x.words[1] != AT_CGROUP_DEVICE) {
+        return -EINVAL;
+    }
+    var ids = [0u32; 8];
+    let n = dev_filter_list(group, borrow mut ids as *mut [u32; 8] as *mut u32, 8);
+    let room = x.words[6];
+    let k = if (n < room) n else room;
+    var flags = F_ALLOW_MULTI;
+    if (copy_to_user(uattr.wrappingAdd(12), borrow flags as *u32 as *void, 4) != 0 ||
+        copy_to_user(uattr.wrappingAdd(24), borrow n as *u32 as *void, 4) != 0 ||
+        (k != 0 && copy_to_user(wide(x, 4), borrow ids as *[u32; 8] as *void, k as usize * 4) != 0)) {
+        return -EFAULT;
+    }
+    return if (room != 0 && n > room) -ENOSPC else 0;
+}
+
+/// bpf(cmd, attr, size).
+/// Safety: the dispatcher's.
+@export("lx_bpf")
+unsafe fn bpf(a: *mut syscall_args) -> i64 {
+    let c = Ptr.toBorrow(a as *syscall_args);
+    let cmd = c.a[0] & 0xFFFFFFFF;
+    var x = Attr { words: [0; 32] };
+    let rc = attrOf(c.a[1], c.a[2] & 0xFFFFFFFF, mut x);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    if (!cred_has(cred_current(), PRIV_SYS_ADMIN)) {
+        return -EPERM as i64;
+    }
+    if (cmd == PROG_LOAD) {
+        return load(x);
+    }
+    if (cmd == PROG_ATTACH || cmd == PROG_DETACH || cmd == PROG_QUERY) {
+        return atGroup(cmd, x, c.a[1]);
+    }
+    if (cmd == PROG_GET_FD_BY_ID) {
+        let program = dev_program_find(x.words[0]);
+        return if (program.isNull()) -ENOENT as i64 else descriptor(program);
+    }
+    return -EINVAL as i64;
+}

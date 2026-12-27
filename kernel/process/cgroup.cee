@@ -111,6 +111,11 @@ extern "C" {
 const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
 const SIGKILL: i32 = 9;
 const MS: u64 = 1_000_000;
+/// devfilter.cee's.
+extern "C" {
+    fn dev_filter_forget(group: u32);
+}
+
 /// The most groups there can be, and how deep: the root's children are 1.
 const GROUPS_MAX: u32 = 4096;
 const DEPTH_MAX: u32 = 32;
@@ -1510,6 +1515,7 @@ unsafe fn remove(id: u32) -> i32 {
     link.write(x.next); // the reference on what is above stays: `..` leads there as long as somebody stands here
     countGroup(x.parent, false);
     unlockAll(s);
+    dev_filter_forget(id);
     return 0;
 }
 

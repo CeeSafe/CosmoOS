@@ -4,6 +4,13 @@
 // A struct lx_statfs is fifteen words; the C compiler checks the layout (the extern block). A struct vfs_statfs is a C
 // local.
 
+/// pty.cee's and devfilter.cee's.
+extern "C" {
+    fn dev_filter_allows(kind: u32, number: u64, access: u32) -> bool;
+    fn disk_nodes_number(name: *CChar) -> u64;
+    fn pts_options(root: *mut vnode, mode: i64, gid: i64, ptmx: i64) -> i32;
+}
+
 @header("kernel/audit_types.h")
 extern "C" {
     fn audit_note(what: *CChar, on: *CChar, outcome: *CChar);
@@ -36,6 +43,7 @@ extern "C" {
     }
     struct file {
         vn: *mut vnode;
+        via: *mut vnode;
     }
     struct vfs_statfs {
         magic: u32;
@@ -273,6 +281,11 @@ unsafe fn giveOptions(root: *mut vnode, o: borrow TmpfsOptions) -> i32 {
     return rc;
 }
 
+/// A new pts file system's options. `newinstance` is what every mount is, as on Linux now, and `max` changes nothing.
+/// Safety: `root` is the new mount's root.
+unsafe fn ptsOptions(root: *mut vnode, text: Slice<u8>) -> i32 =>
+    pts_options(root, option(text, "mode=", 8), option(text, "gid=", 10), option(text, "ptmxmode=", 8));
+
 const OVERLAY_KEYS: [StringView; 3] = ["lowerdir=", "upperdir=", "workdir="];
 
 /// mount -t overlay: the directories of its options, one on the other (kernel-services/vfs/overlay.cee). The others say
@@ -334,11 +347,17 @@ unsafe fn mountNew(src: *CChar, tgt: *CChar, fst: *CChar, flags: u64, data: Slic
             return -ENOENT as i64; // no such path, as Linux says; -ENODEV is for an unknown type
         }
         blkdev_put(bd);
+        if (!dev_filter_allows(1, disk_nodes_number(device), if ((flags & LX_MS_RDONLY) != 0) 2 else 6)) {
+            return -EPERM as i64; // the control group's, as for an open of it
+        }
     } else if (!strchr(src, SLASH).isNull()) {
         return -ENOENT as i64;
     }
-    let isTmpfs = strcmp(fst, "tmpfs\0".ptr as *CChar) == 0;
-    if (data.length != 0 && !isTmpfs) {
+    // No program here has a message queue (mq_open is -ENOSYS), so a folder of all of them is an empty one.
+    let isQueues = strcmp(fst, "mqueue\0".ptr as *CChar) == 0;
+    let isTmpfs = isQueues || strcmp(fst, "tmpfs\0".ptr as *CChar) == 0;
+    let isPts = strcmp(fst, "devpts\0".ptr as *CChar) == 0;
+    if (data.length != 0 && (isQueues || !(isTmpfs || isPts) || option(data, "ptmxmode=", 8) == -2)) {
         return -EINVAL as i64; // no other filesystem here takes any
     }
     var options = TmpfsOptions { mode: -1, uid: -1, gid: -1, size: -1 };
@@ -356,7 +375,7 @@ unsafe fn mountNew(src: *CChar, tgt: *CChar, fst: *CChar, flags: u64, data: Slic
     if (rc != 0) {
         return rc as i64;
     }
-    rc = giveOptions(root, borrow options);
+    rc = if (isPts && data.length != 0) ptsOptions(root, data) else giveOptions(root, borrow options);
     if (rc != 0) {
         let _ = vfs_mount_detach_tree(root, mountns_current());
     } else {
@@ -641,7 +660,8 @@ unsafe fn fstatfs(a: *mut syscall_args) -> i64 {
     // A pipe, socket or other object is on no filesystem here (Linux answers with pipefs's or sockfs's figures).
     var rc = -EINVAL;
     if (!f.isNull()) {
-        let vn = Ptr.toBorrow(f as *file).vn;
+        let open = Ptr.toBorrow(f as *file);
+        let vn = if (open.via.isNull()) open.vn else open.via; // a read-only bind says that it is one
         if (!vn.isNull()) {
             rc = putStatfs(arg(a, 1), vn);
         }

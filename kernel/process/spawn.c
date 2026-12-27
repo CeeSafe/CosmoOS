@@ -66,6 +66,18 @@ static bool may_set_cred(const struct credentials *c, uint32_t uid, uint32_t gid
     return u && g;
 }
 
+/* What read_executable gave, given back. */
+static void image_drop(struct process_image *img)
+{
+    if (img->data)
+        vm_kernel_free((vaddr_t)img->data);
+    if (img->vn)
+        vnode_put(img->vn);
+    if (img->via)
+        vnode_put(img->via);
+    kfree(img->name);
+}
+
 /* Look `path` up from the caller's directory, require a regular file the
  * caller may execute, and read what decides its loading into a kernel
  * buffer the caller frees with vm_kernel_free (execread.cee).
@@ -123,6 +135,7 @@ static int read_executable_named(const char *path, struct vnode *file, struct pr
         vnode_put(exe);
         return rc;
     }
+    vnode_get(img->via = exe);
     { struct vnode *named = exe; vnode_get(exe = vnode_real(named)); vnode_put(named); }   /* a bind's and an overlay's have no pages */
     /* The loader maps this file's pages rather than copying them, so the
      * image keeps a reference of its own for the load's duration
@@ -132,6 +145,8 @@ static int read_executable_named(const char *path, struct vnode *file, struct pr
     rc = exec_image_read(exe, st.size, &img->data);
     if (rc) {
         vnode_put(exe);
+        vnode_put(img->via);
+        img->via = NULL;
         return rc;
     }
     img->size = (size_t)st.size;
@@ -348,16 +363,9 @@ int process_spawn(const char *path, const char *const argv[], const char *const 
         *pid_out = domain_number(cur->domain, p->pid);
         process_put(p);   /* the creator's reference; the table and the thread hold theirs */
     }
-    if (interp.data)
-        vm_kernel_free((vaddr_t)interp.data);
-    if (interp.vn)
-        vnode_put(interp.vn);
-    kfree(interp.name);
+    image_drop(&interp);
 out_exe:
-    vm_kernel_free((vaddr_t)exe.data);
-    if (exe.vn)
-        vnode_put(exe.vn);
-    kfree(exe.name);
+    image_drop(&exe);
 out_cwd:
     if (attr.cwd)
         vnode_put(attr.cwd);
@@ -517,9 +525,7 @@ int process_execve(struct exec_args *ea, void *syscall_frame)
         rc = exec_script(ea, &exe, path, &next);
         if (rc <= 0)
             break;
-        vm_kernel_free((vaddr_t)exe.data);
-        vnode_put(exe.vn);
-        kfree(exe.name);
+        image_drop(&exe);
         if (depth + 1 >= EXEC_SCRIPT_DEPTH)
             return -ELOOP;
         path = next;
@@ -556,15 +562,8 @@ int process_execve(struct exec_args *ea, void *syscall_frame)
         rc = process_exec_images(&exe, peek->has_interp ? &interp : NULL, basename_of(execfn), ea->argv, ea->envp,
                                  execfn, syscall_frame);
     kfree(peek);
-    if (interp.data)
-        vm_kernel_free((vaddr_t)interp.data);
-    if (interp.vn)
-        vnode_put(interp.vn);
-    kfree(interp.name);
+    image_drop(&interp);
 out_exe:
-    vm_kernel_free((vaddr_t)exe.data);
-    if (exe.vn)
-        vnode_put(exe.vn);
-    kfree(exe.name);
+    image_drop(&exe);
     return rc;
 }

@@ -63,7 +63,7 @@ extern "C" {
         priv: *mut void;
         dev_open: bool;
         wb_seq_seen: u32;
-        dir_path: *mut CChar;
+        path: *mut CChar;
         dir_root: *mut vnode;
     }
     struct cosmo_stat;
@@ -288,8 +288,8 @@ unsafe fn release(obj: *mut kobject) {
         mutex_unlock(lockOf(vn));
     }
     let x = Ptr.toBorrow(f as *file);
-    if (!x.dir_path.isNull()) {
-        kfree(x.dir_path as *mut void);
+    if (!x.path.isNull()) {
+        kfree(x.path as *mut void);
     }
     if (!x.dir_root.isNull()) {
         vnode_put(x.dir_root);
@@ -739,9 +739,9 @@ unsafe fn locksDrop(owner: usize, vn: usize) {
 
 /// The name is the open's own traversed name (vfs_open_named, P32): the path its walk took to this very vnode.
 /// Safety: `f` is live; `name` null or NUL-terminated.
-@export("file_set_dir_path")
-unsafe fn setDirPath(f: *mut file, name: *CChar) {
-    if (kindOf(vnOf(f)) != VNODE_DIR || !Ptr.toBorrow(f as *file).dir_path.isNull() || name.isNull() ||
+@export("file_set_path")
+unsafe fn setPath(f: *mut file, name: *CChar) {
+    if (!Ptr.toBorrow(f as *file).path.isNull() || name.isNull() ||
         *Ptr.toBorrow(name as *u8) != SLASH) {
         return;
     }
@@ -752,7 +752,7 @@ unsafe fn setDirPath(f: *mut file, name: *CChar) {
     }
     let _ = memcpy(p as *mut void, name as *void, n);
     let x = Ptr.toBorrowMut(f);
-    x.dir_path = p;
+    x.path = p;
 }
 
 /// Safety: `obj` is a file's object.

@@ -5166,6 +5166,22 @@ See the [history index](README.md).
   - `lxpriv` (new), `test_cred`.
   - Backlog LX-27 closed.
   - Report: `docs/audit/2026-12-24-container-rights-report.md`.
+- **A container's devices, terminals and programs** (2026-12-24, `container-devices`):
+  - Which devices a control group may open and make: `bpf(2)`'s device
+    programs, checked and run by `kernel/process/devfilter.cee`. Invariant
+    C6.
+  - Devices of bytes have Linux's numbers (`kernel-services/vfs/devnum.cee`)
+    and `mknod` makes a node for one on a ramfs.
+  - `devpts` is a filesystem that can be mounted again, with terminals of its
+    own; `pty.c` is CeeSafe now (`pty.cee`).
+  - `SOCK_SEQPACKET` for Unix sockets.
+  - `/proc`: a program's arguments up to 16,383 bytes, `exe` leading to the
+    file itself, an open file's name in `fd`, which leads to the file through
+    the mount it was opened through.
+  - `test_devfilter`; `lxcgroup`'s `devices`, `lxns`'s `terminals` and
+    `programs`, `lxtest`.
+  - Backlog VFS-5 and LX-21 narrowed.
+  - Report: `docs/audit/2026-12-24-container-devices-report.md`.
 - **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
   version 16):
   - CFS-40: a file's map was a list of at most 4096 runs, loaded and

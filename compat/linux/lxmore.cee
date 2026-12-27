@@ -67,6 +67,7 @@ extern "C" {
 // The calls named by number here and written in their own files.
 extern "C" {
     fn lx_execveat(a: *mut syscall_args) -> i64;
+    fn lx_bpf(a: *mut syscall_args) -> i64;
     fn lx_flock(a: *mut syscall_args) -> i64;
     fn lx_clock_getres(a: *mut syscall_args) -> i64;
     fn lx_adjtimex(a: *mut syscall_args) -> i64;
@@ -440,6 +441,8 @@ unsafe fn more(a: *mut syscall_args, rc: *mut i64) -> bool {
     var r: i64 = 0;
     if (nr == number(322, 281)) {
         r = lx_execveat(a);
+    } else if (nr == number(321, 280)) {
+        r = lx_bpf(a);
     } else if (nr == number(73, 32)) {
         r = lx_flock(a);
     } else if (nr == number(101, 117)) {

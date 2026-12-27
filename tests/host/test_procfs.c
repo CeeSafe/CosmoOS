@@ -70,8 +70,9 @@ unsigned procfs_texts_live(void);
  * itself: it was 0x2d0ff9d001552b4a. And for a thread that has
  * ended, whose mounts are none and no longer the machine's: it was 0x81c40ba4fab5f02e, and without the notes of the
  * asks for the machine's the traces are the same.
- * And for the capabilities in status, and uid_map, gid_map and setgroups: it was 0xf00104b6e5f1cae9. */
-#define PROCFS_DIGEST 0xecbfabbbf41def46ull
+ * And for the capabilities in status, and uid_map, gid_map and setgroups: it was 0xf00104b6e5f1cae9.
+ * And for arguments of any length, exe by its file, and a terminal by its descriptor: it was 0xecbfabbbf41def46. */
+#define PROCFS_DIGEST 0x57d06ae719b950aeull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -871,9 +872,6 @@ static void make_world(void)
         p->cred.privs = pick(3) == 0 ? COSMO_PRIV_ALL : (uint32_t)pick(1u << COSMO_PRIV_COUNT);
         for (unsigned r = 0; r < COSMO_RLIMIT_COUNT; r++)
             p->rlim.v[r] = pick(2) ? COSMO_RLIM_INFINITY : next() % 100000;
-        p->cmdline_len = (uint16_t)(pick(4) == 0 ? PROCESS_CMDLINE_MAX : pick(40));
-        for (unsigned c = 0; c < p->cmdline_len; c++)
-            p->cmdline[c] = c % 5 == 4 ? '\0' : (char)('A' + (c + i) % 26);
         list_init(&p->threads);
         unsigned nt = pick(NTHREAD + 1);
         p->nr_threads = nt;
@@ -890,15 +888,19 @@ static void make_world(void)
         if (pick(4) != 0) {
             size_t exe = pick(4) == 0 ? 0 : 5 + pick(60);
             size_t env = pick(3) == 0 ? 0 : pick(2) ? 3000 + pick(4000) : pick(200);
-            struct exec_record *r = calloc(1, sizeof(*r) + exe + 1 + env + 1);
+            size_t arg = pick(4) == 0 ? PROCESS_CMDLINE_MAX : pick(40);
+            struct exec_record *r = calloc(1, sizeof(*r) + exe + 1 + arg + env + 1);
             EXPECT(r != NULL);
             r->refs = 1;
             r->exe_len = (uint16_t)exe;
+            r->arg_len = (uint16_t)arg;
             r->env_len = (uint16_t)env;
             for (size_t c = 0; c < exe; c++)
                 r->data[c] = c == 0 ? '/' : (char)('a' + (c * 3 + i) % 26);
+            for (size_t c = 0; c < arg; c++)
+                r->data[exe + 1 + c] = c % 5 == 4 ? '\0' : (char)('A' + (c + i) % 26);
             for (size_t c = 0; c < env; c++)
-                r->data[exe + 1 + c] = c % 9 == 8 ? '\0' : (char)('K' + c % 10);
+                r->data[exe + 1 + arg + c] = c % 9 == 8 ? '\0' : (char)('K' + c % 10);
             r->auxv_words = 2 * ((unsigned)(exe + env) % 33u);
             for (unsigned c = 0; c < r->auxv_words; c++)
                 r->auxv[c] = (uint64_t)c * 0x0123456789abcdefull + i;
@@ -920,7 +922,7 @@ static void make_world(void)
             if (o->kind == 1)
                 ksnprintf(o->name, sizeof(o->name), pick(4) == 0 ? "/dev/pts/a-terminal-whose-path-is-longer-than-"
                                                                   "sixty-four-bytes-%u" : "/dev/pts/%u", h);
-            o->file.dir_path = o->kind == 2 ? o->name : NULL;
+            o->file.path = o->kind == 2 ? o->name : NULL;
             if (o->kind == 2 && pick(6) == 0) {   /* longer than a link's buffer */
                 memset(o->name, 'd', 1100);
                 o->name[0] = '/';

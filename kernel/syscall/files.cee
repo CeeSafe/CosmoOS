@@ -82,7 +82,7 @@ extern "C" {
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
     fn file_put(f: *mut file);
     fn file_named(f: *mut file) -> *mut vnode;
-    fn file_set_dir_path(f: *mut file, name: *CChar);
+    fn file_set_path(f: *mut file, name: *CChar);
     fn file_seek(f: *mut file, off: i64, whence: i32) -> i64;
     fn file_readdir(f: *mut file, buf: *mut void, len: usize) -> i64;
     fn file_sync(f: *mut file) -> i32;
@@ -263,8 +263,8 @@ unsafe fn openAt(a: *mut syscall_args, flags: u32, path: *mut CChar, base: *mut 
     let mode = creationMode(arg(a, 2)); // VFS-6
     var f = 0 as *mut file;
     let cwd = process_cwd_snapshot(base, VFS_PATH_MAX);
-    // A directory remembers the name its own walk took to it, from the same snapshot, so a Linux program handed this
-    // handle can fchdir into it (P31, P32).
+    // The file remembers the name its own walk took to it, from the same snapshot, for /proc/PID/fd, and so that a
+    // Linux program handed a directory's handle can fchdir into it (P31, P32).
     rc = vfs_open_named(
         cwd,
         base as *CChar,
@@ -281,9 +281,7 @@ unsafe fn openAt(a: *mut syscall_args, flags: u32, path: *mut CChar, base: *mut 
     }
     let fm = Ptr.toBorrowMut(f);
     let isDir = Ptr.toBorrow(fm.vn as *vnode).kind == VNODE_DIR;
-    if (isDir) {
-        file_set_dir_path(f, name as *CChar);
-    }
+    file_set_path(f, name as *CChar);
     // The access mode decides read and write; opening a file is what makes the caller its owner, so it may also copy,
     // pass on and administer the handle.
     var rights = HANDLE_RIGHT_OWNER;

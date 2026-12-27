@@ -122,6 +122,7 @@ extern "C" {
     const VFS_MAY_WRITE: u32 = 2;
     @cvalue("CRED_CAP(3)")
     const CAP_FOWNER: u32 = 0x80000003;
+    const VNODE_CHR: u32 = 3;
     const VNODE_FIFO: u32 = 4;
     const EXDEV: i32 = 18;
     const EMLINK: i32 = 31;
@@ -406,7 +407,7 @@ unsafe fn unlink(start: *mut vnode, path: *CChar) -> i32 => removeEntry(start, p
 @export("vfs_mknod")
 unsafe fn mknod(start: *mut vnode, path: *CChar, mode: u32, nodeType: vnode_type, out: *mut *mut vnode) -> i32 {
     let kind = nodeType as u32;
-    if (kind != VNODE_SOCK && kind != VNODE_FIFO) {
+    if (kind != VNODE_SOCK && kind != VNODE_FIFO && kind != VNODE_CHR) {
         return -EINVAL;
     }
     var parent = 0 as *mut vnode;

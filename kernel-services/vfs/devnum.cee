@@ -1,0 +1,71 @@
+// devnum.cee - The numbers of the devices of bytes (docs/kernel-services/vfs/design.md, "Device numbers"), in CeeSafe.
+//
+// A device is a node that its driver makes in /dev, and nothing here needs a number for it. Linux's programs do: they
+// know /dev/null by its major 1 and minor 3, a container's starter makes the nodes of a new /dev by number, and a
+// control group's filter is asked about numbers. So a node carries the number that Linux gives the device of its name,
+// and mknod finds the device again by it. What Linux has no fixed number for gets one of the 240 kept for local use.
+// Disks have theirs from disknodes.cee.
+
+@header("kernel/string.h", "kernel/vfs.h")
+extern "C" {
+    struct chrdev_ops;
+    fn strlen(s: *CChar) -> usize;
+}
+
+const NAMES: [StringView; 9] = ["null", "zero", "full", "random", "urandom", "tty", "console", "ptmx", "loop-control"];
+const MAJORS: [u32; 9] = [1, 1, 1, 1, 1, 5, 5, 5, 10];
+const MINORS: [u32; 9] = [3, 5, 7, 8, 9, 0, 1, 2, 237];
+const PTS: u32 = 136;
+const LOCAL: u32 = 240;
+
+/// Their drivers, once each has made its node: it stays for as long as the kernel runs, and has nothing of its own for
+/// one node, so another node may lead to it.
+static DRIVERS: [AtomicUSize; 9] = [AtomicUSize.constant(0); 9];
+
+fn joined(major: u32, minor: u32) -> u64 => (major as u64 << 32) | minor as u64;
+
+/// Whether `name` is a number, which a pseudo-terminal's is.
+fn digits(name: Slice<u8>) -> bool {
+    for (c in name) {
+        if (c < 0x30 || c > 0x39) {
+            return false;
+        }
+    }
+    return name.length != 0 && name.length <= 7;
+}
+
+/// The number of the device whose driver makes the node `name`, the `ino`th file of its directory's file system. `ops`
+/// is kept for mknod when the device is one of the known, and `private_` says that the node has something of its own.
+/// Safety: `name` is NUL-terminated; `ops` lasts as long as the kernel runs, or `private_` is true.
+@export("dev_number_note")
+unsafe fn note(name: *CChar, ino: u64, ops: *chrdev_ops, private_: bool) -> u64 {
+    let text = Slice.fromRaw(name as *u8, strlen(name));
+    if (digits(text)) {
+        var n: u32 = 0;
+        for (c in text) {
+            n = n * 10 + (c - 0x30) as u32;
+        }
+        return joined(PTS, n);
+    }
+    for (i in 0..NAMES.length) {
+        if (NAMES[i].bytes() == text) {
+            if (!private_) {
+                DRIVERS[i].storeWith(ops as usize, StoreOrdering.Release);
+            }
+            return joined(MAJORS[i], MINORS[i]);
+        }
+    }
+    return joined(LOCAL, truncate<u32>(ino & 0xFFFFF));
+}
+
+/// The driver of the device with `number`, or null: there is none here, or its node is for the driver alone to make.
+/// Safety: none.
+@export("dev_number_driver")
+unsafe fn driver(number: u64) -> *chrdev_ops {
+    for (i in 0..NAMES.length) {
+        if (joined(MAJORS[i], MINORS[i]) == number) {
+            return DRIVERS[i].loadWith(LoadOrdering.Acquire) as *chrdev_ops;
+        }
+    }
+    return 0 as *chrdev_ops;
+}

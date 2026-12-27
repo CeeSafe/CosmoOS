@@ -10,7 +10,8 @@
  * rode with it, whose references the message owns while it is queued.
  * On a stream a read consumes bytes across messages but stops at the
  * boundary of a message that carries handles, so ancillary items stay
- * with the bytes they were sent with.
+ * with the bytes they were sent with. SOCK_SEQPACKET is a stream's
+ * connection with a datagram's messages: sent whole, read one at a time.
  *
  * Names: a bound socket holds one vnode reference -- its node in the
  * filesystem, or the caller's root for an abstract name -- and one entry
@@ -95,6 +96,12 @@ struct unix_sock {
     struct unix_sock *dgram_peer;  /* connect's default destination: a pointer, not a reference (see below) */
     struct list_node peer_link;    /* in g_peered while dgram_peer is set */
 };
+
+/* A socket with a connection, a stream or SOCK_SEQPACKET. */
+static bool connects(const struct socket *s)
+{
+    return s->type != COSMO_SOCK_DGRAM;
+}
 
 static void uq_init(struct uqueue *q)
 {
@@ -467,7 +474,7 @@ int unix_getsockname(struct socket *s, struct unix_addr *out)
 int unix_getpeername(struct socket *s, struct unix_addr *out)
 {
     struct unix_sock *u = s->un;
-    if (s->type == COSMO_SOCK_STREAM) {
+    if (connects(s)) {
         if (u->conn == NULL)
             return -ENOTCONN;
         *out = u->peer_name;
@@ -487,7 +494,7 @@ int unix_getpeername(struct socket *s, struct unix_addr *out)
 int unix_peercred(struct socket *s, struct cosmo_ucred *out)
 {
     struct unix_sock *u = s->un;
-    if (s->type != COSMO_SOCK_STREAM || u->conn == NULL || !u->has_cred)
+    if (u->conn == NULL || !u->has_cred)
         return -ENOTCONN;
     *out = u->cred;
     return 0;
@@ -498,7 +505,7 @@ int unix_peercred(struct socket *s, struct cosmo_ucred *out)
 int unix_listen(struct socket *s, int backlog)
 {
     struct unix_sock *u = s->un;
-    if (s->type != COSMO_SOCK_STREAM)
+    if (!connects(s))
         return -EOPNOTSUPP;
     mutex_lock(&s->lock);
     int rc = 0;
@@ -563,7 +570,7 @@ int unix_connect(struct socket *s, const struct unix_addr *a)
     struct unix_sock *u = s->un;
     struct unix_sock *target;
     int rc;
-    if (s->type == COSMO_SOCK_DGRAM) {
+    if (!connects(s)) {
         rc = unix_resolve(a, &target);
         if (rc)
             return rc;
@@ -609,7 +616,7 @@ int unix_connect(struct socket *s, const struct unix_addr *a)
             return rc;
         }
         t = target->sock;
-        if (t->type != COSMO_SOCK_STREAM) {
+        if (t->type != s->type) {
             ksock_put(t);
             mutex_unlock(&s->lock);
             return -EPROTOTYPE;
@@ -638,7 +645,7 @@ int unix_connect(struct socket *s, const struct unix_addr *a)
     /* The server side exists now, before anyone accepts: the client may
      * write and the bytes wait in the queue. */
     struct socket *c;
-    rc = ksock_create(COSMO_AF_UNIX, COSMO_SOCK_STREAM, t->uid, &c);
+    rc = ksock_create(COSMO_AF_UNIX, s->type, t->uid, &c);
     if (rc == 0) {
         struct cosmo_ucred mine;
         cred_now(&mine);
@@ -662,7 +669,7 @@ int unix_connect(struct socket *s, const struct unix_addr *a)
 int unix_accept(struct socket *s, struct socket **out)
 {
     struct unix_sock *u = s->un;
-    if (s->type != COSMO_SOCK_STREAM)
+    if (!connects(s))
         return -EOPNOTSUPP;
     uint64_t until = sock_deadline(s, false);
     for (;;) {
@@ -692,8 +699,6 @@ int unix_accept(struct socket *s, struct socket **out)
 
 int unix_socketpair(int type, struct socket **a, struct socket **b)
 {
-    if (type != COSMO_SOCK_STREAM && type != COSMO_SOCK_DGRAM)
-        return -ESOCKTNOSUPPORT;
     uint32_t uid = cred_current()->euid;
     struct socket *x, *y;
     int rc = ksock_create(COSMO_AF_UNIX, type, uid, &x);
@@ -704,7 +709,7 @@ int unix_socketpair(int type, struct socket **a, struct socket **b)
         ksock_put(x);
         return rc;
     }
-    if (type == COSMO_SOCK_STREAM) {
+    if (connects(x)) {
         struct cosmo_ucred me;
         cred_now(&me);
         rc = link_pair(x, y, &me, &me);
@@ -772,6 +777,11 @@ static int64_t stream_send(struct socket *s, const void *buf, size_t len, struct
         return -ENOTCONN;
     if (s->shut & 2)
         return -EPIPE;
+    bool whole = s->type != COSMO_SOCK_STREAM;
+    if (whole && len > UNIX_MSG_MAX)
+        return -EMSGSIZE;
+    size_t need = whole ? len : len != 0;   /* the room that a send waits for */
+    unsigned most = whole || len == 0 ? UNIX_DGRAM_MAX : ~0u;   /* no bytes take no room */
     struct uqueue *q = &c->q[1 - u->side];
     bool nonblock = (how & KSOCK_DONTWAIT) || io_nonblocking(s->nonblock);
     uint64_t until = sock_deadline(s, true);
@@ -787,7 +797,7 @@ static int64_t stream_send(struct socket *s, const void *buf, size_t len, struct
             return -EPIPE;
         }
         size_t space = UNIX_BUF - q->bytes;
-        if (space > 0 || len == 0) {
+        if (space >= need && q->count < most) {
             if (m->len > space)
                 m->len = space;   /* a partial send; the caller's loop brings the rest */
             if (h != NULL && h->nr > 0) {
@@ -809,7 +819,7 @@ static int64_t stream_send(struct socket *s, const void *buf, size_t len, struct
             kfree(m);
             return -EAGAIN;
         }
-        int w = sock_wait(&s->wait, q->rd_closed || q->bytes < UNIX_BUF, until);
+        int w = sock_wait(&s->wait, q->rd_closed || (q->bytes + need <= UNIX_BUF && q->count < most), until);
         if (w) {
             kfree(m);
             return w;
@@ -905,9 +915,9 @@ int64_t unix_send(struct socket *s, const void *buf, size_t len, const struct un
         return -EINVAL;
     if (!handles_allowed(h))
         return -EINVAL;
-    if (s->type == COSMO_SOCK_STREAM) {
-        if (to != NULL)
-            return -EISCONN;
+    if (connects(s)) {
+        if (to != NULL && s->type == COSMO_SOCK_STREAM)
+            return -EISCONN;   /* with SOCK_SEQPACKET the name is not looked at, as on Linux */
         return stream_send(s, buf, len, h, how);
     }
     return dgram_send(s, buf, len, to, h, how);
@@ -1009,19 +1019,25 @@ static int64_t stream_recv(struct socket *s, void *buf, size_t len, struct unix_
     }
 }
 
-static int64_t dgram_recv(struct socket *s, void *buf, size_t len, struct unix_addr *from, struct unix_handles *h,
-                          unsigned *flags, unsigned how)
+/* The next message, whole: a datagram socket's, or one of a SOCK_SEQPACKET connection. */
+static int64_t message_recv(struct socket *s, void *buf, size_t len, struct unix_addr *from, struct unix_handles *h,
+                            unsigned *flags, unsigned how)
 {
     struct unix_sock *u = s->un;
+    struct unix_conn *c = u->conn;
+    if (c == NULL && connects(s))
+        return -ENOTCONN;
+    struct uqueue *q = c ? &c->q[u->side] : &u->rxq;
+    spinlock_t *lock = c ? &c->lock : &u->qlock;
     bool nonblock = (how & KSOCK_DONTWAIT) || io_nonblocking(s->nonblock);
     uint64_t until = sock_deadline(s, false);
     unsigned room = h ? h->nr : 0;
     if (h)
         h->nr = 0;
     for (;;) {
-        arch_irq_state_t st = spin_lock_irqsave(&u->qlock);
-        if (!list_empty(&u->rxq.msgs) && !(s->shut & 1)) {
-            struct umsg *m = container_of(u->rxq.msgs.next, struct umsg, link);
+        arch_irq_state_t st = spin_lock_irqsave(lock);
+        if (!list_empty(&q->msgs) && !(s->shut & 1)) {
+            struct umsg *m = container_of(q->msgs.next, struct umsg, link);
             size_t n = m->len < len ? m->len : len;
             size_t whole = (how & KSOCK_TRUNC) ? m->len : n;
             if (m->len > len)
@@ -1030,14 +1046,17 @@ static int64_t dgram_recv(struct socket *s, void *buf, size_t len, struct unix_a
                 *from = m->from;
             if (how & KSOCK_PEEK) {
                 memcpy(buf, m->data, n);   /* under the lock: another reader may take the message */
-                spin_unlock_irqrestore(&u->qlock, st);
+                spin_unlock_irqrestore(lock, st);
                 return (int64_t)whole;
             }
             list_remove(&m->link);
-            u->rxq.bytes -= m->len;
-            u->rxq.count--;
-            spin_unlock_irqrestore(&u->qlock, st);
-            room_changed();   /* a sender waiting for room in this queue */
+            q->bytes -= m->len;
+            q->count--;
+            if (c && c->wq[1 - u->side])
+                waitqueue_wake_all(c->wq[1 - u->side]);
+            spin_unlock_irqrestore(lock, st);
+            if (!c)
+                room_changed();   /* a sender waiting for room in this queue */
             memcpy(buf, m->data, n);
             struct unix_handles dropped = { .nr = 0 };
             take_handles(m, h, room, flags, &dropped);
@@ -1045,12 +1064,13 @@ static int64_t dgram_recv(struct socket *s, void *buf, size_t len, struct unix_a
             unix_handles_drop(&dropped);
             return (int64_t)whole;
         }
-        spin_unlock_irqrestore(&u->qlock, st);
-        if (s->shut & 1)
+        bool eof = q->wr_closed || (s->shut & 1);
+        spin_unlock_irqrestore(lock, st);
+        if (eof)
             return 0;
         if (nonblock)
             return -EAGAIN;
-        int w = sock_wait(&s->wait, !list_empty(&u->rxq.msgs) || (s->shut & 1), until);
+        int w = sock_wait(&s->wait, !list_empty(&q->msgs) || q->wr_closed || (s->shut & 1), until);
         if (w)
             return w;
     }
@@ -1061,15 +1081,14 @@ int64_t unix_recv(struct socket *s, void *buf, size_t len, struct unix_addr *fro
 {
     unsigned f = 0;
     int64_t rc;
-    if (s->type == COSMO_SOCK_STREAM) {
-        if (from)
-            memset(from, 0, sizeof(*from));
+    if (from)
+        memset(from, 0, sizeof(*from));
+    if (s->type == COSMO_SOCK_STREAM)
         rc = stream_recv(s, buf, len, h, &f, how);
-        if (from && rc >= 0)
-            *from = s->un->peer_name;
-    } else {
-        rc = dgram_recv(s, buf, len, from, h, &f, how);
-    }
+    else
+        rc = message_recv(s, buf, len, from, h, &f, how);
+    if (from && rc >= 0 && connects(s))
+        *from = s->un->peer_name;
     if (flags)
         *flags = f;
     return rc;
@@ -1078,7 +1097,7 @@ int64_t unix_recv(struct socket *s, void *buf, size_t len, struct unix_addr *fro
 int unix_shutdown(struct socket *s, int how)
 {
     struct unix_sock *u = s->un;
-    if (s->type == COSMO_SOCK_STREAM && u->conn != NULL) {
+    if (connects(s) && u->conn != NULL) {
         struct unix_conn *c = u->conn;
         struct list_node gone = LIST_HEAD_INIT(gone);
         arch_irq_state_t st = spin_lock_irqsave(&c->lock);
@@ -1093,7 +1112,7 @@ int unix_shutdown(struct socket *s, int how)
             waitqueue_wake_all(peer);
         spin_unlock_irqrestore(&c->lock, st);
         free_gone(&gone);
-    } else if (s->type == COSMO_SOCK_DGRAM && (how == COSMO_SHUT_RD || how == COSMO_SHUT_RDWR)) {
+    } else if (!connects(s) && (how == COSMO_SHUT_RD || how == COSMO_SHUT_RDWR)) {
         /* Nobody reads any more: what waits is dropped, a sender waiting
          * for room is woken to find the queue refused, and no later send
          * lands in it. */
@@ -1113,7 +1132,7 @@ unsigned unix_ready(struct socket *s)
 {
     struct unix_sock *u = s->un;
     unsigned r = 0;
-    if (s->type == COSMO_SOCK_STREAM) {
+    if (connects(s)) {
         if (u->listening) {
             if (u->queued > 0)
                 r |= COSMO_IO_READABLE;
@@ -1123,9 +1142,9 @@ unsigned unix_ready(struct socket *s)
             struct unix_conn *c = u->conn;
             arch_irq_state_t st = spin_lock_irqsave(&c->lock);
             struct uqueue *rq = &c->q[u->side], *wq = &c->q[1 - u->side];
-            if (rq->bytes > 0 || rq->wr_closed)
+            if ((s->type == COSMO_SOCK_STREAM ? rq->bytes : rq->count) > 0 || rq->wr_closed)
                 r |= COSMO_IO_READABLE;
-            if (wq->bytes < UNIX_BUF || wq->rd_closed)
+            if ((wq->bytes < UNIX_BUF && (s->type == COSMO_SOCK_STREAM || wq->count < UNIX_DGRAM_MAX)) || wq->rd_closed)
                 r |= COSMO_IO_WRITABLE;
             if (rq->wr_closed)
                 r |= COSMO_IO_HANGUP;

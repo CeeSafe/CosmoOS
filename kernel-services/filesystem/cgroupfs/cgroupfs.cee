@@ -80,6 +80,7 @@ extern "C" {
     fn vnode_hash_insert(vn: *mut vnode);
     fn vnode_lookup_cached(mnt: *mut mount, ino: u64) -> *mut vnode;
     fn vnode_get(vn: *mut vnode);
+    fn vnode_real(vn: *mut vnode) -> *mut vnode;
     fn cred_current() -> *credentials;
     fn process_current() -> *mut process;
     fn process_lookup(pid: u32) -> *mut process;
@@ -253,6 +254,18 @@ unsafe fn init() -> i32 => vfs_register_fs(borrow mut FS as *mut fs_type);
 /// Safety: as has.
 unsafe fn numberOf(group: u32, file: u32) -> u64 =>
     cgroup_ask(group, SERIAL) * 64 + (if (file == DIRECTORY) 1 else 2 + file) as u64;
+
+/// The group that `vn` is the directory of, for as long as the vnode is held; false for any other vnode.
+/// Safety: `vn` is live; `group` is writable.
+@export("cgroupfs_group")
+unsafe fn groupAt(vn: *mut vnode, group: *mut u32) -> bool {
+    let real = vnode_real(vn);
+    let is = Ptr.toBorrow(real as *vnode).ops == borrow mut DIR_OPS as *mut vnode_ops as *vnode_ops;
+    if (is) {
+        group.write(nodeOf(real).group);
+    }
+    return is;
+}
 
 /// Safety: `vn` is a vnode of this file system.
 unsafe fn nodeOf(vn: *mut vnode) -> Node => (Ptr.toBorrow(vn as *vnode).fs_priv as *Node).read();

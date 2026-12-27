@@ -7,6 +7,12 @@
 // The vnodes, mounts and device tables stay C (vfs.h). The operation tables and ramfs_fs_type, C data the VFS and boot
 // composition name, are this file's (ADR 0080 §3.2), and readdir's callback type takes the imported enum vnode_type.
 
+/// devnum.cee's.
+extern "C" {
+    fn dev_number_note(name: *CChar, ino: u64, ops: *chrdev_ops, private_: bool) -> u64;
+    fn dev_number_driver(number: u64) -> *chrdev_ops;
+}
+
 @header(
     "kernel/bootarchive.h", "kernel/cred.h", "kernel/errno.h", "kernel/fifo.h", "kernel/kmalloc.h", "kernel/list.h",
     "kernel/lockdep.h", "kernel/log.h", "kernel/mutex.h", "kernel/pagecache.h", "kernel/string.h", "kernel/vfs.h",
@@ -154,6 +160,7 @@ extern "C" {
     const VNODE_REG: u32 = 1;
     const VNODE_DIR: u32 = 2;
     const VNODE_CHR: u32 = 3;
+    const ENXIO: i32 = 6;
     const VNODE_BLK: u32 = 7;
     const VNODE_FIFO: u32 = 4;
     const VNODE_SOCK: u32 = 5;
@@ -499,6 +506,13 @@ unsafe fn mknod(
     if (kind == VNODE_SOCK) {
         return createCommon(dir, name, len, mode, VNODE_SOCK, out);
     }
+    if (kind == VNODE_CHR) {
+        let rc = createCommon(dir, name, len, mode, VNODE_CHR, out);
+        if (rc == 0) {
+            leadTo(*Ptr.toBorrow(out as **mut vnode), borrow mut NO_DEVICE as *mut chrdev_ops as *chrdev_ops, 0);
+        }
+        return rc;
+    }
     if (kind != VNODE_FIFO) {
         return -EINVAL;
     }
@@ -804,6 +818,34 @@ unsafe fn fifoSetNonblock(vn: *mut vnode, f: *mut file, on: i32) -> i32 => fifo_
 
 // ---- character devices: the device's operation where it has one ----
 
+/// A node that mknod made for a number that no device here has: an overlay's mark for a name that is gone is one.
+static mut NO_DEVICE: chrdev_ops = chrdev_ops { open: noDevice };
+
+/// Safety: the file type's.
+@callback
+unsafe fn noDevice(vn: *mut vnode, f: *mut file) -> i32 => -ENXIO;
+
+/// Safety: `vn` is a live character node of this file system that nobody has opened.
+unsafe fn leadTo(vn: *mut vnode, ops: *chrdev_ops, number: u64) {
+    let node = Ptr.toBorrowMut(nodeOf(vn));
+    node.chr = ops;
+    let v = fileOf(vn);
+    v.ops = opsOf(OPS_CHR);
+    v.size = number; // what a device of bytes has in place of a size
+}
+
+/// `vn`, a character node that mknod has just made, is the device with `number`. False: it is no node of this kind.
+/// Safety: `vn` is live, and the caller made it.
+@export("ramfs_chr_is")
+unsafe fn chrIs(vn: *mut vnode, number: u64) -> bool {
+    if (Ptr.toBorrow(vn as *vnode).ops != opsOf(OPS_CHR)) {
+        return false;
+    }
+    let ops = dev_number_driver(number);
+    leadTo(vn, if (ops.isNull()) borrow mut NO_DEVICE as *mut chrdev_ops as *chrdev_ops else ops, number);
+    return true;
+}
+
 /// Safety: `vn` is a live ramfs character node.
 unsafe fn devOf(vn: *mut vnode) -> borrow(static) chrdev_ops => Ptr.toBorrow(Ptr.toBorrow(nodeOf(vn) as *Node).chr);
 
@@ -982,6 +1024,9 @@ unsafe fn mkchrAt(
         node.chrPriv.storeWith(priv as usize, StoreOrdering.Relaxed);
         let fileVn = fileOf(vn);
         fileVn.ops = opsOf(OPS_CHR);
+        if (kind == VNODE_CHR) {
+            fileVn.size = dev_number_note(name, fileVn.ino, ops, !priv.isNull());
+        }
         // This lock used to be given its own lockdep class here, because a device whose operations consult the mount
         // table -- /dev/fsctl does, by definition -- read as an inversion of `mounts -> vnode` and panicked on its
         // first boot. The split was sound (nothing mounts onto a character device) and it answered the wrong question:

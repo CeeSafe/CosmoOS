@@ -9,6 +9,8 @@
  *   processes  numbers of its own from 1, a /proc that says the same, orphans, signals to its first process, its end
  *   memory     System V shared memory of its own
  *   files      /proc/PID/ns: links, what they lead to, and one mounted, which holds its namespace
+ *   terminals  a file system of terminals of its own (devpts), and an empty one of message queues
+ *   programs   what /proc says of a program: its file when the name is gone, all its arguments, its open files' names
  *   threads    mounts, a root and a directory of one thread alone, and what its own threads and children have
  *   join       another process goes into all of them (setns)
  *   refused    what is no namespace, and who may not
@@ -305,6 +307,14 @@ static void overlays(void)
     CHECK(look("all/d/x") == -E_NOENT && put("all/f", "4") == -E_ROFS && gone("all/f") == -E_ROFS);
     CHECK(sc2(LX_umount2, "all", 0) == 0);
     overlay_files();
+    /* A device that is brought up is the same one. */
+    struct lx_stat st;
+    long zero = -1;
+    char b[2] = { 1, 1 };
+    CHECK(sc4(LX_mknodat, AT, "one/zero", 0020600, 1 << 8 | 5) == 0 && overlay("lowerdir=one,upperdir=up,workdir=work") == 0);
+    CHECK(sc3(LX_fchmodat, AT, "all/zero", 0644) == 0 && sc4(LX_newfstatat, AT, "up/zero", &st, 0) == 0);
+    CHECK(st.st_mode == 0020644 && st.st_rdev == (1 << 8 | 5) && (zero = sc4(LX_openat, AT, "all/zero", RDONLY, 0)) >= 0);
+    CHECK(sc3(LX_read, zero, b, 2) == 2 && b[0] == 0 && b[1] == 0 && sc1(LX_close, zero) == 0 && sc2(LX_umount2, "all", 0) == 0);
     CHECK(sc1(LX_chdir, "/") == 0 && sc2(LX_umount2, "/tmp/ns/r", 0) == 0);
 }
 
@@ -758,6 +768,107 @@ static void threads(void)
     CHECK(ended(start(0, in_threads, 0)) && look("/tmp/ns/r/mark") == -E_NOENT);
 }
 
+static int as_nobody(long unused)
+{
+    (void)unused;
+    struct lx_stat st;
+    char path[40];
+    int n = -1;
+    CHECK(sc3(LX_setresgid, 1000, 1000, 1000) == 0 && sc3(LX_setresuid, 1000, 1000, 1000) == 0);
+    long m = sc4(LX_openat, AT, "/tmp/ns/r/ptmx", RDWR | LX_O_NOCTTY, 0);
+    CHECK(m >= 0 && sc3(LX_ioctl, m, LX_TIOCGPTN, &n) == 0);
+    CHECK(sc4(LX_newfstatat, AT, join3(path, "/tmp/ns/r/", n, ""), &st, 0) == 0 && st.st_uid == 1000 && st.st_gid == 5);
+    return g_failed;
+}
+
+static int in_terminals(long outside)
+{
+    struct lx_stat st;
+    char b[8], b2[40];
+    int n = -1, no = 0;
+    CHECK(sc5(LX_mount, "none", "/tmp/ns/r", "devpts", 0, "mode=9") == -E_INVAL);
+    CHECK(sc5(LX_mount, "none", "/tmp/ns/r", "devpts", 0, "newinstance,ptmxmode=0666,mode=0620,gid=5") == 0);
+    long m = sc4(LX_openat, AT, "/tmp/ns/r/ptmx", RDWR | LX_O_NOCTTY, 0), m2 = sc4(LX_openat, AT, "/tmp/ns/r/ptmx", RDWR | LX_O_NOCTTY, 0);
+    CHECK(m >= 0 && m2 >= 0 && sc3(LX_ioctl, m2, LX_TIOCGPTN, &n) == 0 && n == 1);
+    CHECK(sc3(LX_ioctl, m, LX_TIOCGPTN, &n) == 0 && n == 0 && sc3(LX_ioctl, m, LX_TIOCSPTLCK, &no) == 0);
+    CHECK(sc4(LX_newfstatat, AT, "/tmp/ns/r/0", &st, 0) == 0 && (st.st_mode & 07777) == 0620 && st.st_gid == 5);
+    CHECK(st.st_rdev == (136 << 8) && sc4(LX_newfstatat, AT, "/tmp/ns/r/ptmx", &st, 0) == 0 && (st.st_mode & 07777) == 0666);
+    long s = sc4(LX_openat, AT, "/tmp/ns/r/0", RDWR | LX_O_NOCTTY, 0);
+    CHECK(s >= 0 && sc3(LX_write, m, "hi\n", 3) == 3 && sc3(LX_read, s, b, 8) == 3 && b[0] == 'h' && b[2] == '\n');
+    /* A descriptor's name leads to its own terminal, whatever has that name in /dev. */
+    struct lx_stat own;
+    long s2 = sc4(LX_openat, AT, join3(b2, "/proc/self/fd/", (int)s, ""), RDWR | LX_O_NOCTTY, 0);
+    CHECK(s2 >= 0 && sc2(LX_fstat, s, &st) == 0 && sc2(LX_fstat, s2, &own) == 0 && own.st_ino == st.st_ino && own.st_dev == st.st_dev);
+    sc1(LX_close, s2);
+    /* Whoever opens a ptmx, the slave has the group that the mount says. */
+    CHECK(ended(start(0, as_nobody, 0)));
+    /* The machine's own, opened before, has a number there and nothing here, and the other way round. */
+    char path[40];
+    CHECK(sc3(LX_ioctl, outside, LX_TIOCGPTN, &n) == 0 && look(join3(path, "/tmp/ns/r/", n + 2, "")) == -E_NOENT);
+    CHECK(sc4(LX_newfstatat, AT, join3(path, "/dev/pts/", n, ""), &st, 0) == 0);
+    sc1(LX_close, m2);
+    CHECK(look("/tmp/ns/r/1") == -E_NOENT && look("/tmp/ns/r/ptmx") == 0);
+    sc1(LX_close, m);
+    CHECK(sc3(LX_read, s, b, 8) == 0 && sc1(LX_close, s) == 0 && look("/tmp/ns/r/0") == -E_NOENT);
+    CHECK(sc2(LX_umount2, "/tmp/ns/r", 0) == 0 && look("/tmp/ns/r/ptmx") == -E_NOENT);
+    CHECK(sc5(LX_mount, "none", "/tmp/ns/r", "mqueue", 0, "size=1m") == -E_INVAL);
+    CHECK(mount_("none", "/tmp/ns/r", "mqueue", 0) == 0 && sc2(LX_umount2, "/tmp/ns/r", 0) == 0);
+    return 0;
+}
+
+static void terminals(void)
+{
+    long m = sc4(LX_openat, AT, "/dev/ptmx", RDWR | LX_O_NOCTTY, 0);
+    CHECK(m >= 0 && ended(start(NEWNS, in_terminals, m)));
+    sc1(LX_close, m);
+}
+
+static char g_long[6001];
+
+static void programs(void)
+{
+    struct lx_stat a, b;
+    char path[64];
+    const char *args[] = { "/tmp/ns/prog", g_long, "last", 0 }, *env[] = { 0 };
+    for (int i = 0; i < 6000; i++)
+        g_long[i] = (char)('a' + i % 26);
+    long in = sc4(LX_openat, AT, "/proc/self/exe", RDONLY, 0), out = sc4(LX_openat, AT, args[0], RDWR | CREAT, 0755), n;
+    while ((n = sc3(LX_read, in, g_text, sizeof(g_text))) > 0)
+        CHECK(sc3(LX_write, out, g_text, n) == n);
+    sc1(LX_close, in), sc1(LX_close, out);
+    CHECK(sc4(LX_newfstatat, AT, args[0], &a, 0) == 0);
+    long pid = sc5(LX_clone, CHLD, 0, 0, 0, 0);
+    if (pid == 0) {
+        sc3(LX_execve, args[0], args, env);
+        lx_exit(1);
+    }
+    struct lx_timespec t = { 0, 5000000 };
+    for (int i = 0; i < 1000 && get(join3(path, "/proc/", pid, "/cmdline"))[5] != 'n'; i++) /* until it has started */
+        sc2(LX_nanosleep, &t, 0);
+    long fd = sc4(LX_openat, AT, path, RDONLY, 0), all = 0;
+    while ((n = sc3(LX_read, fd, g_text + all, sizeof(g_text) - all)) > 0)
+        all += n;
+    sc1(LX_close, fd);
+    CHECK(all == 13 + 6001 + 5 && same(g_text, args[0]) && same(g_text + 13, g_long) && same(g_text + 13 + 6001, "last"));
+    /* The name goes; the link still leads to the file. */
+    CHECK(gone(args[0]) == 0 && sc4(LX_newfstatat, AT, join3(path, "/proc/", pid, "/exe"), &b, 0) == 0);
+    CHECK(a.st_ino == b.st_ino && a.st_dev == b.st_dev && a.st_size == b.st_size && look(path) == 0);
+    int status;
+    CHECK(sc2(LX_kill, pid, 9) == 0 && sc4(LX_wait4, pid, &status, 0, 0) == pid && status == 9);
+    /* An open file by its name, and through it by the mount it was opened through. */
+    CHECK(put("/tmp/ns/r/f", "one") == 3 && put("/tmp/ns/g", "two") == 3);
+    CHECK(mount_("/tmp/ns/r/f", "/tmp/ns/g", 0, MS_BIND) == 0);
+    CHECK(mount_("none", "/tmp/ns/g", 0, MS_BIND | MS_REMOUNT | MS_RDONLY) == 0);
+    fd = sc4(LX_openat, AT, "/tmp/ns/g", RDONLY, 0);
+    n = sc4(LX_readlinkat, AT, join3(path, "/proc/self/fd/", fd, ""), g_text, 64);
+    g_text[n > 0 ? n : 0] = 0;
+    CHECK(fd >= 0 && same(g_text, "/tmp/ns/g"));
+    CHECK(look(path) == 0);
+    CHECK(sc4(LX_openat, AT, path, RDWR, 0) == -E_ROFS);
+    sc1(LX_close, fd);
+    CHECK(sc2(LX_umount2, "/tmp/ns/g", 0) == 0 && gone("/tmp/ns/g") == 0 && gone("/tmp/ns/r/f") == 0);
+}
+
 static int nobody(long fd)
 {
     CHECK(sc3(LX_setresuid, 1000, 1000, 1000) == 0);
@@ -779,9 +890,13 @@ static void refused(void)
 
 int main(int argc, char **argv)
 {
-    (void)argv;
-    if (argc > 1)
+    if (argc > 1 && same(argv[1], "there"))
         return 7;
+    if (argc > 1) { /* as `programs` starts it: until it is ended */
+        struct lx_timespec t = { 1, 0 };
+        for (;;)
+            sc2(LX_nanosleep, &t, 0);
+    }
     if (made("/tmp/ns") != 0 || made("/tmp/ns/r") != 0) {
         lx_puts("lxns: FAIL no place for it\n");
         return 1;
@@ -794,6 +909,8 @@ int main(int argc, char **argv)
     part("processes", processes);
     part("memory", memory);
     part("files", files);
+    part("terminals", terminals);
+    part("programs", programs);
     part("threads", threads);
     part("join", joins);
     part("refused", refused);

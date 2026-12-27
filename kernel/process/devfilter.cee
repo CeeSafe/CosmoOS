@@ -1,0 +1,480 @@
+// devfilter.cee - Which devices the processes of a control group may open and make (docs/kernel/process/cgroups.md,
+// "Devices"), in CeeSafe.
+//
+// Version 2 of Linux's control groups has no file for this: a container's starter writes a small program in the
+// instructions of Linux's bpf(2) and attaches it to the group. The program is asked at every open of a device, and when
+// a node for one is made, with what is wanted and the device's number, and answers yes or no. A group's programs and
+// those of every group above it all have to say yes.
+//
+// Only this kind of program is taken, and of the instructions only what such a program needs: reading the question,
+// arithmetic on registers, jumps forwards and the end. There are no calls, no memory and no loops, so a program of n
+// instructions ends after at most n of them and touches nothing. What the check at the load does not see (a register
+// used as the question's address that is not) is a no when it runs.
+
+@header(
+    "kernel/errno.h", "kernel/kmalloc.h", "kernel/object.h", "kernel/process.h", "kernel/spinlock.h", "kernel/string.h",
+)
+extern "C" {
+    struct process {
+        cgroup: u32;
+    }
+    /// Where an object says its type: at its start.
+    @cvalue("offsetof(struct kobject, type) / sizeof(void *)")
+    const TYPE_AT: usize = 0;
+    const EINVAL: i32 = 22;
+    const ENOENT: i32 = 2;
+    const ENOMEM: i32 = 12;
+    const E2BIG: i32 = 7;
+    const EPERM: i32 = 1;
+
+    fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
+    fn process_current() -> *mut process;
+}
+
+/// cgroup.cee's.
+extern "C" {
+    fn cgroup_ask(id: u32, what: u32) -> u64;
+}
+const CGROUP_PARENT: u32 = 20;
+
+// ---- Programs ----
+
+/// One instruction as it stands in memory: the operation, two registers in one byte (the target's half first), how far
+/// to jump or where to read, and a number.
+struct Insn {
+    code: u8;
+    regs: u8;
+    off: i16;
+    imm: i32;
+}
+
+const INSNS_MAX: u32 = 4096;
+const REGISTERS: usize = 11;
+
+/// The question: what is wanted (1 make, 2 read, 4 write) above the kind (1 a disk, 2 a device of bytes), then the
+/// number's two halves. A program reads it at the address that register 1 starts with.
+const QUESTION: usize = 12;
+
+struct Program {
+    obj: kobject;
+    id: u32;
+    count: u32;
+}
+
+fn target(i: Insn) -> usize => (i.regs & 15) as usize;
+fn source(i: Insn) -> usize => (i.regs >> 4) as usize;
+fn class(i: Insn) -> u8 => i.code & 7;
+fn operation(i: Insn) -> u8 => i.code >> 4;
+/// The second operand is a register, not the instruction's number.
+fn byRegister(i: Insn) -> bool => (i.code & 8) != 0;
+
+const LOAD_NUMBER: u8 = 0x18; // 64 bits, the upper half in the number of a second instruction
+const CLASS_READ: u8 = 1;
+const CLASS_MATH32: u8 = 4;
+const CLASS_JUMP: u8 = 5;
+const CLASS_JUMP32: u8 = 6;
+const CLASS_MATH: u8 = 7;
+const GO: u8 = 0;
+const CALL: u8 = 8;
+const END: u8 = 9;
+const NEGATE: u8 = 8;
+
+/// How many bytes a read takes, 0 for one that is not of the question's kind.
+fn width(i: Insn) -> usize {
+    return match (i.code) {
+        0x61 => 4, 0x69 => 2, 0x71 => 1, _ => 0,
+    };
+}
+
+/// Whether instruction `at` of `count` may stand there. What it does not use has to be zero, as Linux asks: newer
+/// processors of its kind give the unused parts a meaning (a division with signs, a jump by the number), and a filter
+/// that is understood as something else is worse than one that is refused.
+fn sound(i: Insn, at: usize, count: usize) -> bool {
+    let kind = class(i);
+    let op = operation(i);
+    if (target(i) >= REGISTERS || source(i) >= REGISTERS) {
+        return false;
+    }
+    let oneOperand = if (byRegister(i)) i.imm == 0 else source(i) == 0;
+    if (kind == CLASS_JUMP || kind == CLASS_JUMP32) {
+        if (op == END || op == GO) {
+            return kind == CLASS_JUMP && !byRegister(i) && i.regs == 0 && i.imm == 0 &&
+                (if (op == END) i.off == 0 else goesOn(i, at, count));
+        }
+        return op != CALL && op <= 13 && oneOperand && goesOn(i, at, count);
+    }
+    if (target(i) > 9 || at + 1 >= count) { // register 10 is not a program's to change; none runs off its end
+        return false;
+    }
+    if (i.code == LOAD_NUMBER) {
+        return source(i) == 0 && i.off == 0 && at + 2 < count;
+    }
+    if (kind == CLASS_READ) {
+        let n = width(i);
+        return n != 0 && i.imm == 0 && i.off >= 0 && truncate<usize>(i.off) + n <= QUESTION &&
+            truncate<usize>(i.off) % n == 0;
+    }
+    return (kind == CLASS_MATH32 || kind == CLASS_MATH) && op <= 12 && i.off == 0 && oneOperand &&
+        (op != NEGATE || i.regs >> 4 == 0 && i.imm == 0 && !byRegister(i));
+}
+
+/// Whether the jump `i` leads forwards, to an instruction that is there.
+fn goesOn(i: Insn, at: usize, count: usize) -> bool => i.off >= 0 && truncate<usize>(i.off) < count - at - 1;
+
+/// Whether all of `p` may run: every instruction sound, no jump into the middle of one.
+fn checked(p: Slice<Insn>) -> bool {
+    var i: usize = 0;
+    var last: usize = 0;
+    while (i < p.length) {
+        if (!sound(p[i], i, p.length)) {
+            return false;
+        }
+        if (p[i].code == LOAD_NUMBER && (p[i + 1].code != 0 || p[i + 1].regs != 0 || p[i + 1].off != 0)) {
+            return false;
+        }
+        last = i;
+        i += if (p[i].code == LOAD_NUMBER) 2 else 1;
+    }
+    if (p.length == 0 || i != p.length || !(operation(p[last]) == END && class(p[last]) == CLASS_JUMP)) {
+        return false;
+    }
+    // A jump into the second half of a LOAD_NUMBER would run its number. That half is all zero but for the number, so
+    // the place before the target is a first half when it looks like one.
+    for (k in 0..p.length) {
+        let c = class(p[k]);
+        if ((c == CLASS_JUMP || c == CLASS_JUMP32) && operation(p[k]) != END &&
+            p[k + truncate<usize>(p[k].off)].code == LOAD_NUMBER) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn extended(imm: i32) -> u64 => truncate<u64>(imm as i64);
+fn signed64(v: u64) -> i64 => truncate<i64>(v);
+
+/// A operation on two numbers of 64 bits, or the lower 32 of them.
+fn math(op: u8, a: u64, b: u64, short: bool) -> u64 {
+    let bits: u64 = if (short) 31 else 63;
+    let by = truncate<u32>(b & bits);
+    let r = match (op) {
+        0 => a.wrappingAdd(b),
+        1 => a.wrappingSub(b),
+        2 => a.wrappingMul(b),
+        3 => if (b == 0) 0 else a / b,
+        4 => a | b,
+        5 => a & b,
+        6 => a << by,
+        7 => a >> by,
+        8 => (0 as u64).wrappingSub(a),
+        9 => if (b == 0) a else a % b,
+        10 => a ^ b,
+        11 => b,
+        _ => shiftedDown(if (short) low(a) else a, by),
+    };
+    return if (short) r & 0xFFFFFFFF else r;
+}
+
+/// A shift that keeps the sign.
+fn shiftedDown(a: u64, by: u32) -> u64 => if (signed64(a) < 0) ~(~a >> by) else a >> by;
+
+fn holds(op: u8, a: u64, b: u64) -> bool {
+    let sa = signed64(a);
+    let sb = signed64(b);
+    return match (op) {
+        1 => a == b, 2 => a > b, 3 => a >= b, 4 => (a & b) != 0, 5 => a != b, 6 => sa > sb, 7 => sa >= sb,
+        10 => a < b, 11 => a <= b, 12 => sa < sb, 13 => sa <= sb, _ => true,
+    };
+}
+
+/// What the lower half of a register is for a comparison of 32 bits, whose signed ones see its own sign.
+fn low(v: u64) -> u64 => truncate<u64>(truncate<i32>(v) as i64);
+
+/// What `p`, which has been checked, answers to `question`.
+fn answer(p: Slice<Insn>, question: [u32; 3]) -> bool {
+    var r = [0u64; 11];
+    var asks: u32 = 2; // which registers hold the question's address: register 1
+    var i: usize = 0;
+    while (i < p.length) {
+        let x = p[i];
+        let kind = class(x);
+        let op = operation(x);
+        let to = target(x);
+        let mark = 1u32 << truncate<u32>(to);
+        let from = 1u32 << truncate<u32>(source(x));
+        i += 1;
+        if (kind == CLASS_JUMP || kind == CLASS_JUMP32) {
+            if (op == END) {
+                return (asks & 1) == 0 && (r[0] & 0xFFFFFFFF) != 0;
+            }
+            if (op != GO && ((asks & mark) != 0 || (byRegister(x) && (asks & from) != 0))) {
+                return false;
+            }
+            let b = if (byRegister(x)) r[source(x)] else extended(x.imm);
+            if (if (kind == CLASS_JUMP) holds(op, r[to], b) else holds(op, low(r[to]), low(b))) {
+                i += truncate<usize>(x.off);
+            }
+        } else if (x.code == LOAD_NUMBER) {
+            r[to] = (extended(x.imm) & 0xFFFFFFFF) | (extended(p[i].imm) << 32);
+            asks = asks & ~mark;
+            i += 1;
+        } else if (kind == CLASS_READ) {
+            if ((asks & from) == 0) {
+                return false;
+            }
+            let at = truncate<usize>(x.off);
+            let word = question[at / 4] >> truncate<u32>(at % 4 * 8);
+            r[to] = (word & (if (width(x) == 4) 0xFFFFFFFF else if (width(x) == 2) 0xFFFF else 0xFF)) as u64;
+            asks = asks & ~mark;
+        } else {
+            let moves = op == 11;
+            if (moves && kind == CLASS_MATH && byRegister(x) && (asks & from) != 0) {
+                asks = asks | mark; // the address itself, moved
+                continue;
+            }
+            if ((!moves && (asks & mark) != 0) || (byRegister(x) && (asks & from) != 0)) {
+                return false;
+            }
+            asks = asks & ~mark;
+            let short = kind == CLASS_MATH32;
+            let b = if (byRegister(x)) r[source(x)] else extended(x.imm);
+            r[to] = if (short) math(op, r[to] & 0xFFFFFFFF, b & 0xFFFFFFFF, true) else math(op, r[to], b, false);
+        }
+    }
+    return false;
+}
+
+/// Safety: `p` is a live program.
+unsafe fn insnsOf(p: *mut Program) -> Slice<static, Insn> =>
+    Slice.fromRaw((p as *u8).add(layoutOf<Program>().size) as *Insn, Ptr.toBorrow(p as *Program).count as usize);
+
+static mut TYPE: kobject_type = kobject_type { name: "device-filter\0".ptr as *CChar, release: release };
+static IDS: AtomicU32 = AtomicU32.constant(1);
+
+/// Safety: `obj` is a program's, at its last reference.
+@callback
+unsafe fn release(obj: *mut kobject) {
+    kfree(obj as *mut void);
+}
+
+/// The program of `count` instructions at `insns`, with one reference. -EINVAL: it is not one that may run; -E2BIG.
+/// Safety: `insns` holds them; `out` is writable.
+@export("dev_program_make")
+unsafe fn make(insns: *void, count: u32, out: *mut *mut kobject) -> i32 {
+    if (count == 0 || count > INSNS_MAX) {
+        return -E2BIG;
+    }
+    let bytes = count as usize * layoutOf<Insn>().size;
+    let p = kmalloc(layoutOf<Program>().size + bytes, 0) as *mut Program;
+    if (p.isNull()) {
+        return -ENOMEM;
+    }
+    let x = Ptr.toBorrowMut(p);
+    x.count = count;
+    x.id = IDS.fetchAddWith(1, Ordering.Relaxed);
+    let _ = memcpy((p as *mut u8).add(layoutOf<Program>().size) as *mut void, insns, bytes);
+    if (!checked(insnsOf(p))) {
+        kfree(p as *mut void);
+        return -EINVAL;
+    }
+    let obj = borrow mut x.obj as *mut kobject;
+    kobject_init(obj, borrow mut TYPE as *mut kobject_type as *kobject_type);
+    out.write(obj);
+    return 0;
+}
+
+/// Whether `obj` is a program.
+/// Safety: `obj` is live.
+@export("dev_program_is")
+unsafe fn isProgram(obj: *mut kobject) -> bool =>
+    (obj as *(*kobject_type)).add(TYPE_AT).read() == borrow mut TYPE as *mut kobject_type as *kobject_type;
+
+// ---- Groups ----
+
+/// The programs of a group, in the order they came.
+struct Link {
+    next: *mut Link;
+    program: *mut Program;
+}
+
+/// How many a group may have: they are asked with interrupts off.
+const LINKS_MAX: u32 = 8;
+const GROUPS_MAX: usize = 4096;
+
+static mut LOCK: spinlock_t = SPINLOCK_INIT("device-filters\0".ptr as *CChar);
+static mut LINKS: [*mut Link; 4096] = [0 as *mut Link; 4096]; // by the group's number
+static ANY: AtomicU32 = AtomicU32.constant(0);
+
+/// Safety: `at` is null or a link, LOCK held.
+unsafe fn after(at: *mut Link) -> *mut (*mut Link) => borrow mut Ptr.toBorrowMut(at).next as *mut (*mut Link);
+
+/// Safety: `group` is below GROUPS_MAX; LOCK held.
+unsafe fn headOf(group: u32) -> *mut (*mut Link) => borrow mut LINKS[group as usize] as *mut (*mut Link);
+
+/// Where `program` is in `group`'s list: the place that leads to it, or the list's end.
+/// Safety: as headOf.
+unsafe fn find(group: u32, program: *mut Program) -> *mut (*mut Link) {
+    var at = headOf(group);
+    while (!at.read().isNull() && Ptr.toBorrow(at.read() as *Link).program != program) {
+        at = after(at.read());
+    }
+    return at;
+}
+
+/// `program` is asked for `group` from now on: beside those it has, in the place of `old`, or, with `alone`, as the only
+/// one. -EINVAL: it is there already; -ENOENT: `old` is not; -E2BIG.
+/// Safety: thread context, no lock held; the caller holds the objects, and the group, which is there.
+@export("dev_filter_attach")
+unsafe fn attach(group: u32, program: *mut kobject, old: *mut kobject, alone: bool) -> i32 {
+    let p = program as *mut Program;
+    let new = kmalloc(layoutOf<Link>().size, 0) as *mut Link;
+    if (new.isNull()) {
+        return -ENOMEM;
+    }
+    new.write(Link { next: 0 as *mut Link, program: p });
+    kobject_get(program);
+    var gone = new; // what is freed: the new one, unless it goes in
+    var rc: i32 = 0;
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    let place = if (old.isNull()) headOf(group) else find(group, old as *mut Program);
+    var n: u32 = 0;
+    var at = headOf(group);
+    while (!at.read().isNull()) {
+        n += 1;
+        at = after(at.read());
+    }
+    if (!find(group, p).read().isNull()) {
+        rc = -EINVAL;
+    } else if (!old.isNull() && place.read().isNull()) {
+        rc = -ENOENT;
+    } else if (!old.isNull()) {
+        gone = place.read();
+        after(new).write(after(gone).read());
+        after(gone).write(0 as *mut Link);
+        place.write(new);
+    } else if (alone) {
+        gone = place.read();
+        place.write(new);
+    } else if (n >= LINKS_MAX) {
+        rc = -E2BIG;
+    } else {
+        gone = 0 as *mut Link;
+        at.write(new);
+    }
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    if (rc == 0) {
+        let _ = ANY.fetchAddWith(1, Ordering.AcquireRelease);
+    }
+    freeAll(gone, rc == 0);
+    return rc;
+}
+
+/// Safety: thread context; the links are on no list any more. `counted`: they were on one.
+unsafe fn freeAll(first: *mut Link, counted: bool) {
+    var at = first;
+    while (!at.isNull()) {
+        let l = at.read();
+        kobject_put(l.program as *mut kobject);
+        kfree(at as *mut void);
+        if (counted) {
+            let _ = ANY.fetchSubWith(1, Ordering.AcquireRelease);
+        }
+        at = l.next;
+    }
+}
+
+/// `program` is not asked for `group` any more; with none named, the only one (-EINVAL when there are several).
+/// Safety: as attach; `program` may be null.
+@export("dev_filter_detach")
+unsafe fn detach(group: u32, program: *mut kobject) -> i32 {
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    let at = if (program.isNull()) headOf(group) else find(group, program as *mut Program);
+    let first = at.read();
+    let several = program.isNull() && !first.isNull() && !after(first).read().isNull();
+    let gone = if (several) 0 as *mut Link else first;
+    if (!gone.isNull()) {
+        at.write(after(gone).read());
+        after(gone).write(0 as *mut Link);
+    }
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    freeAll(gone, true);
+    return if (several) -EINVAL else if (gone.isNull()) -ENOENT else 0;
+}
+
+/// A group is gone, and its programs with it.
+/// Safety: thread context, no lock held; the group is not there any more.
+@export("dev_filter_forget")
+unsafe fn forget(group: u32) {
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    let gone = headOf(group).read();
+    headOf(group).write(0 as *mut Link);
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    freeAll(gone, true);
+}
+
+/// The numbers of `group`'s programs, the first `room` of them into `ids`; how many it has.
+/// Safety: `ids` holds `room` words.
+@export("dev_filter_list")
+unsafe fn list(group: u32, ids: *mut u32, room: u32) -> u32 {
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    var n: u32 = 0;
+    var at = headOf(group).read();
+    while (!at.isNull()) {
+        if (n < room) {
+            ids.add(n as usize).write(Ptr.toBorrow(Ptr.toBorrow(at as *Link).program as *Program).id);
+        }
+        n += 1;
+        at = after(at).read();
+    }
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    return n;
+}
+
+/// The program with number `id` that some group has, referenced, or null.
+/// Safety: thread context.
+@export("dev_program_find")
+unsafe fn byId(id: u32) -> *mut kobject {
+    var found = 0 as *mut kobject;
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    for (g in 0..GROUPS_MAX) {
+        var at = LINKS[g];
+        while (!at.isNull() && found.isNull()) {
+            let p = Ptr.toBorrow(at as *Link).program;
+            if (Ptr.toBorrow(p as *Program).id == id) {
+                found = p as *mut kobject;
+                kobject_get(found);
+            }
+            at = after(at).read();
+        }
+    }
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    return found;
+}
+
+/// Whether the calling process may have the device of `kind` (1 a disk, 2 one of bytes) and `number` (its major half
+/// above its minor) as `access` says: 1 made, 2 read, 4 written, or several.
+/// Safety: thread context.
+@export("dev_filter_allows")
+unsafe fn allows(kind: u32, number: u64, access: u32) -> bool {
+    let me = process_current();
+    if (me.isNull() || ANY.loadWith(LoadOrdering.Acquire) == 0) {
+        return true;
+    }
+    let question = [access << 16 | kind, truncate<u32>(number >> 32), truncate<u32>(number & 0xFFFFFFFF)];
+    var group = Ptr.toBorrow(me as *process).cgroup;
+    var yes = true;
+    while (yes) {
+        let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+        var at = headOf(group).read();
+        while (yes && !at.isNull()) {
+            yes = answer(insnsOf(Ptr.toBorrow(at as *Link).program), question);
+            at = after(at).read();
+        }
+        spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+        if (group == 0) {
+            break;
+        }
+        group = truncate<u32>(cgroup_ask(group, CGROUP_PARENT));
+    }
+    return yes;
+}

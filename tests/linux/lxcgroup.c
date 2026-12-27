@@ -6,6 +6,7 @@
  *   time       cpu.max: a program that never rests gets its part of a processor, and cpu.weight divides one
  *   stop       cgroup.freeze: nothing in the group runs until it is told to go on, and cgroup.kill ends it all
  *   watch      whoever watches cgroup.events hears that the group is empty
+ *   devices    a program that says which devices the group may open and make (bpf), and what no such program is
  *   view       a cgroup namespace: the group is the top of the tree, and its own limits cannot be changed from inside
  */
 
@@ -559,6 +560,116 @@ static void view(void)
     CHECK(well(pid) && rmdir_(TOP "/out") == 0 && rmdir_(TOP "/v") == 0 && rmdir_("/tmp/cg2") == 0);
 }
 
+/* ---- */
+
+#ifdef __x86_64__
+enum { NR_bpf = 321, NR_swapon = 167 };
+#else
+enum { NR_bpf = 280, NR_swapon = 224 };
+#endif
+enum { PROG_LOAD = 5, PROG_ATTACH = 8, PROG_DETACH = 9, PROG_BY_ID = 13, PROG_QUERY = 16, GROUP_DEVICE = 6, SEVERAL = 2, INSTEAD = 4 };
+enum { CHR = 0020000, NULL_ = 1 << 8 | 3, ZERO = 1 << 8 | 5 };
+#define DEV "/tmp/cgdev"
+
+struct insn {
+    uint8_t code, regs;
+    int16_t off;
+    int32_t imm;
+};
+
+static long bpf(int cmd, const uint32_t *words, unsigned n)
+{
+    static uint32_t attr[32];
+    for (unsigned i = 0; i < 32; i++)
+        attr[i] = i < n ? words[i] : 0;
+    long rc = sc3(NR_bpf, cmd, attr, sizeof(attr));
+    g_shared->count = attr[6]; /* what a query says */
+    return rc;
+}
+
+/* A program that says no to one device of bytes, by its minor number, and to any disk, and yes to the rest. */
+static long no_to(int minor)
+{
+    static struct insn p[7];
+    p[0] = (struct insn){ 0x69, 0x12, 0, 0 };             /* r2 = the kind */
+    p[1] = (struct insn){ 0x61, 0x13, 8, 0 };             /* r3 = the minor number */
+    p[2] = (struct insn){ 0xb7, 0, 0, 1 };                /* r0 = 1 */
+    p[3] = (struct insn){ 0x55, 0x02, 1, 2 };             /* a disk: no */
+    p[4] = (struct insn){ 0x55, 0x03, 1, minor };
+    p[5] = (struct insn){ 0xb7, 0, 0, 0 };
+    p[6] = (struct insn){ 0x95, 0, 0, 0 };
+    uint64_t at = (uint64_t)(uintptr_t)p, name = (uint64_t)(uintptr_t) "GPL";
+    uint32_t w[] = { 15, 7, (uint32_t)at, (uint32_t)(at >> 32), (uint32_t)name, (uint32_t)(name >> 32) };
+    return bpf(PROG_LOAD, w, 6);
+}
+
+/* What a process of the group is let have, a bit each: /dev/null, /dev/zero, a node made for each, and a disk, to swap
+ * on and to mount. Neither would work with this one: it holds the system, and there is no such file system. */
+static int lets(void)
+{
+    int got = (look("/dev/null") == 0) | (look("/dev/zero") == 0) << 1;
+    got |= (sc4(LX_mknodat, AT, DEV, CHR | 0600, NULL_) == 0 && sc3(LX_unlinkat, AT, DEV, 0) == 0) << 2;
+    got |= (sc4(LX_mknodat, AT, DEV, CHR | 0600, ZERO) == 0 && sc3(LX_unlinkat, AT, DEV, 0) == 0) << 3;
+    got |= (sc2(NR_swapon, "/dev/vda", 0) != -E_PERM) << 4;
+    got |= (sc5(LX_mount, "/dev/vda", "/tmp", "nofs", 0, 0) != -E_PERM) << 5;
+    CHECK((got & 2) || look("/dev/zero") == -E_PERM);
+    return got + 1;
+}
+static int may(const char *group)
+{
+    return ended(start(group, 0, lets)) && (g_status & 0x7f) == 0 ? (g_status >> 8) - 1 : -1;
+}
+
+static int nobody(void)
+{
+    CHECK(sc3(LX_setresuid, 1000, 1000, 1000) == 0 && no_to(3) == -E_PERM);
+    return 0;
+}
+
+static void devices(void)
+{
+    CHECK(made(TOP "/d") == 0 && made(TOP "/d/in") == 0);
+    uint32_t dir = (uint32_t)sc4(LX_openat, AT, TOP "/d", RDONLY, 0), in = (uint32_t)sc4(LX_openat, AT, TOP "/d/in", RDONLY, 0);
+    uint32_t zero = (uint32_t)no_to(5), null = (uint32_t)no_to(3), ids[2] = { 0, 0 };
+    CHECK((int)dir >= 0 && (int)in >= 0 && (int)zero >= 0 && (int)null >= 0);
+    CHECK(may(TOP "/d/cgroup.procs") == 63);
+    /* A group's program is asked for the groups in it too, and each group's own has to say yes as well. */
+    CHECK(bpf(PROG_ATTACH, (uint32_t[]){ dir, zero, GROUP_DEVICE, SEVERAL }, 4) == 0);
+    CHECK(bpf(PROG_ATTACH, (uint32_t[]){ dir, zero, GROUP_DEVICE, SEVERAL }, 4) == -E_INVAL);
+    CHECK(may(TOP "/d/cgroup.procs") == 5 && may(TOP "/d/in/cgroup.procs") == 5);
+    CHECK(bpf(PROG_ATTACH, (uint32_t[]){ in, null, GROUP_DEVICE, SEVERAL }, 4) == 0);
+    CHECK(may(TOP "/d/in/cgroup.procs") == 0 && may(TOP "/d/cgroup.procs") == 5 && may(0) == 63);
+    /* What it has, by number, and a descriptor from that. */
+    uint64_t at = (uint64_t)(uintptr_t)ids;
+    CHECK(bpf(PROG_QUERY, (uint32_t[]){ dir, GROUP_DEVICE, 0, 0, (uint32_t)at, (uint32_t)(at >> 32), 2 }, 7) == 0);
+    CHECK(g_shared->count == 1 && ids[0] != 0 && ids[1] == 0);
+    long again = bpf(PROG_BY_ID, ids, 1);
+    CHECK(again >= 0 && bpf(PROG_BY_ID, (uint32_t[]){ 0xfffffff0u }, 1) == -E_NOENT);
+    /* One in the place of another, and off. */
+    CHECK(bpf(PROG_ATTACH, (uint32_t[]){ dir, null, GROUP_DEVICE, SEVERAL | INSTEAD, (uint32_t)again }, 5) == 0);
+    CHECK(may(TOP "/d/cgroup.procs") == 10);
+    CHECK(bpf(PROG_DETACH, (uint32_t[]){ dir, zero, GROUP_DEVICE }, 3) == -E_NOENT);
+    CHECK(bpf(PROG_DETACH, (uint32_t[]){ dir, null, GROUP_DEVICE }, 3) == 0 && may(TOP "/d/cgroup.procs") == 63);
+    /* None is taken off unnamed where there are several, whether by a descriptor of nothing or by none. */
+    CHECK(bpf(PROG_ATTACH, (uint32_t[]){ dir, zero, GROUP_DEVICE, SEVERAL }, 4) == 0);
+    CHECK(bpf(PROG_ATTACH, (uint32_t[]){ dir, null, GROUP_DEVICE, SEVERAL }, 4) == 0);
+    CHECK(bpf(PROG_DETACH, (uint32_t[]){ dir, 999, GROUP_DEVICE }, 3) == -E_INVAL && may(TOP "/d/cgroup.procs") == 0);
+    CHECK(bpf(PROG_DETACH, (uint32_t[]){ dir, zero, GROUP_DEVICE }, 3) == 0 && bpf(PROG_DETACH, (uint32_t[]){ dir, null, GROUP_DEVICE }, 3) == 0);
+    /* What is no group, no program, and no program of this kind; and who may not. */
+    long plain = sc4(LX_openat, AT, "/dev/null", RDONLY, 0);
+    CHECK(bpf(PROG_ATTACH, (uint32_t[]){ (uint32_t)plain, zero, GROUP_DEVICE, SEVERAL }, 4) == -9);
+    CHECK(bpf(PROG_ATTACH, (uint32_t[]){ dir, (uint32_t)plain, GROUP_DEVICE, SEVERAL }, 4) == -9);
+    static struct insn runs_off = { 0xb7, 0, 0, 1 };
+    at = (uint64_t)(uintptr_t)&runs_off;
+    CHECK(bpf(PROG_LOAD, (uint32_t[]){ 15, 1, (uint32_t)at, (uint32_t)(at >> 32) }, 4) == -E_INVAL);
+    CHECK(bpf(PROG_LOAD, (uint32_t[]){ 1, 1, (uint32_t)at, (uint32_t)(at >> 32) }, 4) == -E_INVAL && bpf(0, ids, 0) == -E_INVAL);
+    CHECK(well(start(0, 0, nobody)));
+    /* A group that goes takes its programs with it. */
+    CHECK(rmdir_(TOP "/d/in") == 0 && rmdir_(TOP "/d") == 0);
+    CHECK(bpf(PROG_ATTACH, (uint32_t[]){ in, zero, GROUP_DEVICE, SEVERAL }, 4) == -E_NOENT);
+    sc1(LX_close, plain), sc1(LX_close, again), sc1(LX_close, zero), sc1(LX_close, null), sc1(LX_close, dir), sc1(LX_close, in);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc, (void)argv;
@@ -573,6 +684,7 @@ int main(int argc, char **argv)
     part("time", time_);
     part("stop", stop);
     part("watch", watch);
+    part("devices", devices);
     part("view", view);
     CHECK(put(TOP "/cgroup.subtree_control", "-cpu -memory -pids") == 0);
     CHECK(sc2(LX_umount2, TOP, 0) == 0 && rmdir_(TOP) == 0);

@@ -203,13 +203,14 @@ static void run_digest(void)
  * gave them (convert.c, 2026-11-10); the CeeSafe that replaced it gives
  * the same: 0x15ff4a3eb99bf16f and 0x7159817551c8dcff, until 7 was a
  * kind of file, a block device, which has a number and no size
- * (2026-12-23).
+ * (2026-12-23), and 0xe8f9b283fe6ffb36 and 0x09b6dcc5f8c955c6 until a
+ * device of bytes was one too (2026-12-24).
  */
 #define ENCODER_SEED 0x5A8C0DE5E1F0A7B3ull
 #if defined(LX_ABI_X86_64)
-#define ENCODER_DIGEST 0xe8f9b283fe6ffb36ull
+#define ENCODER_DIGEST 0x9faa83527904ef2bull
 #else
-#define ENCODER_DIGEST 0x09b6dcc5f8c955c6ull
+#define ENCODER_DIGEST 0x1ed7b3ba932ecab3ull
 #endif
 
 static uint64_t g_enc;

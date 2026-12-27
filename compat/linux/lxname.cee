@@ -24,7 +24,7 @@ extern "C" {
     struct file {
         vn: *mut vnode;
         flags: u32;
-        dir_path: *mut CChar;
+        path: *mut CChar;
     }
 
     @cvalue(
@@ -394,7 +394,7 @@ unsafe fn fchdir(a: *mut syscall_args) -> i64 {
     let f = Ptr.toBorrow(fp as *file);
     // P39, as lx_at_base
     let rc = if (Ptr.toBorrow(f.vn as *vnode).kind == VNODE_DIR && !file_dir_base_ok(fp as *file)) -EACCES
-        else process_fchdir(f.vn, f.dir_path as *CChar);
+        else process_fchdir(f.vn, f.path as *CChar);
     file_put(fp);
     return rc as i64;
 }

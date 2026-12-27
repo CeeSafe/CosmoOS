@@ -9,6 +9,12 @@
 // The vnodes and files stay C (vfs.h). A walk's state is this file's own struct; the rest of the VFS walks to a
 // parent through vfs_walk_parent. The values this file writes as its own constants are the headers', which C checks.
 
+/// devfilter.cee's and disknodes.cee's.
+extern "C" {
+    fn dev_filter_allows(kind: u32, number: u64, access: u32) -> bool;
+    fn disk_nodes_number_at(ino: u64) -> u64;
+}
+
 @header(
     "kernel/cred.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/mountns.h", "kernel/mutex.h",
     "kernel/string.h", "kernel/notify_types.h", "kernel/vfs.h", "vfs_internal.h",
@@ -48,6 +54,7 @@ extern "C" {
         flags: u32;
         nlink: u32;
         guest_maps: u32;
+        size: u64;
     }
     struct credentials {
         euid: u32;
@@ -1324,6 +1331,13 @@ unsafe fn openChecked(vn: *mut vnode, flags: u32, created: bool, out: *mut *mut 
         vnode_put(vn);
         return -EACCES;
     }
+    if (isDevice && !dev_filter_allows(
+        if (Ptr.toBorrow(vn as *vnode).kind == VNODE_BLK) 1 else 2, deviceNumber(vn),
+        (if (acc != COSMO_O_WRONLY) 2 else 0) | (if (acc != COSMO_O_RDONLY) 4 else 0),
+    )) {
+        vnode_put(vn);
+        return -EPERM; // the control group's
+    }
     // The file itself: read and/or write per the access mode. A file this call just created is the caller's
     // regardless of the mode it asked for (POSIX), so the check is skipped for it.
     if (!created) {
@@ -1364,6 +1378,13 @@ unsafe fn openChecked(vn: *mut vnode, flags: u32, created: bool, out: *mut *mut 
         notify_file(vnode_unbound(vn), NOTIFY_MODIFY);
     }
     return openVnodeAs(vn, flags, out);
+}
+
+/// A device node's number, its major half above its minor.
+/// Safety: `vn` is a live device node.
+unsafe fn deviceNumber(vn: *mut vnode) -> u64 {
+    let v = Ptr.toBorrow(vnode_real(vn) as *vnode);
+    return if (v.kind == VNODE_BLK) disk_nodes_number_at(v.ino) else v.size;
 }
 
 /// The file for `vn` (whose reference it takes), its open hook run.

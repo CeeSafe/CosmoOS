@@ -272,6 +272,7 @@ const SOL_NETLINK: i32 = 270;
 const SOCK_STREAM: i32 = 1;
 const SOCK_DGRAM: i32 = 2;
 const SOCK_RAW: i32 = 3;
+const SOCK_SEQPACKET: i32 = 5;
 /// SYS_setsockopt's IPv6 level and its one option (uapi/cosmo/syscall.h).
 const IPPROTO_IPV6: i32 = 41;
 const IPV6_V6ONLY: i32 = 26;
@@ -529,7 +530,7 @@ unsafe fn create(family: i32, kind: i32, uid: u32, out: *mut *mut socket) -> i32
     if (family != AF_INET && family != AF_INET6 && family != AF_UNIX) {
         return -EAFNOSUPPORT;
     }
-    if (kind != SOCK_STREAM && kind != SOCK_DGRAM) {
+    if (kind != SOCK_STREAM && kind != SOCK_DGRAM && (kind != SOCK_SEQPACKET || family != AF_UNIX)) {
         return if (family == AF_UNIX) -ESOCKTNOSUPPORT else -EINVAL;
     }
     let s = allocSocket(family, kind, uid, netns_here());

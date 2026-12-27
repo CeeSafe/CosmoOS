@@ -310,5 +310,5 @@ since 2026-12-23: Linux's paths alone, for the programs that read them.
 
 Absent, each because the kernel does not keep the fact or cannot
 read it safely: `pagemap`, and anything that would require
-holding a lock across a read of user-controlled length. The argument vector is kept, cut at 256 bytes
-(`PROCESS_CMDLINE_MAX`), at spawn and exec, and inherited by a fork.
+holding a lock across a read of user-controlled length. The argument vector is kept, cut at 16383 bytes
+(`PROCESS_CMDLINE_MAX`), in the exec record that a fork shares.

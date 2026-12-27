@@ -129,6 +129,7 @@ KERNEL_GENERIC_SRCS := \
 	compat/linux/lxlock.c \
 	compat/linux/lxcopy.c \
 	compat/linux/lxmore.c \
+	compat/linux/lxbpf.c \
 	compat/linux/lxclock.c \
 	compat/linux/lxptimer.c \
 	compat/linux/lxinotify.c \
@@ -163,6 +164,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/process/domain.c \
 	kernel/process/view.c \
 	kernel/process/cgroup.c \
+	kernel/process/devfilter.c \
 	kernel/process/cred.c \
 	kernel/process/process.c \
 	kernel/process/itimer.c \
@@ -260,6 +262,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/vfs/ramfs.c \
 	kernel-services/vfs/memdev.c \
 	kernel-services/vfs/devnodes.c \
+	kernel-services/vfs/devnum.c \
 	kernel-services/vfs/disknodes.c \
 	kernel-services/vfs/loopdev.c \
 	kernel-services/vfs/vfstest_base.c \

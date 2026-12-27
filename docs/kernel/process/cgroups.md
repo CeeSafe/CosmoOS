@@ -153,6 +153,31 @@ Not there: `cpuset` and `io`; `memory.min`, `.low`, `.high` and
 `cpu.max.burst`; `chown` of a group to another user (`EPERM`), for there
 are no user namespaces (backlog SEC-22). cgroup v1 is not offered.
 
+## Devices
+
+There is no file for which devices a group may use, as there is none in
+Linux's version 2: whoever starts a container writes a short program in the
+instructions of Linux's `bpf(2)` and attaches it to the group. CosmoOS takes
+that one kind of program (`BPF_PROG_TYPE_CGROUP_DEVICE`), in
+`kernel/process/devfilter.cee`; the call is `compat/linux/lxbpf.cee`'s.
+
+It is asked when a process of the group opens a device, for reading, writing
+or both, and when one makes a node for a device
+([device numbers](../../kernel-services/vfs/design.md)). The question is
+what is wanted, whether the device is a disk, and its number. A group may
+have eight programs, and all of its own and of the groups above it have to
+say yes. An open file is not asked about again.
+
+A program is checked before it is taken, so that running it is safe whatever
+it holds: it may read the question, compute with registers and jump
+forwards, and has to end with an end. There are no calls, no memory and no
+jump back, so it ends after as many steps as it has instructions, 4,096 at
+most. What an instruction does not use has to be zero: newer versions of the
+instructions give those parts a meaning, and a filter read as something else
+is worse than one refused. Whatever the check does not follow, such as a
+number used as the question's address, is a no when it runs. Every other
+kind of program, and maps, are `EINVAL`.
+
 ## Namespaces
 
 `CLONE_NEWCGROUP` makes the group that the caller is in the top of the
@@ -178,9 +203,14 @@ at the same one are the same.
 - **C5** A record is used again only when no process, no frame, no page in
   swap and no node names it, which is asked again once whoever had read its
   number before is done.
+- **C6** A device is opened, and a node for one made, only when every program
+  of the process's group and of those above it says yes, and a program
+  touches nothing but its own registers.
 
 ## Tests
 
 `test_cgroup` (host) puts the counting against a model: groups made, moved
-between, removed and used again in any order. `lxcgroup` (in the system)
+between, removed and used again in any order. `test_devfilter` (host) puts
+60,000 random programs against a second reading of the instructions, written
+apart: which are taken, and what each answers. `lxcgroup` (in the system)
 is in `docs/compat/linux/testing.md`.

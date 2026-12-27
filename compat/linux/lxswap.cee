@@ -4,6 +4,11 @@
 // A swap area is a disk or a partition that mkswap has written, by its name in /dev. A file is refused (-EINVAL): the
 // filesystem gives every write a new place, so writing one would need the memory that swap is there to find.
 
+/// devfilter.cee's.
+extern "C" {
+    fn dev_filter_allows(kind: u32, number: u64, access: u32) -> bool;
+}
+
 @header(
     "kernel/blk.h", "kernel/cred.h", "kernel/errno.h", "kernel/process.h", "kernel/string.h", "kernel/swap.h",
     "kernel/syscall.h", "kernel/uaccess.h", "kernel/vfs.h",
@@ -17,6 +22,7 @@ extern "C" {
     }
     struct vm_space;
     struct credentials;
+    fn disk_nodes_number(name: *CChar) -> u64;
     struct blkdev;
 
     fn strncpy_from_user(dst: *mut CChar, userSrc: u64, max: usize) -> i32;
@@ -59,6 +65,9 @@ unsafe fn diskAt(user: u64) -> Result<*mut blkdev, i32> {
     }
     if (strncmp(p as *CChar, "/dev/\0".ptr as *CChar, 5) != 0 || !strchr(p.add(5) as *CChar, 47).isNull()) {
         return Err(-EINVAL); // a file: see above
+    }
+    if (!dev_filter_allows(1, disk_nodes_number(p.add(5) as *CChar), 6)) {
+        return Err(-EPERM); // the control group's, as for an open of it
     }
     let bd = blk_find(p.add(5) as *CChar);
     return if (bd.isNull()) Err(-ENOENT) else Ok(bd);
