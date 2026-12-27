@@ -1,10 +1,8 @@
 /*
- * init.c - PID 1 (docs/userland/design.md).
- *
- * Runs /etc/rc through the shell, then the console shell, and exits with the shell's status when it ends (the kernel
- * treats init's exit as the end of the boot). With --selftest it exercises every native system call through libc and
- * reports USERTEST: PASS or FAIL; --crash faults on purpose; --block reads the console and --spin loops, both so the
- * kernel self-test can kill them.
+ * init.c - PID 1 (docs/userland/design.md). Runs /etc/rc through the shell, then the console shell, and exits with the
+ * shell's status when it ends (the kernel treats init's exit as the end of the boot). With --selftest it exercises
+ * every native system call through libc and reports USERTEST: PASS or FAIL; --crash faults on purpose; --block reads
+ * the console and --spin loops, both so the kernel self-test can kill them.
  */
 
 #include <arpa/inet.h>
@@ -35,6 +33,7 @@
 #include <unistd.h>
 
 #include "../lib/rootsnap.h"
+void signedlists_load(const char *root);   /* signedlists.cee */
 
 static int g_failures;
 
@@ -51,12 +50,10 @@ static void check(int cond, const char *what)
 #define CHECK(c) check((c), #c)
 
 /*
- * Whether `name` is a disk made for these tests: /dev/blkctl lists it with
- * COSMO_BLKCTL_TEST, its serial being one scripts/qemu-run.sh gives. The
- * tests that format, write or check "vda" ask first. A name is only where
- * a disk landed: with the installed system's disk alone attached, "vda" is
- * that disk, and on real hardware it may be anyone's
- * (docs/kernel/device/testing.md, "Test disks").
+ * Whether `name` is a disk made for these tests: /dev/blkctl lists it with COSMO_BLKCTL_TEST, its serial being one
+ * scripts/qemu-run.sh gives. The tests that format, write or check "vda" ask first. A name is only where a disk
+ * landed: with the installed system's disk alone attached, "vda" is that disk, and on real hardware it may be
+ * anyone's (docs/kernel/device/testing.md, "Test disks").
  */
 static bool test_disk(const char *name)
 {
@@ -6449,8 +6446,8 @@ static bool switch_to_disk_root(void)
         rmdir("/sysroot");
         return false;
     }
-    /* The switch wants init alone; a process the kernel's own tests
-     * started may still be on its way out. Bounded: a second at most. */
+    signedlists_load("/sysroot");   /* before anything there runs */
+    /* The switch wants init alone; a process the kernel's own tests started may still be on its way out: a second at most. */
     long rc = -1;
     for (int tries = 0; tries < 100; tries++) {
         rc = cosmo_switch_root("/sysroot");

@@ -221,3 +221,9 @@ __kernel_start`); `make test-security`'s `kaslr` stage.
 `CosmoFloor` before anything of the kernel runs, and writes that variable only with a value
 that is at most the version it is starting and at most one that a completed boot left in
 `\cosmo.ver`. The variable has no runtime access. Check: `make test-floor`.
+
+## BT20. The machine's setting for signed programs is taken back only by a key at the machine
+
+`start_programs` clears `CosmoPrograms` only after a Y on the firmware's keyboard that came after its question. While it
+is set, every kernel that starts has `programs=signed` as its command line's first word, and none starts from an archive
+without a list. The variable has no runtime access. Check: `make test-programs`.

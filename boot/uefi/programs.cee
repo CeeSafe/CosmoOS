@@ -1,0 +1,188 @@
+// programs.cee - Whether this machine runs only signed programs (docs/boot/design.md, "Signed programs").
+//
+// Which programs may run is the kernel's to hold (kernel/security/programs.cee). That it has to, is kept here: a word on
+// the disk could be taken off the disk. The firmware keeps it, in a variable that only boot services can read or write,
+// as it keeps the floor (floor.cee), so no program of a running system reaches it.
+//
+// Somebody asks with \cosmo.run on the ESP (cosmo-programs). To be stricter needs no more. To be less strict, the
+// machine asks whoever stands before it, for ten seconds; without a key it stays as it is. The kernel is told on its
+// command line, in front of the signed one.
+
+@header("loader.h")
+extern "C" {
+    @ctype("EFI_GUID")
+    struct Guid {
+        Data1: u32;
+        Data2: u16;
+        Data3: u16;
+        Data4: [u8; 8];
+    }
+    @ctype("EFI_RUNTIME_SERVICES_HEAD")
+    struct Runtime {
+        GetVariable: extern "C" fn(*mut u16, *mut Guid, *mut u32, *mut u64, *mut void) -> u64;
+        SetVariable: extern "C" fn(*mut u16, *mut Guid, u32, u64, *mut void) -> u64;
+    }
+    @ctype("EFI_BOOT_SERVICES")
+    struct Boot {
+        Stall: extern "C" fn(u64) -> u64;
+    }
+    @ctype("EFI_SYSTEM_TABLE")
+    struct SystemTable {
+        ConIn: *mut void;
+        RuntimeServices: *mut void;
+    }
+    static mut g_st: *mut SystemTable;
+    static mut g_bs: *mut Boot;
+    fn read_boot_file(which: u32, kind: u32, fallback: *mut bool, out: *mut *mut u8, outSize: *mut usize) -> u64;
+    fn lputs(s: *CChar);
+    fn die(what: *CChar, status: u64);
+    @cvalue("BOOT_FILE_PROGRAMS")
+    const WISH: u32 = 5;
+    @cvalue("EfiLoaderData")
+    const LOADER_DATA: u32 = 2;
+    @cvalue("EFI_SECURITY_VIOLATION")
+    const VIOLATION: u64 = 0x800000000000001A;
+}
+
+/// EFI_SIMPLE_TEXT_INPUT_PROTOCOL's second word, ReadKeyStroke.
+struct Keys {
+    /// (the protocol, where the key goes): 0 when there was one.
+    next: extern "C" fn(*mut void, *mut u16) -> u64;
+}
+
+/// EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS, and not RUNTIME_ACCESS.
+const KEPT: u32 = 3;
+const SECONDS: u32 = 10;
+const BLOCK: usize = 512;
+const TEXT: usize = 1023; // COSMOBOOT_CMDLINE_MAX
+
+static mut VENDOR: Guid = Guid {
+    Data1: 0xc05305ec, Data2: 0x5afe, Data3: 0x4b00, Data4: [0x9a, 0x77, 0x43, 0x4f, 0x53, 0x4d, 0x4f, 0x31],
+};
+/// "CosmoPrograms".
+static mut NAME: [u16; 14] = [67, 111, 115, 109, 111, 80, 114, 111, 103, 114, 97, 109, 115, 0];
+static mut LINE: [u8; 1024] = [0; 1024];
+
+/// Safety: boot services are up; `text` ends in a zero.
+unsafe fn say(text: StringView) {
+    lputs(text.ptr as *CChar);
+}
+
+/// Whether the firmware keeps the setting.
+/// Safety: boot services are up.
+unsafe fn kept(rt: borrow Runtime) -> bool {
+    var on: u8 = 0;
+    var size: u64 = 1;
+    let st = rt.GetVariable(
+        borrow mut NAME[0] as *mut u16, borrow mut VENDOR as *mut Guid, 0 as *mut u32, borrow mut size as *mut u64,
+        borrow mut on as *mut u8 as *mut void,
+    );
+    return st == 0 && size == 1 && on == 1;
+}
+
+/// Has the firmware keep it, or forget it.
+/// Safety: boot services are up.
+unsafe fn keep(rt: borrow Runtime, on: bool) -> bool {
+    var one: u8 = 1;
+    return rt.SetVariable(
+        borrow mut NAME[0] as *mut u16, borrow mut VENDOR as *mut Guid, KEPT, if (on) 1 else 0,
+        borrow mut one as *mut u8 as *mut void,
+    ) == 0;
+}
+
+/// What \cosmo.run asks for: 's' for signed programs only, 'a' for any, 0 for nothing.
+/// Safety: boot services are up.
+unsafe fn wish() -> u8 {
+    var at = 0 as *mut u8;
+    var size: usize = 0;
+    if (read_boot_file(WISH, LOADER_DATA, 0 as *mut bool, borrow mut at as *mut *mut u8, borrow mut size as *mut usize) != 0 ||
+        size < 9) {
+        return 0;
+    }
+    let f = Slice.fromRaw(at as *u8, 9);
+    return if (f[..8] == "COSMORUN".bytes() && (f[8] == 's' || f[8] == 'a')) f[8] else 0;
+}
+
+/// Whether somebody at the machine agrees, with the Y key.
+/// Safety: boot services are up.
+unsafe fn agreed() -> bool {
+    let keys = Ptr.toBorrow(g_st as *SystemTable).ConIn;
+    if (keys.isNull()) {
+        return false;
+    }
+    say("\nThis machine runs only signed programs, and somebody asked it to run any.\nPress Y within ten seconds to agree: \0");
+    let calls = Ptr.toBorrow((keys as *u8).add(8) as *Keys);
+    var key: [u16; 2] = [0; 2];
+    while (calls.next(keys, borrow mut key[0] as *mut u16) == 0) {} // keys from before the question
+    for (i in 0..SECONDS * 20) {
+        let _ = i;
+        if (calls.next(keys, borrow mut key[0] as *mut u16) == 0) {
+            let yes = key[1] == 'y' as u16 || key[1] == 'Y' as u16;
+            say(if (yes) "yes\n\0" else "no\n\0");
+            return yes;
+        }
+        Ptr.toBorrow(g_bs as *Boot).Stall(50_000);
+    }
+    say("no answer\n\0");
+    return false;
+}
+
+/// Whether the boot archive has a list of the system's files: without one the system is from before the setting, and
+/// would run anything.
+fn hasList(tar: Slice<u8>) -> bool {
+    var at: usize = 0;
+    while (at < tar.length && tar.length - at >= BLOCK && tar[at] != 0) {
+        let h = tar[at..at + BLOCK];
+        if (h[..9] == "programs\0".bytes()) {
+            return true;
+        }
+        var size: usize = 0;
+        for (c in h[124..135]) {
+            size = size * 8 + (if (c >= '0' && c <= '7') c - '0' else 0) as usize;
+        }
+        at += BLOCK + (size + BLOCK - 1) / BLOCK * BLOCK;
+    }
+    return false;
+}
+
+/// Looks at what is asked for and what is kept, and tells the kernel on the command line, whose text and length it
+/// changes. `tar` is the verified archive.
+/// Safety: boot services are up; `text` and `length` name the command line's bytes, `tar` holds `size`.
+@export("start_programs")
+unsafe fn startPrograms(text: *mut *mut u8, length: *mut usize, tar: *u8, size: usize) {
+    let rt = Ptr.toBorrow(g_st as *SystemTable).RuntimeServices as *Runtime;
+    let wanted = wish();
+    var on = wanted == 's';
+    if (!rt.isNull()) {
+        let calls = Ptr.toBorrow(rt);
+        let was = kept(calls);
+        if (was && wanted == 'a' && agreed()) {
+            say(if (keep(calls, false)) "programs: any may run on this machine again\n\0"
+                else "programs: the firmware did not forget the setting: this start runs any, the next asks again\n\0");
+        } else if (was) {
+            on = true;
+        } else if (on) {
+            say(if (keep(calls, true)) "programs: from now on this machine runs only signed ones\n\0"
+                else "programs: the firmware did not keep the setting: it holds as long as \\cosmo.run says it\n\0");
+        }
+    }
+    if (!on) {
+        return;
+    }
+    if (tar.isNull() || !hasList(Slice.fromRaw(tar, size))) {
+        say("programs: this machine runs only signed programs, and this system is from before there was such a setting\n\0");
+        die("verified boot: refusing to boot\0".ptr as *CChar, VIOLATION);
+        return;
+    }
+    var w = TextWriter.create(mut LINE[..TEXT]);
+    w.text("programs=signed ");
+    if (!text.read().isNull()) {
+        w.bytes(Slice.fromRaw(text.read() as *u8, length.read()));
+    }
+    let n = w.written().length;
+    if (w.wanted() != n) {
+        say("cmdline: too long with the programs' setting; its end is left out\n\0");
+    }
+    length.write(n);
+    text.write(borrow mut LINE[0] as *mut u8);
+}

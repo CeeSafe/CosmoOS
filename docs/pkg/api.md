@@ -42,6 +42,7 @@ A ustar archive followed by an 88-byte `COSMOSIG` trailer.
 | Members | regular files only (typeflag `'0'`); name at most 100 bytes, no prefix field; mode as installed; uid/gid 0; mtime 0; standard header checksum; `ustar\0` `00` magic |
 | First member | `+MANIFEST` (mode 0644): the manifest text below |
 | Following members | the files, paths relative to `/` without the leading slash, in the manifest's order, which is sorted by path |
+| Signed list | after two zero blocks, 88 bytes: a trailer as below whose signature covers the manifest's text alone (`design.md`, "The signed list"); optional |
 | End | two zero blocks (the reader also accepts a buffer that ends exactly on a member boundary) |
 | Trailer | `sig[64] key_id[8] version:u32=1 algo:u32=1 magic[8]="COSMOSIG"` (`kernel/include/kernel/modsig.h`); the Ed25519 signature covers every byte before the trailer; `key_id` is the first 8 bytes of SHA-512 of the public key |
 

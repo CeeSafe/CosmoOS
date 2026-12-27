@@ -127,6 +127,21 @@ Passed to `process_spawn` for `COSMO_SPAWN_SETCRED`; validated there
 (`may_set_cred`) and applied by `process_create_from_elf` through
 `process_spawn_attr.set_cred/uid/gid`.
 
+## Signed programs (`design.md` §5b)
+
+### `int programs_check(struct vnode *vn, const char *name, uint64_t *seen)` (`kernel/elf.h`)
+Whether the regular file `vn` may run: 0, `-EACCES` when no list has it, `-ETXTBSY` when somebody
+can write to it, or the read's errno. `*seen` is for `programs_same(vn, seen)`, which the caller asks once it has read the file.
+0 at once with the setting off. Sleeps.
+
+### `int programs_map(struct vnode *vn, uint32_t prot, uint32_t *maxprot, uint32_t *flags)`, `bool programs_link(struct vnode *vn, bool text, bool writes)` (`kernel/vmm.h`)
+For `map_file`: the first before the mapping is made, the second as it is put on the file's
+list, with the page cache's lock held; false means that the file changed in between.
+
+### `/dev/programs` and `kernel.programs`
+Written: a signed list ("Who brings them"). The sysctl reads `any`, or
+`signed: N files known, M refused`.
+
 ## Not yet here
 
 Capabilities, audit, sandboxing, namespaces: section 41 of the

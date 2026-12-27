@@ -60,8 +60,9 @@ int printf(const char *fmt, ...);
  * (0xcfa37076128e6cfe). Now every opened file keeps its name, an allocation more that can fail and that moves the rest,
  * and the last root is let go of by vfs_release_old_root, which logs it: without the two the trace is the same
  * (0x3fe6510249a5242e). A walk from a held directory while no root is mounted asks for the root twice, since it finds
- * none (2026-12-25; two of note 11 more in 380,000, and a mount eight bytes smaller). */
-#define VFS_DIGEST 0x189775f7924dd6deull
+ * none (2026-12-25; two of note 11 more in 380,000, and a mount eight bytes smaller). And a file's cache counts its changes, 16 bytes
+ * more in a vnode; without them in the size that is noted, 0x189775f7924dd6de as before. */
+#define VFS_DIGEST 0x06cda96039923061ull
 #define EPOCHS 12u
 #define ROUNDS 2500u   /* an epoch's */
 #define SEED 0x5F3A9C0DE2026118ull
@@ -505,6 +506,9 @@ void pagecache_lock(struct vnode *vn)
 }
 
 void pagecache_unlock(struct vnode *vn) { note(33, vn->ino); }
+
+/* security/programs.cee: a file is about to be written to. Looked at, but not in the digest, which is older. */
+bool programs_link(struct vnode *vn, bool text, bool writes) { EXPECT(vn != NULL && !text && writes); return true; }
 
 bool pagecache_text_busy(struct vnode *vn)
 {

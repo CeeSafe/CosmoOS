@@ -249,6 +249,11 @@ def detached(seed, payload):
     return TRAILER.pack(sig, key_id(pub), VERSION, ALGO_ED25519, MAGIC)
 
 
+def signed(payload, key_path):
+    """The payload with its trailer, by the secret key in the file `key_path`."""
+    return payload + detached(read_hex_key(key_path, "secret key"), payload)
+
+
 def verify_detached(pubs, payload, blob):
     """None when `blob` signs `payload` with one of `pubs`, else why not."""
     if len(blob) != TRAILER.size or blob[-8:] != MAGIC:

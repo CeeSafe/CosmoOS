@@ -1,0 +1,274 @@
+// signedlists.cee - The signed lists of files that an installed system carries (docs/kernel/security/design.md, "Signed
+// programs"), for the programs that bring files: init hands the kernel every one of them at the start, pkg and
+// cosmo-upgrade keep a new one and hand it over before the files are in place.
+//
+// A list is a package's manifest, or that of the system's own files, with the signature behind it. /var/lib/programs has
+// one of each, under the package's name. Nothing here checks one: the kernel does, and with the setting off it takes
+// them without a look.
+
+@header("dirent.h", "fcntl.h", "stdio.h", "string.h", "sys/stat.h", "unistd.h", "errno.h")
+extern "C" {
+    struct dirent;
+    @ctype("DIR")
+    struct Dir;
+    @cvalue("__builtin_offsetof(struct dirent, d_name)")
+    const NAME_AT: usize = 9;
+    const ENOENT: i32 = 2;
+    const EINVAL: i32 = 22;
+    @cvalue("O_RDONLY")
+    const READING: i32 = 0;
+    @cvalue("O_WRONLY")
+    const WRITING: i32 = 1;
+    @cvalue("O_WRONLY | O_CREAT | O_TRUNC")
+    const MAKING: i32 = 577;
+    @cname("__errno_location")
+    fn errnoPlace() -> *mut i32;
+    fn opendir(path: *CChar) -> *mut Dir;
+    fn readdir(d: *mut Dir) -> *mut dirent;
+    fn closedir(d: *mut Dir) -> i32;
+    fn open(path: *CChar, flags: i32, ...) -> i32;
+    fn close(fd: i32) -> i32;
+    fn read(fd: i32, buf: *mut void, n: usize) -> i64;
+    fn write(fd: i32, buf: *void, n: usize) -> i64;
+    fn fsync(fd: i32) -> i32;
+    fn mkdir(path: *CChar, mode: u32) -> i32;
+    fn unlink(path: *CChar) -> i32;
+    fn rename(from: *CChar, to: *CChar) -> i32;
+    fn printf(format: *CChar, ...) -> i32;
+    fn strerror(e: i32) -> *mut CChar;
+}
+
+const LISTS: StringView<static> = "/var/lib/programs";
+const DOT: u8 = 46;
+
+static mut FROM: [u8; 512] = [0; 512];
+static mut TO: [u8; 512] = [0; 512];
+static mut PIECE: [u8; 65536] = [0; 65536];
+
+/// "DIR/NAME" and `end` into `out`, as a C string: false when it does not fit.
+fn compose(out: SliceMut<u8>, dir: Slice<u8>, name: Slice<u8>, end: StringView) -> bool {
+    var w = TextWriter.create(mut out[..out.length - 1]);
+    w.bytes(dir);
+    w.text("/");
+    w.bytes(name);
+    w.text(end);
+    let n = w.written().length;
+    let whole = w.wanted() == n;
+    out[n] = 0;
+    return whole;
+}
+
+/// The bytes of the C string at `s`, at most 255.
+/// Safety: `s` is a terminated string.
+unsafe fn textOf(s: *u8) -> Slice<static, u8> {
+    var n: usize = 0;
+    while (n < 255 && s.add(n).read() != 0) {
+        n += 1;
+    }
+    return Slice.fromRaw(s, n);
+}
+
+/// The bytes at `at` to `fd`: 0, or the errno.
+/// Safety: `at` holds `n` bytes.
+unsafe fn put(fd: i32, at: *u8, n: usize) -> i32 {
+    var done: usize = 0;
+    while (done < n) {
+        let some = write(fd, at.add(done) as *void, if (n - done > 65536) 65536 else n - done);
+        if (some <= 0) {
+            return if (some == 0) EINVAL else errnoPlace().read();
+        }
+        done += truncate<usize>(some);
+    }
+    return 0;
+}
+
+/// Hands the kernel the list that `text` and the signature `sig` make: 0, or the errno it was refused with. A kernel
+/// from before there were such lists has no use for one: 0.
+/// Safety: `text` holds `n` bytes and `sig` 88.
+@export("signedlist_tell")
+unsafe fn tell(text: *u8, n: usize, sig: *u8) -> i32 {
+    let fd = open("/dev/programs\0".ptr as *CChar, WRITING);
+    if (fd < 0) {
+        return if (errnoPlace().read() == ENOENT) 0 else errnoPlace().read();
+    }
+    var rc = put(fd, text, n);
+    if (rc == 0) {
+        rc = put(fd, sig, 88);
+    }
+    close(fd);
+    return rc;
+}
+
+/// Hands the kernel the list in the file FROM.
+/// Safety: a program is one thread.
+unsafe fn tellFile() -> i32 {
+    let name = borrow FROM[0] as *u8 as *CChar;
+    let from = open(name, READING);
+    if (from < 0) {
+        return errnoPlace().read();
+    }
+    let to = open("/dev/programs\0".ptr as *CChar, WRITING);
+    var rc = if (to < 0) errnoPlace().read() else 0;
+    while (rc == 0) {
+        let n = read(from, borrow mut PIECE[0] as *mut u8 as *mut void, 65536);
+        if (n <= 0) {
+            rc = if (n < 0) errnoPlace().read() else 0;
+            break;
+        }
+        rc = put(to, borrow PIECE[0] as *u8, truncate<usize>(n));
+    }
+    if (to >= 0) {
+        close(to);
+    }
+    close(from);
+    return rc;
+}
+
+/// Hands the kernel each list in `root`/var/lib/programs, and says which it refused, because those programs will not
+/// run.
+/// Safety: `root` is a terminated path, "" for the system's own; a program is one thread.
+@export("signedlists_load")
+unsafe fn load(root: *CChar) {
+    var dir = [0u8; 300];
+    let top = textOf(root as *u8);
+    if (!compose(mut dir[..], top, LISTS.bytes()[1..], "")) {
+        return;
+    }
+    let d = opendir(borrow dir[0] as *u8 as *CChar);
+    if (d.isNull()) {
+        return; // none: a system from before them
+    }
+    loop {
+        let e = readdir(d);
+        if (e.isNull()) {
+            break;
+        }
+        let n = textOf((e as *u8).add(NAME_AT));
+        if (n.length == 0 || n[0] == DOT || !compose(mut FROM[..], textOf(borrow dir[0] as *u8), n, "")) {
+            continue;
+        }
+        let rc = tellFile();
+        if (rc != 0) {
+            printf("programs: the list %s was refused (%s): what it lists does not run here\n\0".ptr as *CChar,
+                borrow FROM[0] as *u8 as *CChar, strerror(rc));
+        }
+    }
+    closedir(d);
+}
+
+/// Keeps the list of the package `name`, in place of the one it had: whether it did.
+/// Safety: `name` is a terminated string with no slash; `text` holds `n` bytes and `sig` 88.
+@export("signedlist_keep")
+unsafe fn keep(name: *CChar, text: *u8, n: usize, sig: *u8) -> bool {
+    let of = textOf(name as *u8);
+    if (!compose(mut FROM[..], LISTS.bytes(), of, ".new") || !compose(mut TO[..], LISTS.bytes(), of, "")) {
+        return false;
+    }
+    mkdir("/var/lib\0".ptr as *CChar, 493); // 0755
+    mkdir("/var/lib/programs\0".ptr as *CChar, 493);
+    let from = borrow FROM[0] as *u8 as *CChar;
+    let fd = open(from, MAKING, 420 as i32); // 0644
+    if (fd < 0) {
+        return false;
+    }
+    var good = put(fd, text, n) == 0 && put(fd, sig, 88) == 0 && fsync(fd) == 0;
+    good = close(fd) == 0 && good;
+    if (!good || rename(from, borrow TO[0] as *u8 as *CChar) != 0) {
+        unlink(from);
+        return false;
+    }
+    return true;
+}
+
+/// Forgets the list of the package `name`.
+/// Safety: as keep.
+@export("signedlist_drop")
+unsafe fn forget(name: *CChar) {
+    if (compose(mut TO[..], LISTS.bytes(), textOf(name as *u8), "")) {
+        unlink(borrow TO[0] as *u8 as *CChar);
+    }
+}
+
+@header("cosmo/sysctl.h")
+extern "C" {
+    fn sysctl_get(name: *CChar, buf: *mut CChar, len: usize) -> i32;
+}
+
+/// Whether only signed programs run here.
+/// Safety: none but the call's.
+unsafe fn strict() -> bool {
+    var text = [0u8; 64];
+    return sysctl_get("kernel.programs\0".ptr as *CChar, borrow mut text[0] as *mut u8 as *mut CChar, 64) > 0 &&
+        text[..6] == "signed".bytes();
+}
+
+/// The package `name` is about to be put in place: its list is kept, the kernel has it, and what will not run is said.
+/// `sig` is null for a package that brings no list.
+/// Safety: as keep.
+@export("signedlist_new")
+unsafe fn arrive(name: *CChar, text: *u8, n: usize, sig: *u8) {
+    if (sig.isNull()) {
+        forget(name);
+        if (strict()) {
+            printf("%s: it brings no signed list of its files: its programs will not run here\n\0".ptr as *CChar, name);
+        }
+        return;
+    }
+    let rc = tell(text, n, sig);
+    if (rc != 0) {
+        printf("%s: the kernel refused the list of its files (%s): its programs will not run here\n\0".ptr as *CChar, name,
+            strerror(rc));
+    }
+    if (!keep(name, text, n, sig) && strict()) {
+        printf("%s: the list of its files could not be kept: its programs will not run after the next start\n\0".ptr as *CChar,
+            name);
+    }
+}
+
+/// The system's own files are about to be brought from one release to another: both lists are kept until
+/// signedlists_moved, since a machine that stops in between starts with some files of each. A list is null where a
+/// release has none.
+/// Safety: each non-null list holds its `n` bytes, the signature the last 88.
+@export("signedlists_move")
+unsafe fn moveSystem(from: *u8, fromN: usize, to: *u8, toN: usize) {
+    if (!from.isNull() && fromN > 88) {
+        keep("cosmoos-before\0".ptr as *CChar, from, fromN - 88, from.add(fromN - 88));
+    }
+    if (!to.isNull() && toN > 88) {
+        arrive("cosmoos\0".ptr as *CChar, to, toN - 88, to.add(toN - 88));
+    } else {
+        forget("cosmoos\0".ptr as *CChar);
+    }
+}
+
+/// Every file is the new release's.
+/// Safety: none but the call's.
+@export("signedlists_moved")
+unsafe fn moved() {
+    forget("cosmoos-before\0".ptr as *CChar);
+}
+
+/// Whether the system in the boot archive `tar` is from before there were signed lists while only signed programs run
+/// here: the loader would not start it. Says so, naming it `what`.
+/// Safety: `tar` holds `n` bytes; `what` is a terminated string.
+@export("signedlists_refuse")
+unsafe fn refuse(tar: *u8, n: usize, what: *CChar) -> bool {
+    if (!strict()) {
+        return false;
+    }
+    var at: usize = 0;
+    while (at < n && n - at >= 512 && tar.add(at).read() != 0) {
+        let h = Slice.fromRaw(tar.add(at), 512);
+        if (h[..9] == "programs\0".bytes()) {
+            return false;
+        }
+        var size: usize = 0;
+        for (c in h[124..135]) {
+            size = size * 8 + (if (c >= '0' && c <= '7') c - '0' else 0) as usize;
+        }
+        at += 512 + (size + 511) / 512 * 512;
+    }
+    printf("cosmo-upgrade: only signed programs run here (cosmo-programs), and %s is from before there was that setting: nothing written\n\0"
+        .ptr as *CChar, what);
+    return true;
+}

@@ -446,7 +446,8 @@ must match the target's real or saved uid, or the caller must hold
   `docs/kernel-services/vfs/design.md`, "Boot composition"),
   `kernel.verified_boot` (`yes <key id>` when the loader verified the
   boot, `no` otherwise; `docs/boot/design.md`, "Verified boot"),
-  `kernel.security_version` (`docs/boot/design.md`, "Older systems"), `kernel.secure_boot` (`on`, `off`, `setup` or `unknown`, as the firmware told the
+  `kernel.security_version` (`docs/boot/design.md`, "Older systems"), `kernel.programs`
+  (`any`, or `signed: N files known, M refused`; `docs/kernel/security/design.md`, "Signed programs"), `kernel.secure_boot` (`on`, `off`, `setup` or `unknown`, as the firmware told the
   loader; the same page, "Secure Boot"), `hw.ncpu`,
   `vm.page_size`, `vm.pages_total`, `vm.pages_free`, `vm.cache_pages`
   and `vm.cache_limit` (the page cache's size and its reclaim limit,

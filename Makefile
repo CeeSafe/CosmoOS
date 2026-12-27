@@ -18,6 +18,7 @@
 #   make test-tpm         the TPM 2.0's driver and /dev/tpm0, with swtpm for the chip
 #   make test-tpm-unlock an encrypted root that the TPM unlocks, and what it must refuse (CI: BUILD=release)
 #   make test-floor   a signed system older than one that ran here is refused (CI: BUILD=release)
+#   make test-programs only signed programs run, once somebody asked for it (CI: BUILD=release)
 #   make test-pci-hotplug roadmap 1.2 B3: PCIe device_del/device_add, idle and under I/O, NVMe, late partition scan
 #   make test-mirror  roadmap 1.2 B3: a two-disk mirrored root, a disk pulled, replaced and resilvered; a spare (CI: BUILD=release)
 #   make test-large   CFS-32: compressible files past the old run bound, read by v1.0.13 (CI: BUILD=release)
@@ -65,7 +66,7 @@ include $(ROOT)/build/cee.mk
 include $(ROOT)/build/toolchain.mk
 include $(ROOT)/build/rules.mk
 
-.PHONY: FORCE all kernel boot modules image vm-images cloud-image test-cloud iso run test test-images test-entropy test-modcycle test-install test-encrypt test-encrypt-b1b4 test-snapshot test-fsck test-pci-hotplug test-tpm test-tpm-unlock test-floor test-mirror test-pkgtx test-be test-large test-fill test-selfhost test-upgrade test-security test-busybox test-net-login test-pkg-net test-display test-sound test-gic test-platforms test-guard test-smp2 test-crash test-crash-cee test-stackprot test-wxn test-chaos test-harness-retry analyze analysis-gate reproducible release release-set compile-commands check-tools check-secrets check-docs cee cee-check dist clean help litmus
+.PHONY: FORCE all kernel boot modules image vm-images cloud-image test-cloud iso run test test-images test-entropy test-modcycle test-install test-encrypt test-encrypt-b1b4 test-snapshot test-fsck test-pci-hotplug test-tpm test-tpm-unlock test-floor test-programs test-mirror test-pkgtx test-be test-large test-fill test-selfhost test-upgrade test-security test-busybox test-net-login test-pkg-net test-display test-sound test-gic test-platforms test-guard test-smp2 test-crash test-crash-cee test-stackprot test-wxn test-chaos test-harness-retry analyze analysis-gate reproducible release release-set compile-commands check-tools check-secrets check-docs cee cee-check dist clean help litmus
 .DEFAULT_GOAL := all
 
 include $(ROOT)/kernel/kernel.mk
@@ -155,9 +156,9 @@ $(ARCHIVE_STAMP): archive-stamp-force
 	$(Q)printf '%s\n' $(filter-out $(PKG_ARCHIVE_ENTRIES),$(BOOT_ARCHIVE_ENTRIES)) > $@.tmp
 	$(Q)if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
-$(BOOT_ARCHIVE): $(ARCHIVE_STAMP) $(USER_ARCHIVE_DEPS) $(MUSL_ARCHIVE_DEPS) $(TCC_ARCHIVE_DEPS) $(DYN_TEST_ELFS) $(BUSYBOX_ARCHIVE_DEPS) $(DROPBEAR_ARCHIVE_DEPS) $(OPENSSH_ARCHIVE_DEPS) $(MBEDTLS_ARCHIVE_DEPS) $(PKG_ELF) $(PKG_INDEX) $(LINUX_TEST_ELFS) $(SECURITY_TEST_ELFS) $(HV_GUEST_BINS) $(MODULE_KOS) $(LOADER_EFI) $(ROOT)/scripts/mkbootarchive.py
+$(BOOT_ARCHIVE): $(ARCHIVE_STAMP) $(USER_ARCHIVE_DEPS) $(MUSL_ARCHIVE_DEPS) $(TCC_ARCHIVE_DEPS) $(DYN_TEST_ELFS) $(BUSYBOX_ARCHIVE_DEPS) $(DROPBEAR_ARCHIVE_DEPS) $(OPENSSH_ARCHIVE_DEPS) $(MBEDTLS_ARCHIVE_DEPS) $(PKG_ELF) $(PKG_INDEX) $(LINUX_TEST_ELFS) $(SECURITY_TEST_ELFS) $(HV_GUEST_BINS) $(MODULE_KOS) $(LOADER_EFI) $(MODSIGN_KEY) $(SIGNING_STAMP) $(ROOT)/boot/protocol/cosmoboot.h $(ROOT)/scripts/mkbootarchive.py $(ROOT)/scripts/modsign.py
 	$(call log,ARCHIVE,$@)
-	$(Q)$(PYTHON) $(ROOT)/scripts/mkbootarchive.py --strip $(OBJCOPY) $@ $(BOOT_ARCHIVE_ENTRIES)
+	$(Q)$(PYTHON) $(ROOT)/scripts/mkbootarchive.py --strip $(OBJCOPY) --list-key $(MODSIGN_KEY) $@ $(BOOT_ARCHIVE_ENTRIES)
 
 # The command line, \cosmo\cmdline (docs/boot/design.md, "The command
 # line"). It is signed with the kernel and the archive, so it is fixed at
@@ -207,7 +208,7 @@ $(ISO_BOOTVOL) &: $(IMAGE) $(ROOT)/scripts/mkiso.py
 	$(Q)$(PYTHON) $(ROOT)/scripts/mkiso.py bootvol $(IMAGE) $(ISO_DIR)/bootvol >/dev/null
 $(ISO_ARCHIVE): $(BOOT_ARCHIVE) $(ISO_BOOTVOL) $(ROOT)/scripts/mkbootarchive.py
 	$(call log,ARCHIVE,$@)
-	$(Q)$(PYTHON) $(ROOT)/scripts/mkbootarchive.py --strip $(OBJCOPY) $@ $(BOOT_ARCHIVE_ENTRIES) \
+	$(Q)$(PYTHON) $(ROOT)/scripts/mkbootarchive.py --strip $(OBJCOPY) --list-key $(MODSIGN_KEY) $@ $(BOOT_ARCHIVE_ENTRIES) \
 		bootvol/esp.img=$(ISO_DIR)/bootvol/esp.img bootvol/sectors=$(ISO_DIR)/bootvol/sectors
 $(ISO_MANIFEST): $(KERNEL_SHIP_ELF) $(ISO_ARCHIVE) $(CMDLINE_FILE) $(MODSIGN_KEY) $(SIGNING_STAMP) $(ROOT)/scripts/mkmanifest.py \
 		$(ROOT)/scripts/modsign.py
@@ -574,6 +575,12 @@ test-floor: $(IMAGE) $(MODSIGN_KEY)
 	$(Q)QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) \
 		$(PYTHON) $(ROOT)/tests/boot/floor_test.py --image $(IMAGE) --key $(MODSIGN_KEY) \
 		--workdir $(OUT)/test-floor --timeout $(BOOT_TIMEOUT)
+
+# Only signed programs run (tests/boot/programs_test.py, docs/boot/testing.md, "Signed programs").
+test-programs: $(IMAGE) $(MODSIGN_KEY)
+	$(Q)QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) \
+		$(PYTHON) $(ROOT)/tests/boot/programs_test.py --image $(IMAGE) --key $(MODSIGN_KEY) \
+		--workdir $(OUT)/test-programs --timeout $(BOOT_TIMEOUT)
 
 # Shell completeness S7's acceptance test (tests/boot/upgrade_test.py,
 # docs/userland/testing.md, "test-upgrade"): the published v1.0.3, fetched

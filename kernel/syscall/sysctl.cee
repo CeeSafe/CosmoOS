@@ -105,6 +105,10 @@ extern "C" {
     fn random_get_bytes(buf: *mut void, len: usize);
 }
 
+extern "C" {
+    fn programs_state(known: *mut u64, refused: *mut u64) -> bool;
+}
+
 /// A value's buffer, and a name's.
 const VALUE: usize = 512;
 const NAME: usize = 64;
@@ -115,7 +119,7 @@ const KERNEL_REBOOT_HALT: u32 = 1;
 const KERNEL_REBOOT_POWER_OFF: u32 = 2;
 
 /// Every name, as sysctl.names lists them and a write looks one up.
-const NAMES: usize = 42;
+const NAMES: usize = 43;
 
 fn nameAt(i: usize) -> StringView => if (i == 0) "kernel.name"
     else if (i == 1) "kernel.version"
@@ -158,7 +162,8 @@ fn nameAt(i: usize) -> StringView => if (i == 0) "kernel.name"
     else if (i == 38) "debug.file_fault_hold"
     else if (i == 39) "debug.anon_fault_hold"
     else if (i == 40) "debug.cwd_hold"
-    else "kernel.security_version";
+    else if (i == 41) "kernel.security_version"
+    else "kernel.programs";
 
 /// Safety: the dispatcher's: `a` is the call's arguments.
 unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
@@ -282,6 +287,22 @@ unsafe fn value(name: Slice<u8>, cname: *CChar, out: *mut u8) -> i32 {
     // The kernel's own (docs/boot/design.md, "Older systems").
     if (isName(name, "kernel.security_version")) {
         return number(out, (borrow g_security_version as *u32).readVolatile() as u64);
+    }
+    // What may run (kernel/security/programs.cee).
+    if (isName(name, "kernel.programs")) {
+        var known: u64 = 0;
+        var refused: u64 = 0;
+        var w = TextWriter.create(SliceMut.fromRaw(out, VALUE));
+        if (!programs_state(borrow mut known as *mut u64, borrow mut refused as *mut u64)) {
+            w.text("any");
+            return wanted(w);
+        }
+        w.text("signed: ");
+        w.decimal(known);
+        w.text(" files known, ");
+        w.decimal(refused);
+        w.text(" refused");
+        return wanted(w);
     }
     if (isName(name, "hw.ncpu")) {
         return number(out, cpu_count() as u64);

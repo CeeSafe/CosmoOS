@@ -717,6 +717,70 @@ What the CPU is asked to enforce, and where it is proved
   processor's speculation still leaves open is in
   [speculation.md](speculation.md).
 
+## 5b. Signed programs
+
+Verified boot ends at the boot archive. What an installed system runs comes from its disk, and
+whoever can write to that, root through a hole in some program or somebody with the disk in their hands,
+could leave a changed program there for good. With `programs=signed` on the kernel's command
+line a file runs only when it is what somebody the kernel trusts has signed
+(`kernel/security/programs.cee`). It is off until the machine's owner asks for it
+([the loader's side](../../boot/design.md), "Signed programs").
+
+**What is known.** A *list* is a text with a `file: PATH MODE SIZE SHA512` line for each file, and
+the 88-byte signature that modules have (`modsig_check`, the kernel's own key ring). The
+system's is the member `programs` of the boot archive, which the build makes
+(`scripts/mkbootarchive.py --list-key`), and every package's manifest is one
+([packages](../../pkg/design.md), "The signed list"). Of each file the kernel keeps the first half of its SHA-512, in one
+hash table. The path is not compared: a signed program is the same program
+wherever it stands. A line `floor: N` is the security version of the system whose files
+these are, and a list below the running kernel's is refused, as that kernel would be.
+
+**Who brings them.** The kernel reads its own system's from the boot archive before init runs.
+The rest come through `/dev/programs` (0200, `PRIV_SYS_ADMIN`): a program writes a list, and the write
+that brings the end of the signature answers for the whole, `-EKEYREJECTED`, `-ENOKEY` or
+`-EINVAL` when it is refused. init writes those that it finds in the installed root's
+`/var/lib/programs`, `pkg` and `cosmo-upgrade` each new one before its files are in place. A list only ever
+adds, so bringing one needs no trust in who does. The bounds are 4 MiB to a list and 2^20 files.
+
+**When a file is looked at.**
+
+| What | Where | What a refusal is |
+|---|---|---|
+| a program, and its dynamic loader | `read_executable_named` (`programs_check`), for the native calls and Linux's | `-EACCES` |
+| a script that is started by its own name | the same: the script itself is looked at, and then its interpreter | `-EACCES` |
+| a file mapped to be run, as every shared library is | `map_file` (`programs_map`) | `-EACCES` |
+
+The log names the file, or says `a library`, and `kernel.programs` counts.
+
+**What was looked at is what runs.** Hashing a file for every start would be slow, and proves
+nothing about the bytes that are mapped a moment later. So the page cache's record of a file
+(`struct pagecache`) counts its changes (`changes`), and says whether the file, as it is, was found
+in a list (`known`). A write, a truncation and a mapping that can write count, and take `known`
+away; the next start looks again. The loader of programs compares the count from before it read the file with the
+one after (`programs_same`). A mapping to run from is made only of a file that is `known` at the moment
+when the mapping is put on the file's list (`programs_link`, under the same lock as a write's
+check), and from then on the file is busy, as a running program's text always was: a
+write is `-ETXTBSY`. A file that somebody can write to through a mapping, a virtual machine's
+included, is busy the other way round and does not start. A mapping that was not made to be run from never becomes
+one: `mprotect` is held to that.
+
+**What it costs.** Off: a test of one flag. On: a file's bytes go through SHA-512 once after each
+change and each time its cache was dropped whole, at some hundreds of megabytes a second.
+
+**What it does not do.**
+
+- Memory that a program fills itself and then runs is not looked at. A JIT compiler does that,
+  and so can a program that is made to. This keeps files out, not an attacker who already runs code from
+  making more of it.
+- What an interpreter *reads* is data to the kernel: `sh FILE`, a Python module. The scripts that
+  start the system are backlog SEC-1.
+- Programs of a container's ordinary image, and what `cc` makes here, are in no list and do not run.
+- A package signed only by a key that was added to `/etc/pkg/keys` installs, and does not run:
+  that file is on the disk that is not trusted. The kernel's keys are those it was built with.
+- An older package's list stays good, as its signature does. Only the system's own has a floor.
+- A disk that answers with other bytes when a page is read again is believed. An encrypted
+  root authenticates its blocks ([the guide](../../guide/encrypted-root.md)).
+
 ## 6. Randomness
 
 Milestone M1 of the [1.0 roadmap](../../roadmap-1.0.md). Until M1 the

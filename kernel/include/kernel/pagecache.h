@@ -36,12 +36,11 @@ struct pagecache {
     unsigned nr_pages;
     unsigned nr_dirty;
     struct mutex lock;
-    /*
-     * The file's mappings (struct vm_file_map, kernel/vmm.h), under
-     * `lock`: what truncate walks to unmap before it frees, and what
-     * write-back walks to lower a written page's PTEs to read-only.
-     */
+    /* The file's mappings (struct vm_file_map, kernel/vmm.h), under `lock`: what truncate walks to unmap before it
+     * frees, and what write-back walks to lower a written page's PTEs to read-only. */
     struct list_node mappings;
+    uint64_t changes;          /* how often its bytes may have changed, under `lock` */
+    bool known;                /* since the last of them, a signed list has it (kernel/security/programs.cee) */
     /*
      * The bound a fault installs below, together with vn->size. Both
      * filesystems trim the cache BEFORE they lower the size, so in that
@@ -107,7 +106,7 @@ unsigned pagecache_drop(struct vnode *vn, bool lost);
  * the cache lock held; a write to a busy file is -ETXTBSY
  * (docs/audit/next-subsystem-elf-shared-text.md). */
 bool pagecache_text_busy(struct vnode *vn);
-
+bool programs_link(struct vnode *vn, bool text, bool writes);   /* a mapping, or a write, begins (security/programs.cee) */
 void pagecache_lock(struct vnode *vn);
 void pagecache_unlock(struct vnode *vn);
 int pagecache_fault_page(struct vnode *vn, uint64_t index, bool dirty, struct page **out);

@@ -1,9 +1,8 @@
 /*
  * loader.h - Internal declarations shared by the CosmoOS UEFI loader.
  *
- * Everything here runs before ExitBootServices unless explicitly noted.
- * The loader is single-threaded and never re-entered; there is no
- * synchronization anywhere in it.
+ * Everything here runs before ExitBootServices unless explicitly noted. The loader is single-threaded and never
+ * re-entered; there is no synchronization anywhere in it.
  */
 
 #ifndef COSMO_BOOT_LOADER_H
@@ -19,9 +18,10 @@
 #define LOADER_VERSION 1u
 
 /* boot_file.cee: \cosmo's file `which`, a COSMO_MANIFEST_* or the manifest itself, or \cosmo.ver, into fresh low memory of the
- * EFI type `kind`, whole, and measured (but the last) into the machine's TPM (docs/boot/design.md, "Measured boot"). */
-enum { BOOT_FILE_MANIFEST = 3u, BOOT_FILE_VERSION = 4u };
+ * EFI type `kind`, whole, and measured (but the last two) into the machine's TPM (docs/boot/design.md, "Measured boot"). */
+enum { BOOT_FILE_MANIFEST = 3u, BOOT_FILE_VERSION = 4u, BOOT_FILE_PROGRAMS = 5u };
 EFI_STATUS read_boot_file(unsigned which, uint32_t kind, bool *fallback, uint8_t **out, size_t *out_size);
+void start_programs(uint8_t **cmdline, size_t *len, const uint8_t *tar, size_t size);   /* programs.cee: signed ones only? */
 void start_floor(uint32_t version);   /* floor.cee: die()s for a system too old for this machine ("Older systems") */
 
 /* Everything the loader allocates stays below this (low memory exists on

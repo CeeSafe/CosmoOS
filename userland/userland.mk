@@ -9,7 +9,7 @@ USER_LD := $(ROOT)/userland/user.ld
 # name := directory
 USER_BIN_PROGRAMS  := sh echo cat ls cp mv rm mkdir mkfifo rmdir pwd true false sleep sync
 USER_SBIN_PROGRAMS := mount umount ps kill dmesg sysctl vmctl vmmtest polltest trunctest locktest hostname svc fsctl cosmo-install cosmo-upgrade cosmo-verify netcfg nft priv ip syslogd \
-	lsblk blkid mkfs.cosmofs cosmo-snap fsck.cosmofs cosmo-pool cosmo-key cosmo-tpm cosmo-done cosmo-grow cosmo-seed cosmo-shrink
+	lsblk blkid mkfs.cosmofs cosmo-snap fsck.cosmofs cosmo-pool cosmo-key cosmo-tpm cosmo-done cosmo-programs cosmo-grow cosmo-seed cosmo-shrink
 
 PROG_DIR_sh     := shell
 PROG_DIR_echo   := coreutils
@@ -61,16 +61,19 @@ PROG_EXTRA_SRCS_cosmo-tpm := userland/lib/tpm2.c userland/lib/argon2.c userland/
 	userland/system/blkdevs.c userland/system/upgrade_fat.c
 PROG_DIR_cosmo-done := system
 PROG_EXTRA_SRCS_cosmo-done := userland/system/espfile.c userland/system/blkdevs.c userland/system/upgrade_fat.c
+PROG_DIR_cosmo-programs := system
+PROG_EXTRA_SRCS_cosmo-programs := userland/system/espfile.c userland/system/blkdevs.c userland/system/upgrade_fat.c
 PROG_DIR_cosmo-install := system
 PROG_EXTRA_SRCS_cosmo-install := userland/system/install_gpt.c userland/system/install_table.c userland/system/install_copy.c \
 	userland/system/install_sha512.c \
 	userland/system/upgrade_fat.c userland/system/blkdevs.c userland/system/upgrade_be.c \
-	userland/lib/argon2.c userland/lib/blake2b.c userland/lib/chacha20.c userland/lib/keyslot.c userland/lib/secret.c
+	userland/lib/argon2.c userland/lib/blake2b.c userland/lib/chacha20.c userland/lib/keyslot.c userland/lib/secret.c \
+	userland/lib/signedlists.c
 PROG_DIR_cosmo-upgrade := system
 PROG_EXTRA_SRCS_cosmo-upgrade := userland/system/upgrade_fat.c userland/system/blkdevs.c userland/system/install_sha512.c \
 	userland/system/upgrade_ed25519.c userland/system/relsig.c userland/lib/fetch.c userland/lib/rootsnap.c \
 	userland/system/upgrade_be.c userland/system/upgrade_parts.c userland/system/espfile.c \
-	userland/system/upgrade_conf.c
+	userland/system/upgrade_conf.c userland/lib/signedlists.c
 # A release file against its signed SHA256SUMS (the upgrading guide).
 PROG_DIR_cosmo-verify := system
 PROG_EXTRA_SRCS_cosmo-verify := userland/system/install_sha512.c userland/system/upgrade_ed25519.c userland/system/relsig.c
@@ -103,13 +106,13 @@ ifeq ($(SELFTEST),1)
 USER_PROGRAMS += $(USER_TEST_PROGRAMS)
 endif
 PROG_DIR_init := init
-PROG_EXTRA_SRCS_init := userland/lib/rootsnap.c
+PROG_EXTRA_SRCS_init := userland/lib/rootsnap.c userland/lib/signedlists.c
 
 # A program is one file, plus whatever PROG_EXTRA_SRCS_<name> lists. A program written in CeeSafe (its
 # userland/<dir>/<name>.cee in scripts/cee-gen.py's PORTS; roadmap 1.3 R2) is the C generated from it; freestanding
 # CeeSafe has no main, so it exports cosmo_program_main and the link names that main. CeeSafe's runtime and the
 # programs' panic hook are in libc.a (libc/libc.mk), for these and for a C program with a CeeSafe part.
-USER_CEE_PROGRAMS := hostname cosmo-tpm cosmo-done cosmo-grow cosmo-seed cosmo-shrink netcfg nft ip sync syslogd vmmtest polltest trunctest \
+USER_CEE_PROGRAMS := hostname cosmo-tpm cosmo-done cosmo-programs cosmo-grow cosmo-seed cosmo-shrink netcfg nft ip sync syslogd vmmtest polltest trunctest \
 	locktest mathtest
 prog_srcs = userland/$(PROG_DIR_$(1))/$(1).c $(PROG_EXTRA_SRCS_$(1))
 prog_ldflags = $(if $(filter $(1),$(USER_CEE_PROGRAMS)),--defsym=main=cosmo_program_main)
