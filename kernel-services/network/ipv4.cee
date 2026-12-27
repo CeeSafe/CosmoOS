@@ -213,6 +213,8 @@ extern "C" {
 
 extern "C" {
     fn netif_loopback_index(net: u32) -> u32;
+    /// tcp.cee: the end of a connection being opened whose SYN has the number `seq`.
+    fn tcp_error_notify(net: u32, local: *netaddr, remote: *netaddr, seq: u32, err: i32) -> bool;
     /// udp.cee: whether a socket is bound to `local`, and connected to nobody else than `remote`.
     fn udp_has_socket(net: u32, local: *netaddr, remote: *netaddr) -> bool;
     /// netinfo.cee: an error as an errno.
@@ -1099,19 +1101,30 @@ unsafe fn outputOn(nif: *mut netif, packet: *mut mbuf, src: u32, dst: u32, proto
 
 // ---- ICMP ----
 
+/// Whether the ICMP message `at` bytes into `m` is an error, or too short to say: no error answers one.
+/// Safety: `m` is a live packet.
+unsafe fn isError(m: *mut mbuf, at: u32) -> bool {
+    var kind = [0u8; 1];
+    if (!m_copydata(m as *mbuf, at, 1, borrow mut kind as *mut [u8; 1] as *mut void)) {
+        return true;
+    }
+    return kind[0] == ICMP_DEST_UNREACH || kind[0] == ICMP_TIME_EXCEEDED || kind[0] == ICMP_PARAM_PROBLEM ||
+        kind[0] == 4 || kind[0] == 5; // the last two: source quench, redirect
+}
+
 /// An error about `orig` back to its sender: the ICMP header (`kind`, `code`), then the original packet from its IP
 /// header on, as much as makes no more than 576 bytes of the error (RFC 1812, 4.3.2.3): a program that asks for its
 /// errors is given its datagram back. `mtu` is the next hop's for a "fragmentation needed" (RFC 1191), else 0. Nothing
-/// for a broadcast, nor past the rate limit. A loopback destination gets one like any other: such a packet came from
-/// this host (input drops one that did not), whose program learns so that nobody listens there.
+/// for a broadcast, a later fragment, or an ICMP error (RFC 1122 §3.2.2), nor past the rate limit. A loopback
+/// destination gets one like any other: such a packet came from this host (input drops one that did not), whose program
+/// learns so that nobody listens there. The error comes from the address the packet was for where that is this host's
+/// own, and else, as from any router, from ours on the way back (RFC 1812, 4.3.2.4).
 /// Safety: `orig` is a packet the caller keeps; `iph` points to its IPv4 header.
 unsafe fn sendError(orig: *mut mbuf, iph: *ipv4_hdr, kind: u8, code: u8, mtu: u32, sent: borrow AtomicU64) {
     let h = Slice.fromRaw(iph as *u8, IPV4_HLEN as usize);
     let dst = word(h, 16);
-    if (dst == BROADCAST) {
-        return;
-    }
-    if (!rateLimitAllow()) {
+    if (dst == BROADCAST || (be16(h, 6) & 0x1fff) != 0 || (h[9] == IPPROTO_ICMP && isError(orig, (h[0] & 0xf) as u32 * 4)) ||
+        !rateLimitAllow()) {
         return;
     }
     var quote = ERROR_MOST - IPV4_HLEN - ICMP_HLEN;
@@ -1141,7 +1154,8 @@ unsafe fn sendError(orig: *mut mbuf, iph: *ipv4_hdr, kind: u8, code: u8, mtu: u3
     }
     putNative16(ic, 2, in_cksum(data as *void, (ICMP_HLEN + quote) as usize));
     count(sent);
-    output(m, dst, word(h, 12), IPPROTO_ICMP, IP_DEFAULT_TTL);
+    let ours = kind == ICMP_DEST_UNREACH && (code == ICMP_UNREACH_PROTO || code == ICMP_UNREACH_PORT);
+    output(m, if (ours) dst else 0, word(h, 12), IPPROTO_ICMP, IP_DEFAULT_TTL);
 }
 
 /// Safety: ip.h's contract, as sendError.
@@ -1232,14 +1246,27 @@ unsafe fn tell(m: *mut mbuf, iph: *ipv4_hdr, f: borrow QuotedFlow, err: i32, wid
     );
 }
 
-/// An error for a flow of this host's: of these only UDP's sockets take any, and one connected takes a
-/// destination-unreachable. TCP keeps its verdict from the segments themselves (RFC 1122 §4.2.3.9; RFC 5927).
+/// An error for a flow of this host's: a UDP socket's, of which one connected takes a destination-unreachable, or a TCP
+/// connection's that is being opened (tcp_error_notify).
 /// Safety: as quotedFlow; `iph` is the message's own header.
 unsafe fn failed(m: *mut mbuf, iph: *ipv4_hdr, kind: u8, code: u8) {
     let f = match (quotedFlow(m)) {
         Some(v) => v,
         null => { return; }
     };
+    if (f.proto == IPPROTO_TCP) {
+        let refusal = truncate<i32>(net_info_errno(false, kind, code));
+        if (refusal != 0 && tcp_error_notify(
+            netIn(m),
+            borrow f.local as *[u32; 5] as *netaddr,
+            borrow f.remote as *[u32; 5] as *netaddr,
+            f.seq,
+            -refusal,
+        )) {
+            count(borrow UNREACH_DELIVERED);
+        }
+        return;
+    }
     if (f.proto != IPPROTO_UDP) {
         return;
     }

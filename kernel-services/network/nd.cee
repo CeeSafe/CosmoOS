@@ -78,6 +78,7 @@ extern "C" {
     fn netns_here() -> u32;
     fn addr6_target(index: u32, target: *in6_addr) -> u32;
     fn addr6_conflict(index: u32, target: *in6_addr);
+    fn icmpv6_send_error(nif: *mut netif, orig: *mut mbuf, kind: u8, code: u8, last: u32);
 }
 
 extern "C" {
@@ -89,6 +90,8 @@ extern "C" {
 const ETH_ALEN: usize = 6;
 const ETH_P_IPV6: u16 = 0x86DD;
 const IPPROTO_ICMPV6: u8 = 58;
+const ICMPV6_DEST_UNREACH: u8 = 1;
+const ICMPV6_UNREACH_ADDRESS: u8 = 3;
 const ICMPV6_NS: u8 = 135;
 const ICMPV6_NA: u8 = 136;
 /// An ND message: type, code, checksum, flags, the target, one link-layer address option of 8 bytes.
@@ -662,10 +665,12 @@ unsafe fn flush(nif: *mut netif) {
     }
 }
 
-/// A retry the pass sends after the lock: the interface, referenced, and the address.
+/// What the pass does after the lock: asks for the address again, or, for a neighbour given up, tells the sender of the
+/// datagram that waited, which is the pass's then. The interface is referenced.
 struct Retry {
     nif: usize;
     ip: [u8; 16];
+    waited: usize; // 0: ask
 }
 
 /// The worker's pass (from arp.cee's work item): retries incomplete entries, expires stale ones.
@@ -673,8 +678,9 @@ struct Retry {
 /// netif_unregister lets it go), so the reference taken here is on a live object.
 @export("nd_age")
 unsafe fn age(now: u64) {
-    var retries = [Retry { nif: 0, ip: [0; 16] }; 32];
+    var retries = [Retry { nif: 0, ip: [0; 16], waited: 0 }; 32];
     var count: usize = 0;
+    var asking: usize = 0; // how many of them ask
     {
         var guard = TABLE.lock();
         let t = guard.data();
@@ -695,8 +701,10 @@ unsafe fn age(now: u64) {
             if (t.entries[i].tries >= ND_MAX_TRIES) {
                 if (t.entries[i].pending != 0) {
                     PENDING_DROPPED.fetchAddWith(1, Ordering.Relaxed); // the give-up path, for symmetry
+                    kobject_get(borrow mut Ptr.toBorrowMut(t.entries[i].nif as *mut netif).obj as *mut kobject); // as below
+                    retries[count] = Retry { nif: t.entries[i].nif, ip: [0; 16], waited: t.entries[i].pending };
+                    count += 1;
                 }
-                freeParked(t.entries[i].pending as *mut mbuf);
                 wipe(mut t.entries[i]);
                 continue;
             }
@@ -707,16 +715,23 @@ unsafe fn age(now: u64) {
             // has not run and its put (step 6) is still to come (invariant N22).
             let nif = t.entries[i].nif as *mut netif;
             kobject_get(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
-            retries[count] = Retry { nif: t.entries[i].nif, ip: t.entries[i].ip };
+            retries[count] = Retry { nif: t.entries[i].nif, ip: t.entries[i].ip, waited: 0 };
             count += 1;
+            asking += 1;
         }
     }
     if (DEBUG_BUILD) {
-        parkRetry(count);
+        parkRetry(asking);
     }
     for (k in 0..count) {
         let nif = retries[k].nif as *mut netif;
-        solicit(nif, borrow retries[k].ip);
+        if (retries[k].waited != 0) {
+            let first = retries[k].waited as *mut mbuf; // from its IPv6 header on
+            icmpv6_send_error(nif, first, ICMPV6_DEST_UNREACH, ICMPV6_UNREACH_ADDRESS, 0);
+            freeParked(first);
+        } else {
+            solicit(nif, borrow retries[k].ip);
+        }
         kobject_put(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
     }
 }

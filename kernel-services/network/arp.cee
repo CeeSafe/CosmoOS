@@ -61,6 +61,7 @@ extern "C" {
         unsolicited: u64;
     }
     struct timer;
+    struct ipv4_hdr;
     struct net_work;
 
     @constant
@@ -79,6 +80,7 @@ extern "C" {
     fn timer_start(t: *mut timer, delayNs: u64);
     fn net_work_init(w: *mut net_work, run: extern "C" fn(*mut void), arg: *mut void);
     fn net_work_queue(w: *mut net_work) -> bool;
+    fn icmp_send_unreach(orig: *mut mbuf, iph: *ipv4_hdr, code: u8);
     fn nd_age(now: u64);
     fn nat_age(now: u64);
     fn fw_age(now: u64);
@@ -104,6 +106,7 @@ extern "C" {
 const ETH_ALEN: usize = 6;
 const ETH_P_IP: u16 = 0x0800;
 const ETH_P_ARP: u16 = 0x0806;
+const ICMP_UNREACH_HOST: u8 = 1;
 const ARP_HW_ETHER: u16 = 1;
 const ARP_OP_REQUEST: u16 = 1;
 const ARP_OP_REPLY: u16 = 2;
@@ -706,10 +709,12 @@ fn parkRetry(count: usize) {
 
 // ---- Ageing ----
 
-/// A retry the pass sends after the lock: the interface, referenced, and the address.
+/// What the pass does after the lock: asks for the address again, or, for a neighbour given up, tells the sender of the
+/// datagram that waited, which is the pass's then. The interface is referenced.
 struct Retry {
     nif: usize;
     ip: u32;
+    waited: usize; // 0: ask
 }
 
 /// The worker's pass: retries incomplete entries, expires stale ones.
@@ -717,8 +722,9 @@ struct Retry {
 /// netif_unregister lets it go), so the reference taken here is on a live object.
 @export("arp_age")
 unsafe fn age(now: u64) {
-    var retries = [Retry { nif: 0, ip: 0 }; 64];
+    var retries = [Retry { nif: 0, ip: 0, waited: 0 }; 64];
     var count: usize = 0;
+    var asking: usize = 0; // how many of them ask
     {
         var guard = TABLE.lock();
         let t = guard.data();
@@ -739,6 +745,10 @@ unsafe fn age(now: u64) {
             if (t.entries[i].tries >= ARP_MAX_TRIES) {
                 if (t.entries[i].pending != 0) {
                     t.pendingDropped = t.pendingDropped.wrappingAdd(1);
+                    kobject_get(borrow mut Ptr.toBorrowMut(t.entries[i].nif as *mut netif).obj as *mut kobject); // as below
+                    retries[count] = Retry { nif: t.entries[i].nif, ip: 0, waited: t.entries[i].pending };
+                    count += 1;
+                    t.entries[i].pending = 0;
                 }
                 t.timeouts = t.timeouts.wrappingAdd(1);
                 clear(mut t.entries[i]);
@@ -753,23 +763,30 @@ unsafe fn age(now: u64) {
             // interface after the lock, and the retry could begin after unregister's barrier (invariant N22).
             let nif = t.entries[i].nif as *mut netif;
             kobject_get(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
-            retries[count] = Retry { nif: t.entries[i].nif, ip: t.entries[i].ip };
+            retries[count] = Retry { nif: t.entries[i].nif, ip: t.entries[i].ip, waited: 0 };
             count += 1;
+            asking += 1;
         }
     }
     if (DEBUG_BUILD) {
-        parkRetry(count);
+        parkRetry(asking);
     }
     for (k in 0..count) {
         let nif = retries[k].nif as *mut netif;
-        REQUESTS_SENT.fetchAddWith(1, Ordering.Relaxed);
-        send(
-            nif,
-            ARP_OP_REQUEST,
-            retries[k].ip,
-            borrow ZERO_MAC as *[u8; 6] as *u8,
-            borrow BROADCAST_MAC as *[u8; 6] as *u8,
-        );
+        if (retries[k].waited != 0) {
+            let first = retries[k].waited as *mut mbuf; // from its IP header on
+            icmp_send_unreach(first, Ptr.toBorrow(first).data as *ipv4_hdr, ICMP_UNREACH_HOST);
+            freeParked(first);
+        } else {
+            REQUESTS_SENT.fetchAddWith(1, Ordering.Relaxed);
+            send(
+                nif,
+                ARP_OP_REQUEST,
+                retries[k].ip,
+                borrow ZERO_MAC as *[u8; 6] as *u8,
+                borrow BROADCAST_MAC as *[u8; 6] as *u8,
+            );
+        }
         kobject_put(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
     }
 }

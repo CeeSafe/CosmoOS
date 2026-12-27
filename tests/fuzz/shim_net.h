@@ -63,6 +63,9 @@ void fz_deliver(struct fz_netif *f, const void *frame, uint32_t len);
 uint64_t fz_now(void);
 void fz_clock_advance(uint64_t ns);
 void fz_run_work(void);
+
+/* What the host sends itself comes back in, IPv4 alone: else it is dropped, as every fuzz target has it. */
+extern bool fz_lo_delivers;
 unsigned fz_timers_pending(void);
 /* Fire the earliest pending timer, moving the clock to it, at most
  * `max_fires` timers one at a time, never past now + `max_ns`; the number

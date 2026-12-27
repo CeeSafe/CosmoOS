@@ -545,10 +545,16 @@ static void fz_netif_release(struct netif *nif)
 
 static const struct netif_ops fz_ops = { .transmit = fz_transmit, .release = fz_netif_release };
 
+bool fz_lo_delivers;
+
 static int lo_transmit(struct netif *nif, struct mbuf *m)
 {
-    (void)nif;
-    m_freem(m);   /* host-to-self traffic: nothing on the far side here */
+    if (!fz_lo_delivers) {
+        m_freem(m);   /* host-to-self traffic: nothing on the far side here */
+        return 0;
+    }
+    m->pkt.rcvif = nif;
+    ipv4_input(nif, m);
     return 0;
 }
 

@@ -326,6 +326,15 @@ bool tcp_pmtu_notify(uint32_t net, const struct netaddr *local, const struct net
     return g_flow_known;
 }
 
+static uint32_t g_ended_seq;
+bool tcp_error_notify(uint32_t net, const struct netaddr *local, const struct netaddr *remote, uint32_t seq, int err);
+bool tcp_error_notify(uint32_t net, const struct netaddr *local, const struct netaddr *remote, uint32_t seq, int err)
+{
+    EXPECT(net == 0);
+    g_told_local = *local, g_told_remote = *remote, g_ended_seq = seq, g_told = err, g_told_n++;
+    return g_flow_known;
+}
+
 static struct net_info g_said;
 static uint32_t g_said_at;
 
@@ -873,6 +882,8 @@ static bool told_of_our_flow(void)
            memcmp(&g_told_local.v6, &g_eth.ip6_ll, 16) == 0 && memcmp(&g_told_remote.v6, &g_peer, 16) == 0;
 }
 
+void icmpv6_send_error(struct netif *nif, struct mbuf *orig, uint8_t kind, uint8_t code, uint32_t last);
+
 static void test_errors(void)
 {
     by_hand();
@@ -889,9 +900,16 @@ static void test_errors(void)
                memcmp(&g_said.from[1], &g_peer, 16) == 0 && g_said_at == (i & 1 ? 64u : 56u));
     }
     EXPECT(COUNTED(icmp_unreach_delivered) == delivered + 9);
-    /* Not TCP's, not a later fragment's (it has no ports), and not about an address that is not ours. */
-    error_in(1, 4, 0, IPPROTO_TCP, 0);
-    EXPECT(g_told_n == 0);
+    /* A connection's that is being opened, by its first segment. */
+    static const struct { uint8_t kind, code; int err; } ends[] = {
+        { 1, 0, -ENETUNREACH }, { 1, 1, -EACCES }, { 1, 3, -EHOSTUNREACH }, { 1, 4, -ECONNREFUSED }, { 3, 0, -EHOSTUNREACH },
+    };
+    for (unsigned i = 0; i < 5; i++) {
+        error_in(ends[i].kind, ends[i].code, 0, IPPROTO_TCP, 0);
+        EXPECT(told_of_our_flow() && g_told == ends[i].err && g_ended_seq == 0x01020304u);
+    }
+    EXPECT(COUNTED(icmp_unreach_delivered) == delivered + 14);
+    /* Not a later fragment's (it has no ports), and not about an address that is not ours. */
     error_in(1, 4, 0, IPPROTO_UDP, 2);
     EXPECT(g_told_n == 0);
     struct in6_addr ours = g_eth.ip6_ll;
@@ -904,6 +922,26 @@ static void test_errors(void)
     icmp_checksum(b, 40, &g_peer, &ours);        /* a quote cut short */
     arrives(&g_eth, &ours, IPPROTO_ICMPV6, b, 40);
     EXPECT(g_told_n == 0);
+
+    /* Of a neighbour that does not answer this host tells itself: from its own address, with a checksum that its own
+     * input takes. Nothing about an error that waited, nor about half a message. */
+    uint8_t lost[48];
+    quote_of(lost, IPPROTO_TCP, 0);
+    for (unsigned i = 0; i < 3; i++) {
+        lost[6] = i < 2 ? IPPROTO_ICMPV6 : IPPROTO_TCP;
+        lost[40] = i < 2 ? 3 : 0x12;
+        struct mbuf *waited = m_getcl();
+        EXPECT(waited != NULL && m_append(waited, lost, i == 1 ? 40 : sizeof(lost)) == 0);
+        g_kept_n = 0;
+        icmpv6_send_error(&g_eth, waited, 1, 3, 0);
+        m_freem(waited);
+        EXPECT(i == 2 || g_kept_n == 0);
+    }
+    EXPECT(g_kept_n == 1 && g_kept[0].which == 2 && g_kept[0].len == 40 + 8 + 48);
+    const uint8_t *said_to_us = g_kept[0].bytes;
+    EXPECT(memcmp(said_to_us + 8, &ours, 16) == 0 && memcmp(said_to_us + 24, &ours, 16) == 0 && said_to_us[40] == 1 &&
+           said_to_us[41] == 3);
+    EXPECT(cksum_fold(cksum_partial(said_to_us + 40, 56, cksum_pseudo6(&ours, &ours, IPPROTO_ICMPV6, 56))) == 0);
 
     /* What no single host sent draws no error (RFC 4443 §2.4), nor does anything once the second's are spent. */
     const uint8_t strange[16] = { 0 };

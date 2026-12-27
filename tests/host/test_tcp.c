@@ -56,8 +56,9 @@
  * Until window scaling, selective acknowledgement and the recovery they
  * allow (2026-12-23) it was 0x3799ad4bcf171c0b: a SYN carries two options
  * more, a connection starts with ten segments, and data beyond a hole is
- * reported and kept in the receive buffer. */
-#define TCP_DIGEST 0x12b12d15393ea768ull
+ * reported and kept in the receive buffer. Until an ICMP error about its
+ * SYN ended an open it was 0x12b12d15393ea768. */
+#define TCP_DIGEST 0x3ea8b8847c6ce105ull
 #define HISTORIES 4u
 #define OPS 1500u
 #define SEED 0xC05F5FA2026B001Cull
@@ -823,6 +824,81 @@ static void test_digest(void)
     EXPECT(g_digest == TCP_DIGEST);
 }
 
+/* An ICMP error of `code` from peer 0 that quotes a segment of the host's from port `sport` to peer 0's port 7000. */
+static void refused_by(uint16_t sport, uint32_t seq, uint8_t code)
+{
+    uint8_t inner[NP_IPV4 + 8], f[NP_ETH + NP_IPV4 + 8 + 68];
+    const uint8_t *ip = g_last_tx + NP_ETH;
+    memcpy(inner, ip, NP_IPV4 + 8);
+    np_put16(inner + NP_IPV4, sport);
+    np_put32(inner + NP_IPV4 + 4, seq);
+    deliver(f, np_frame_icmp4(f, k_mac0, k_peer_mac[0], peer_ip(0), IP0, ICMP_DEST_UNREACH, code, 0, 0, inner, sizeof(inner)));
+}
+
+static struct conn *opening(uint32_t to)
+{
+    struct conn *c = free_conn();
+    struct tcp_pcb *pcb = tcp_pcb_new(COSMO_AF_INET);
+    c->peer_port = 7000;
+    own(c, pcb);
+    pcb->sock = &c->sock;
+    struct netaddr a;
+    memset(&a, 0, sizeof(a));
+    a.family = COSMO_AF_INET;
+    EXPECT(tcp_bind(pcb, &a) == 0);
+    a.port = 7000;
+    a.v4 = to;
+    EXPECT(tcp_connect(pcb, &a) == 0 && tcp_state_of(pcb) == TCP_SYN_SENT);
+    c->host_port = pcb->local.port;
+    return c;
+}
+
+/* A connection being opened ends with what the network says of its SYN, and with nothing it says of another segment;
+ * one that stands ends with neither. A neighbour that nobody is ends it too, once ARP gives up. */
+static void test_unreachable(void)
+{
+    g_rng = SEED;
+    fz_net_init();
+    size_t baseline = fz_allocs_live();
+    setup(0);
+    g_benching = true;   /* the digest is not this test's */
+    uint32_t seq, ack;
+    uint8_t flags;
+    static const struct { uint8_t code; int err; } said[] = {
+        { ICMP_UNREACH_NET, -ENETUNREACH }, { ICMP_UNREACH_HOST, -EHOSTUNREACH }, { ICMP_UNREACH_PORT, -ECONNREFUSED },
+        { 13, -EHOSTUNREACH },   /* a firewall's: prohibited */
+    };
+    for (unsigned i = 0; i < 4; i++) {
+        struct conn *c = opening(peer_ip(0));
+        EXPECT(last_to(0, 7000, &seq, &ack, &flags) && flags == TH_SYN);
+        refused_by(c->host_port, seq + 1, said[i].code);
+        refused_by((uint16_t)(c->host_port + 1), seq, said[i].code);
+        refused_by(c->host_port, seq, 77);   /* no such code */
+        EXPECT(tcp_state_of(c->pcb) == TCP_SYN_SENT && c->pcb->error == 0);
+        refused_by(c->host_port, seq, said[i].code);
+        EXPECT(tcp_state_of(c->pcb) == TCP_CLOSED && c->pcb->error == said[i].err);
+        tcp_close(c->pcb);
+        c->pcb = NULL;
+    }
+    struct conn *c = opening(peer_ip(0));
+    EXPECT(last_to(0, 7000, &seq, &ack, &flags));
+    segment(0, 7000, c->host_port, 1000, seq + 1, TH_SYN | TH_ACK, 65535, NULL, 0, NULL, 0, false);
+    refused_by(c->host_port, seq, ICMP_UNREACH_HOST);
+    EXPECT(tcp_state_of(c->pcb) == TCP_ESTABLISHED && c->pcb->error == 0);
+
+    c = opening(IPV4_ADDR(10, 0, 2, 99));
+    fz_lo_delivers = true;   /* the error comes from this host itself */
+    unsigned waited = 0;
+    for (; waited < 100 && tcp_state_of(c->pcb) == TCP_SYN_SENT; waited++) {
+        fz_clock_advance(100000000ull);
+        fz_run_work();
+    }
+    fz_lo_delivers = false;
+    EXPECT(waited >= 30 && waited <= 41 && c->pcb->error == -EHOSTUNREACH);
+    teardown(baseline);
+    g_benching = false;
+}
+
 /* TCP_BENCH=1: the median of nine runs of 20,000 rounds on one established connection -- an in-order 1,400-byte
  * segment from the peer and the host's read of it; the host's 1,400-byte send and the peer's ACK of it. Through the
  * whole host stack, as the C's was. */
@@ -919,6 +995,7 @@ static void test_guest(void)
 static const struct host_test tests[] = {
     { "tcp digest", test_digest },
     { "tcp to a guest", test_guest },
+    { "tcp unreachable", test_unreachable },
 };
 
 int main(void)
