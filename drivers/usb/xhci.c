@@ -22,6 +22,7 @@
 #include <kernel/irqpoll.h>
 #include <kernel/kmalloc.h>
 #include <kernel/log.h>
+#include <kernel/xhci_ep.h>
 #include <kernel/xhci_handoff.h>
 #include <kernel/module.h>
 #include <kernel/mutex.h>
@@ -73,6 +74,7 @@ struct xhci_ep {
     struct xhci_ring *ring;        /* NULL: not configured */
     unsigned mps;
     bool halted;
+    bool isoc;                     /* a packet's time passes whether it moved or not: errors don't halt it */
 };
 
 /* udev->hcd_priv */
@@ -419,6 +421,8 @@ static void unmap_segments(struct xhci *x, const struct xhci_seg *segs, unsigned
         dma_unmap(&x->pdev->dev, segs[i].dma, segs[i].len, dir);
 }
 
+static inline bool trb_moves(unsigned type) { return type == TRB_NORMAL || type == TRB_DATA || type == TRB_ISOCH; }
+
 /* Unmap a completed TD's data TRBs by reading them back: the TRB holds
  * the address and length the controller was given, so nothing else has
  * to remember them. x->lock held. */
@@ -430,7 +434,7 @@ static void td_unmap(struct xhci *x, struct xhci_ring *r, const struct xhci_td *
     for (unsigned n = 0; n < td->count; n++, i = ring_next(i)) {
         const struct xhci_trb *t = &r->trbs[i];
         unsigned type = TRB_TYPE_OF(t->control);
-        if (type == TRB_NORMAL || type == TRB_DATA)
+        if (trb_moves(type))
             dma_unmap(&x->pdev->dev, t->ptr, t->status & 0x1ffffu, td->dir);
     }
 }
@@ -443,7 +447,7 @@ static uint32_t td_bytes_before(const struct xhci_ring *r, const struct xhci_td 
     for (unsigned n = 0; n < td->count && i != idx; n++, i = ring_next(i)) {
         const struct xhci_trb *t = &r->trbs[i];
         unsigned type = TRB_TYPE_OF(t->control);
-        if (type == TRB_NORMAL || type == TRB_DATA)
+        if (trb_moves(type))
             sum += t->status & 0x1ffffu;
     }
     return sum;
@@ -565,7 +569,8 @@ static int xhci_submit(struct usb_hcd *hcd, struct usb_request *r)
         for (unsigned i = 0; i < nsegs; i++) {
             remaining -= segs[i].len;
             bool last_seg = i + 1 == nsegs;
-            uint32_t ctl = TRB_TYPE(TRB_NORMAL) | TRB_ISP | (last_seg ? TRB_IOC : TRB_CH);
+            uint32_t ctl = (i == 0 && ep->isoc ? TRB_TYPE(TRB_ISOCH) | TRB_SIA : TRB_TYPE(TRB_NORMAL)) | TRB_ISP |
+                           (last_seg ? TRB_IOC | (r->quiet ? TRB_BEI : 0) : TRB_CH);
             unsigned idx = ring_put(ring, segs[i].dma, segs[i].len | td_size(remaining, ep->mps, last_seg), ctl,
                                     i == 0, i == 0 ? &first_cycle : NULL);
             if (i == 0)
@@ -602,7 +607,9 @@ static int xhci_submit(struct usb_hcd *hcd, struct usb_request *r)
  * after a short packet too, §4.10.1.1) or on the first error. Runs from
  * the interrupt handler; the completion callback runs after the lock is
  * dropped, because a callback may submit. Returns the request to
- * complete, or NULL.
+ * complete, or NULL. An isochronous endpoint whose time passed says so
+ * once for several TDs (§4.10.3.2): the older ones come back first, each
+ * with *status_out = -EXDEV, and the caller asks again.
  */
 static struct usb_request *handle_transfer_event(struct xhci *x, const struct xhci_trb *ev, int *status_out)
 {
@@ -626,6 +633,15 @@ static struct usb_request *handle_transfer_event(struct xhci *x, const struct xh
         return NULL;   /* the cancel kept it: it never comes back (U14) */
     if (cc == CC_STOPPED || cc == CC_STOPPED_LEN_INV || cc == CC_STOPPED_SHORT)
         return NULL;   /* Stop Endpoint's report; the cancel path completes the request */
+    struct usb_request *oldest = d->ep[dci].isoc ? ring->req[ring->deq] : NULL;
+    if (oldest != NULL && oldest != r && !((struct xhci_td *)oldest->hcd_priv)->quarantined) {
+        td_unmap(x, ring, oldest->hcd_priv);
+        td_retire(ring, oldest->hcd_priv);
+        oldest->hcd_priv = NULL;
+        oldest->actual = 0;
+        *status_out = -EXDEV;
+        return oldest;
+    }
     struct xhci_td *td = r->hcd_priv;
     const struct xhci_trb *t = &ring->trbs[idx];
     unsigned type = TRB_TYPE_OF(t->control);
@@ -633,7 +649,7 @@ static struct usb_request *handle_transfer_event(struct xhci *x, const struct xh
     /* A TRB that moved all its bytes generates no event unless it is
      * the last (IOC); only a short packet or an error says where the
      * transfer stopped. So the count is `total` unless an event cut it. */
-    if ((type == TRB_NORMAL || type == TRB_DATA) && (cc == CC_SHORT_PACKET || status != 0) && !td->cut) {
+    if (trb_moves(type) && (cc == CC_SHORT_PACKET || status != 0) && !td->cut) {
         uint32_t len = t->status & 0x1ffffu;
         td->moved = td_bytes_before(ring, td, idx) + (len > residual ? len - residual : 0);
         td->cut = true;
@@ -643,7 +659,7 @@ static struct usb_request *handle_transfer_event(struct xhci *x, const struct xh
     r->actual = td->cut ? td->moved : td->total;
     if (status != 0) {
         x->errors++;
-        if (cc == CC_STALL || cc == CC_USB_TRANSACTION || cc == CC_BABBLE)
+        if (!d->ep[dci].isoc && (cc == CC_STALL || cc == CC_USB_TRANSACTION || cc == CC_BABBLE))
             d->ep[dci].halted = true;
         if (cc != CC_STALL && x->errors <= 8)
             kwarn("xhci%u: %s ep 0x%02x: completion code %u", x->hcd.index, udev->dev.name, r->ep, cc);
@@ -978,34 +994,6 @@ static int xhci_update_ep0(struct usb_hcd *hcd, struct usb_device *udev, unsigne
     return rc;
 }
 
-/* An endpoint context's type field, or 0 for one that gets no context. */
-static unsigned ep_type_of(const struct usb_endpoint_descriptor *e)
-{
-    bool in = (e->bEndpointAddress & USB_EP_DIR_IN) != 0;
-    switch (USB_EP_XFER(e->bmAttributes)) {
-    case USB_EP_BULK:      return in ? EP_TYPE_BULK_IN : EP_TYPE_BULK_OUT;
-    case USB_EP_INTERRUPT: return in ? EP_TYPE_INT_IN : EP_TYPE_INT_OUT;
-    default:               return 0;   /* isochronous: recorded in the descriptor, not driven */
-    }
-}
-
-/* The Interval field (§6.2.3.6): 125 us * 2^interval. */
-static uint32_t ep_interval_of(enum usb_speed speed, const struct usb_endpoint_descriptor *e)
-{
-    if (USB_EP_XFER(e->bmAttributes) != USB_EP_INTERRUPT)
-        return 0;
-    unsigned b = e->bInterval ? e->bInterval : 1;
-    if (speed == USB_SPEED_HIGH || speed == USB_SPEED_SUPER) {
-        unsigned i = b - 1;
-        return i > 15 ? 15 : i;   /* bInterval is already the exponent + 1 */
-    }
-    /* Full/low speed: bInterval in frames (1 ms); the smallest 2^n frames >= it. */
-    unsigned i = 3;   /* 2^3 * 125 us = 1 ms */
-    while (i < 10 && (1u << (i - 3)) < b)
-        i++;
-    return i;
-}
-
 static int xhci_configure(struct usb_hcd *hcd, struct usb_device *udev)
 {
     struct xhci *x = hcd_to_xhci(hcd);
@@ -1021,24 +1009,26 @@ static int xhci_configure(struct usb_hcd *hcd, struct usb_device *udev)
         const struct usb_interface *intf = &udev->intf[i];
         for (unsigned k = 0; k < intf->nr_ep; k++) {
             const struct usb_endpoint_descriptor *e = &intf->ep[k].desc;
-            unsigned type = ep_type_of(e);
             unsigned dci = xhci_dci(e->bEndpointAddress);
-            if (type == 0 || dci > XHCI_MAX_DCI || d->ep[dci].ring != NULL)
+            uint32_t dw[5];
+            unsigned mps = xhci_endpoint_context(udev->speed, e, dw);   /* xhci_ep.cee */
+            if (mps == 0 || dci > XHCI_MAX_DCI || d->ep[dci].ring != NULL)
                 continue;
             d->ep[dci].ring = ring_alloc(x);
             if (d->ep[dci].ring == NULL) {
                 rc = -ENOMEM;
                 break;
             }
-            d->ep[dci].mps = e->wMaxPacketSize & 0x7ffu;
+            d->ep[dci].mps = mps;
+            d->ep[dci].isoc = USB_EP_XFER(e->bmAttributes) == USB_EP_ISOC;
             struct xhci_ep_ctx *ec = in_ctx(x, d, dci);
             memset(ec, 0, x->csz);
-            ec->dw[0] = EP_INTERVAL(ep_interval_of(udev->speed, e));
-            ec->dw[1] = EP_TYPE(type) | EP_MPS(d->ep[dci].mps) | EP_CERR(3);
+            ec->dw[0] = dw[0];
+            ec->dw[1] = dw[1];
             uint64_t deq = d->ep[dci].ring->dma | EP_DCS;
             ec->dw[2] = (uint32_t)deq;
             ec->dw[3] = (uint32_t)(deq >> 32);
-            ec->dw[4] = EP_AVG_TRB_LEN(type == EP_TYPE_INT_IN || type == EP_TYPE_INT_OUT ? 1024 : 3072);
+            ec->dw[4] = dw[4];
             icc->add |= 1u << dci;
             if (dci > max_dci)
                 max_dci = dci;
@@ -1351,8 +1341,14 @@ static unsigned xhci_events(struct irq_poll *ip, unsigned budget)
             break;
         }
         spin_unlock_irqrestore(&x->lock, s);
-        if (done != NULL)
+        while (done != NULL) {
             usb_request_complete(done, status, done->actual);   /* interrupt or irqpoll worker; may submit */
+            if (status != -EXDEV)
+                break;
+            s = spin_lock_irqsave(&x->lock);
+            done = handle_transfer_event(x, &e, &status);
+            spin_unlock_irqrestore(&x->lock, s);
+        }
     }
     if (wake_ports)
         waitqueue_wake_all(&x->wq);

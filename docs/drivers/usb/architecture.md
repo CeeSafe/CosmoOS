@@ -2,12 +2,12 @@
 
 The subsystem `docs/audit/next-subsystem-usb.md` named: an xHCI host
 controller driver, root-hub enumeration and class drivers, later joined
-by keyboards and mice, external hubs and network adapters. Constitution sections 25 (drivers
+by keyboards and mice, external hubs, network adapters and speakers. Constitution sections 25 (drivers
 never touch bus layout themselves), 26 (DMA through the API), 28 (the
 block layer knows no driver), 21 (no mechanism without a measured need)
 and 60 (no UHCI, OHCI or EHCI driver). Spec: xHCI 1.2; USB mass storage
 bulk-only transport; HID boot protocol; CDC 1.2 and its Ethernet Control
-Model.
+Model; the Audio Device Class 1.0 and 2.0.
 
 ## Where it sits
 
@@ -16,25 +16,27 @@ Model.
         │ blk_register       │ tty_input            │ usb_hub_port_connected
    usb_storage.c          usb_hid.cee           usb_hub.c        class drivers
                           usb_ether.cee: a struct netif (eth0)
+                          usb_audio.cee: a card of /dev/dsp
         │  usb_control_msg, usb_bulk_msg, usb_submit, usb_cancel, usb_dma_dev
    usb.c, usb_config.cee, the "usb" bus, struct usb_device, enumeration,
    usb_desc.cee           choosing and parsing a configuration (CeeSafe),
         │                 class-driver binding
         │  struct usb_hcd_ops (internal to the xhci module)
-   xhci.c                 rings, contexts, commands, event ring, ports,
+   xhci.c, xhci_ep.cee    rings, contexts, commands, event ring, ports,
         │                 worker thread xhci/<n>
    drivers/pci   BAR0, MSI-X/MSI     kernel/device/dma.c   rings, contexts,
                                      transfer buffers (the controller's device)
 ```
 
-Five modules, built from `build/module.mk` and loaded in this order
+Six modules, built from `build/module.mk` and loaded in this order
 from the boot archive, after `e1000e`:
 
 | Module | Sources | Depends on |
 |---|---|---|
-| `xhci` (`modules/xhci.ko`) | `drivers/usb/usb.c`, `usb_config.cee`, `usb_desc.cee`, `xhci.c` | nothing |
+| `xhci` (`modules/xhci.ko`) | `drivers/usb/usb.c`, `usb_config.cee`, `usb_desc.cee`, `xhci.c`, `xhci_ep.cee`, `xhci_handoff.cee` | nothing |
 | `usb_storage` | `drivers/usb/usb_storage.c` | `xhci` |
 | `usb_hub` | `drivers/usb/usb_hub.c` | `xhci` |
+| `usb_audio` | `drivers/usb/usb_audio.cee` | `xhci` |
 | `usb_ether` | `drivers/usb/usb_ether.cee` | `xhci` |
 | `usb_hid` | `drivers/usb/usb_hid.cee` | `xhci` |
 
@@ -50,8 +52,8 @@ types (`QEMU_USB`), and a `usb-kbd`, optionally behind a `usb-hub`
 
 Carry the first bus whose devices arrive after boot, have a parent that
 is itself a device, and leave with I/O in flight; and drive the devices
-on it that the system uses: a disk, a keyboard, a mouse, hubs
-and network adapters.
+on it that the system uses: a disk, a keyboard, a mouse, hubs,
+network adapters and speakers.
 
 ## Responsibilities
 
@@ -76,14 +78,15 @@ and network adapters.
   `tty_console()` or `/dev/input`; mice, by their report descriptors, feeding
   `/dev/input`; hubs, whose worker (`usb-hub`) reports port changes
   through `usb_hub_port_connected` and `usb_hub_port_disconnected`;
-  network adapters of the standard class as a `struct netif`.
+  network adapters of the standard class as a `struct netif`; speakers and
+  headsets of the standard class as a card of `/dev/dsp`.
 - Freeing controller and slot DMA only after the controller
   acknowledges the stop or halt (U12, U13, U14).
 
 ## Non-responsibilities
 
 - UHCI, OHCI and EHCI functions: refused `-ENODEV` in probe.
-- Isochronous transfers, more of a HID report descriptor than a mouse, more than one
+- Isochronous transfers to the host, more of a HID report descriptor than a mouse, more than one
   setting of an interface or more than one configuration of a device in
   use, more than one class driver per device.
 - Hub port power switching, over-current recovery, suspend, link power

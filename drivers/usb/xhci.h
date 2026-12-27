@@ -99,6 +99,8 @@ struct xhci_trb {
 #define TRB_IOC          (1u << 5)   /* interrupt on completion */
 #define TRB_IDT          (1u << 6)   /* immediate data (setup stage) */
 #define TRB_BSR          (1u << 9)   /* address device: block SET_ADDRESS */
+#define TRB_BEI          (1u << 9)   /* a transfer: its event interrupts nobody by itself */
+#define TRB_SIA          (1u << 31)  /* isochronous: as soon as the ones before it are done */
 #define TRB_TYPE(t)      ((uint32_t)(t) << 10)
 #define TRB_TYPE_OF(c)   (((c) >> 10) & 0x3fu)
 #define TRB_DIR_IN       (1u << 16)  /* data/status stage direction */
@@ -113,6 +115,7 @@ struct xhci_trb {
 #define TRB_SETUP            2
 #define TRB_DATA             3
 #define TRB_STATUS           4
+#define TRB_ISOCH            5
 #define TRB_LINK             6
 #define TRB_NOOP             8
 #define TRB_CMD_ENABLE_SLOT  9
@@ -178,17 +181,10 @@ struct xhci_ep_ctx {
 #define EP_STATE_HALTED      2
 #define EP_STATE_STOPPED     3
 #define EP_STATE_ERROR       4
-#define EP_INTERVAL(i)       ((uint32_t)(i) << 16)         /* dword 0 */
 #define EP_CERR(n)           ((uint32_t)(n) << 1)          /* dword 1 */
 #define EP_TYPE(t)           ((uint32_t)(t) << 3)
 #define EP_MPS(m)            ((uint32_t)(m) << 16)
-#define EP_TYPE_ISOC_OUT     1
-#define EP_TYPE_BULK_OUT     2
-#define EP_TYPE_INT_OUT      3
 #define EP_TYPE_CONTROL      4
-#define EP_TYPE_ISOC_IN      5
-#define EP_TYPE_BULK_IN      6
-#define EP_TYPE_INT_IN       7
 #define EP_DCS               (1ull << 0)                    /* dequeue pointer cycle state */
 #define EP_AVG_TRB_LEN(n)    ((uint32_t)(n))                /* dword 4 */
 

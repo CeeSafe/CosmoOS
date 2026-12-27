@@ -55,8 +55,12 @@ The request names the device, the endpoint (`ep`, a
 (physically contiguous segments), and `done`, which runs in interrupt
 context and must not block. The HCD owns the request until `done`;
 `status` is 0, `-EPIPE` (stall: the endpoint is halted), `-EOVERFLOW`,
-`-EIO`, `-ETIMEDOUT`/`-ECANCELED` (cancelled) or `-ENODEV` (the device
-is gone). Refusals (`-ENODEV`, `-EINVAL`, `-ENOSPC`) mean `done` will
+`-EIO`, `-ETIMEDOUT`/`-ECANCELED` (cancelled), `-ENODEV` (the device
+is gone) or, on an isochronous endpoint, `-EXDEV` (the packet's time had
+passed). There a request is one packet, and the packets go out one each
+interval in the order they were submitted. A `quiet` request raises no
+interrupt of its own and comes back with a later one's: at least the last of
+every few must not be. Refusals (`-ENODEV`, `-EINVAL`, `-ENOSPC`) mean `done` will
 not run.
 
 **`int usb_cancel(struct usb_request *, int status)`** — thread context:
@@ -72,7 +76,7 @@ Descriptors: `udev->desc` (device), `udev->config`, `udev->intf[i]` with
 `.desc` and `.ep[k].desc` for alternate setting 0 of every interface,
 `udev->raw_config`/`raw_len` for the bytes as read. Limits:
 `USB_MAX_INTERFACES` 4, `USB_MAX_ENDPOINTS` 8 per interface,
-`USB_CONFIG_MAX` 512.
+`USB_CONFIG_MAX` 2048.
 
 **`int usb_hub_port_connected(struct usb_device *hub, unsigned port, enum usb_speed speed, struct usb_device **out)`,
 `void usb_hub_port_disconnected(struct usb_device *child)`** — what
@@ -119,6 +123,9 @@ count devices enumerated and `usb_device` releases run, for the tests.
 [ INFO] usb_ether: usb0-4 is eth0, MAC 40:54:00:c0:5f:09, 64-byte packets
 [ INFO] usb_ether: eth0: link up
 [ INFO] usb_ether: eth0 removed
+[ INFO] usb_audio: usb0-5: 2 channel(s) of 16 bits, 1000 packets a second
+[ INFO] usb_audio: usb0-5: /dev/dsp plays here
+[ INFO] usb_audio: usb0-5 removed
 [ERROR] usb: usb0-1: <enumeration step>: <errno>
 [ERROR] xhci0: command type T did not complete in 1000 ms; the controller is dead
 ```

@@ -28,9 +28,10 @@ extern "C" {
     }
     public struct usb_device {
         dev: device;
+        speed: u32;
         intf: [usb_interface; 4];
         nr_intf: u32;
-        raw_config: [u8; 512];
+        raw_config: [u8; 2048];
         raw_len: u32;
         drvdata: *mut void;
     }
@@ -39,6 +40,7 @@ extern "C" {
         ep: u8;
         buf: *mut void;
         len: u32;
+        quiet: bool; // no interrupt for this one: it comes back with a later one's
         actual: u32;
         status: i32;
         done: extern "C" fn(*mut usb_request);
@@ -85,6 +87,9 @@ public const USB_ID_END_FLAGS: u32 = 0xffffffff;
 /// Endpoint descriptors (USB 2.0 9.6.6): the direction in the address, the kind in the attributes, and the packet size.
 public const USB_EP_IN: u8 = 0x80;
 public const USB_EP_KIND: u8 = 0x03;
+/// enum usb_speed's; super speed is above it, full and low below.
+public const USB_SPEED_HIGH: u32 = 3;
+public const USB_EP_ISOC: u8 = 1;
 public const USB_EP_BULK: u8 = 2;
 public const USB_EP_INTERRUPT: u8 = 3;
 public const USB_EP_PACKET: u16 = 0x07ff;
@@ -92,6 +97,7 @@ public const USB_EP_PACKET: u16 = 0x07ff;
 public const USB_IN: u8 = 0x80;
 public const USB_CLASS_REQUEST: u8 = 0x20;
 public const USB_TO_INTERFACE: u8 = 0x01;
+public const USB_TO_ENDPOINT: u8 = 0x02;
 public const USB_GET_DESCRIPTOR: u8 = 6;
 public const USB_SET_INTERFACE: u8 = 11;
 public const USB_DT_STRING: u16 = 3;

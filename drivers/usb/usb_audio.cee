@@ -1,0 +1,904 @@
+// usb_audio.cee - USB speakers and headsets that speak the class protocol, module `usb_audio` (scripts/cee-gen.py's
+// MODULES; docs/drivers/usb/design.md, "Speakers and headsets"), in CeeSafe.
+//
+// A function of the USB Audio Class, 1.0 or 2.0: a control interface, whose units say where the sound goes, and a
+// streaming interface whose later settings take samples on one isochronous pipe, a packet every so often. The device is
+// a card of /dev/dsp (kernel-services/audio/dsp.cee), used from the moment it is plugged in until it goes.
+//
+// What it does, and no more:
+//   - plays plain samples of 16 to 32 bits, on any number of channels: the first two carry the sound;
+//   - keeps LEAD ms of packets with the controller. They start silent, so that dsp.cee's ring goes by as fast as it is
+//     heard and never faster;
+//   - follows a device that has a clock of its own and says, on a pipe of the other direction, how fast it is;
+//   - unmutes the device, and turns it up to the middle of its range where it starts at the bottom.
+//   Not here: microphones, the device's own volume, the class's version 3, and settings of the streaming interface other
+//   than the first that takes samples.
+//
+// A request is the controller's from usb_submit until its `done` has run. `Shared` says which are, under the device's
+// lock, and nothing is submitted once dsp.cee has stopped the card. It calls `run` and `place` with its own lock held,
+// which is taken before this one: dsp_moved is therefore called without it.
+
+@header("kernel/thread.h")
+extern "C" {
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+}
+
+@header("kernel/dsp_types.h")
+extern "C" {
+    @effects(sleep)
+    fn dsp_register(
+        arg: *mut void, ring: *mut u8, bytes: u32, step: u32, rates: u32, lag: u32, plugged: bool,
+        prepare: extern "C" fn(*mut void, u32) -> i32, run: @effects() extern "C" fn(*mut void, bool),
+        place: @effects() extern "C" fn(*mut void) -> u32,
+    ) -> i32;
+    @effects(sleep)
+    fn dsp_unregister(arg: *mut void);
+    @effects()
+    fn dsp_moved();
+}
+
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const ECANCELED: i32 = 125;
+
+// ---- The class's numbers (UAC 1.0 and 2.0, both appendix A) ----
+
+const CLASS_AUDIO: u8 = 0x01;
+const SUBCLASS_CONTROL: u8 = 0x01;
+const SUBCLASS_STREAMING: u8 = 0x02;
+const VERSION_2: u8 = 0x20; // the interfaces' protocol; 0 for 1.0
+const DT_INTERFACE: u8 = 0x04;
+const DT_CS_INTERFACE: u8 = 0x24;
+const DT_CS_ENDPOINT: u8 = 0x25;
+// The control interface's descriptors.
+const INPUT_TERMINAL: u8 = 0x02;
+const FEATURE_UNIT: u8 = 0x06;
+const CLOCK_SOURCE: u8 = 0x0a;
+const CLOCK_SELECTOR: u8 = 0x0b;
+const CLOCK_MULTIPLIER: u8 = 0x0c;
+// A streaming interface's.
+const AS_GENERAL: u8 = 0x01;
+const AS_FORMAT: u8 = 0x02;
+const FORMAT_PCM: u32 = 1; // wFormatTag, and in 2.0 the same bit of bmFormats
+// Requests.
+const SET_CUR: u8 = 0x01;
+const GET_CUR: u8 = 0x81;
+const GET_MIN: u8 = 0x82;
+const GET_MAX: u8 = 0x83;
+const RANGE: u8 = 0x02;
+const FREQUENCY: u16 = 0x0100; // an endpoint's sampling frequency, and in 2.0 a clock's; a selector's choice too
+const MUTE: u16 = 0x0100;
+const VOLUME: u16 = 0x0200;
+
+/// dsp.cee's RATES: bit n of a card's `rates`.
+const RATES: [u32; 11] = [8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000];
+const FRAME: u32 = 4; // of the ring: two channels of 16 bits
+const RING: u32 = 65536;
+const STEP: u32 = 4096;
+const LEAD: u32 = 32;      // ms of packets with the controller
+const PACKETS: usize = 240; // the most: its ring has room for 254
+const PARTS: u32 = 8;      // so many interrupts to a LEAD
+const FEEDBACK: u32 = 4; // bytes
+
+// ---- The function's descriptors ----
+
+/// What a device says of its sound's way in: the setting that the core chose, and its pipes.
+struct Function {
+    v2: bool;
+    control: u8;   // the two interfaces' numbers
+    stream: u8;
+    setting: u8;
+    terminal: u8;  // the unit its samples enter
+    channels: u32;
+    bytes: u32;    // a sample's
+    pcm: bool;
+    rates: u32;    // 1.0: those it names. Bit n: RATES[n]
+    several: bool; // it names more than one rate, or a range
+    setsRate: bool; // 1.0: the pipe takes the rate
+    out: u8;       // the pipe's address,
+    packet: u32;   // its largest packet,
+    exponent: u32; // and how often: every 2^n frames, or microframes at high speed
+    back: u8;      // the pipe on which the device says how fast it is, 0 for none,
+    backPacket: u32; // and its largest packet: 3 bytes or 4
+}
+
+fn le16(d: Slice<u8>, at: usize) -> u32 => d[at] as u32 | (d[at + 1] as u32) << 8;
+
+fn le24(d: Slice<u8>, at: usize) -> u32 => le16(d, at) | (d[at + 2] as u32) << 16;
+
+fn le32(d: Slice<u8>, at: usize) -> u32 => le16(d, at) | le16(d, at + 2) << 16;
+
+/// The rates from `low` to `high`, every `by` from the first on where that is not 0.
+fn ratesIn(low: u32, high: u32, by: u32) -> u32 {
+    var is: u32 = 0;
+    for (i in 0..11u32) {
+        let r = RATES[i as usize];
+        if (r >= low && r <= high && (by <= 1 || (r - low) % by == 0)) {
+            is |= 1u32 << i;
+        }
+    }
+    return is;
+}
+
+/// The rates that a 1.0 format descriptor names.
+fn ratesNamed(d: Slice<u8>) -> u32 {
+    let n = d[7] as usize;
+    if (n == 0) {
+        return if (d.length >= 14) ratesIn(le24(d, 8), le24(d, 11), 0) else 0;
+    }
+    var is: u32 = 0;
+    for (i in 0..n) {
+        let at = 8 + 3 * i;
+        if (at + 3 <= d.length) {
+            is |= ratesIn(le24(d, at), le24(d, at), 0);
+        }
+    }
+    return is;
+}
+
+/// The next descriptor of `p` from `at` on, whole, or an empty one at the end. The core has walked these bytes once
+/// already (usb_desc.cee) and refused any that do not walk; this checks again.
+fn descriptor(p: Slice<u8>, at: usize) -> Slice<u8> {
+    if (at + 2 > p.length || p[at] < 2 || at + p[at] as usize > p.length) {
+        return p[0..0];
+    }
+    return p[at..at + p[at] as usize];
+}
+
+/// What the class's descriptors after setting `f.setting` of interface `f.stream` say.
+fn formatOf(p: Slice<u8>, f: borrow mut Function) {
+    var at: usize = 0;
+    var here = false;
+    loop {
+        let d = descriptor(p, at);
+        if (d.length == 0) {
+            return;
+        }
+        at += d.length;
+        if (d[1] == DT_INTERFACE && d.length >= 9) {
+            here = d[2] == f.stream && d[3] == f.setting;
+        }
+        if (!here) {
+            continue;
+        }
+        if (d[1] == DT_CS_INTERFACE && d.length >= 4 && d[2] == AS_GENERAL) {
+            f.terminal = d[3];
+            if (f.v2 && d.length >= 11) {
+                f.pcm = d[5] == 1 && (le32(d, 6) & 1) != 0;
+                f.channels = d[10] as u32;
+            } else if (!f.v2 && d.length >= 7) {
+                f.pcm = le16(d, 5) == FORMAT_PCM;
+            }
+        } else if (d[1] == DT_CS_INTERFACE && d.length >= 6 && d[2] == AS_FORMAT && d[3] == 1) {
+            if (f.v2) {
+                f.bytes = d[4] as u32;
+            } else if (d.length >= 8) {
+                f.channels = d[4] as u32;
+                f.bytes = d[5] as u32;
+                f.rates = ratesNamed(d);
+                f.several = d[7] != 1;
+            }
+        } else if (d[1] == DT_CS_ENDPOINT && d.length >= 4 && d[2] == 1 && !f.v2) {
+            f.setsRate = (d[3] & 1) != 0;
+        }
+    }
+}
+
+/// The control interface's descriptor of kind `kind` that has the number `id`, or, for a unit, that takes its sound from
+/// unit `source`; empty when there is none.
+fn unitOf(p: Slice<u8>, control: u8, kind: u8, id: u8, source: u8) -> Slice<u8> {
+    var at: usize = 0;
+    var here = false;
+    loop {
+        let d = descriptor(p, at);
+        if (d.length == 0) {
+            return d;
+        }
+        at += d.length;
+        if (d[1] == DT_INTERFACE && d.length >= 9) {
+            here = d[2] == control;
+        }
+        if (here && d[1] == DT_CS_INTERFACE && d.length >= 5 && d[2] == kind && (id == 0 || d[3] == id) &&
+            (source == 0 || d[4] == source)) {
+            return d;
+        }
+    }
+}
+
+/// The first streaming interface of the device that takes plain samples; null for a device that has none, like a
+/// microphone. The interfaces are as the core recorded them: with their first setting that has pipes.
+fn functionOf(u: borrow usb_device, control: u8, v2: bool) -> Function? {
+    let n = if (u.raw_len as usize <= u.raw_config.length) u.raw_len as usize else u.raw_config.length;
+    for (i in 0..u.nr_intf as usize) {
+        let g = borrow u.intf[i];
+        if (g.desc.bInterfaceClass != CLASS_AUDIO || g.desc.bInterfaceSubClass != SUBCLASS_STREAMING) {
+            continue;
+        }
+        var f = Function {
+            v2: v2, control: control, stream: g.desc.bInterfaceNumber, setting: g.desc.bAlternateSetting, terminal: 0,
+            channels: 0, bytes: 0, pcm: false, rates: 0, several: false, setsRate: false, out: 0, packet: 0, exponent: 0,
+            back: 0, backPacket: 0,
+        };
+        for (k in 0..g.nr_ep as usize) {
+            let e = borrow g.ep[k].desc;
+            let packet = (e.wMaxPacketSize & USB_EP_PACKET) as u32;
+            if ((e.bmAttributes & USB_EP_KIND) != USB_EP_ISOC || packet == 0) {
+                continue;
+            }
+            if ((e.bEndpointAddress & USB_EP_IN) == 0) {
+                f.out = e.bEndpointAddress;
+                f.packet = packet;
+                f.exponent = if (e.bInterval == 0) 0 else e.bInterval as u32 - 1;
+            } else if (packet <= FEEDBACK) {
+                f.back = e.bEndpointAddress;
+                f.backPacket = packet;
+            }
+        }
+        if (f.out == 0) {
+            continue;
+        }
+        formatOf(u.raw_config[0..n], mut f);
+        if (f.pcm && f.channels != 0 && f.bytes >= 2 && f.bytes <= 4) {
+            return f;
+        }
+    }
+    return null;
+}
+
+// ---- The device ----
+
+/// A request, its buffer and where it belongs. It never moves, and is freed once the controller cannot reach it.
+struct Packet {
+    req: usb_request; // C state, zero-filled when made
+    owner: *mut Audio;
+    index: u32;
+    buf: *mut u8;
+}
+
+/// What the completions and dsp.cee's calls share, under the device's lock.
+struct Shared {
+    on: bool;       // the ring goes out; otherwise nothing is submitted
+    place: u32;     // the ring's next byte
+    nominal: u32;   // frames a packet, in 65536ths, at the rate that was set,
+    now: u32;       // and as the device last asked for them
+    part: u32;      // of a frame, not sent yet
+    next: u32;      // the packet to submit next: they go round
+    busy: [bool; 240];
+    asking: bool;   // the feedback request is out
+}
+
+/// One device. Everything but the lock's contents is set by probe before dsp.cee knows the card, and only read after.
+struct Audio {
+    udev: *mut usb_device;
+    f: Function;
+    clock: u8;      // 2.0: the unit that has the rate
+    pace: u32;      // packets a second
+    count: u32;     // packets that go round
+    frame: u32;     // bytes of the device's
+    most: u32;      // frames a packet
+    rates: u32;
+    ring: *mut u8;
+    packets: *mut *mut Packet; // PACKETS of them, null past `count`, and the one for the device's word on its clock
+    state: Box<IrqSpinLock<Shared>, KernelHeap>;
+}
+
+// ---- The packets ----
+
+const FEEDBACK_AT: usize = PACKETS;
+
+/// Request `i`, or null.
+/// Safety: the list is there.
+unsafe fn packetAt(a: borrow Audio, i: usize) -> *mut Packet => a.packets.add(i).read();
+
+/// `frames` of the ring from `at` on, or of silence, as the device's samples.
+/// Safety: `to` has room for `most` frames, and `frames` is not more.
+unsafe fn fill(a: borrow Audio, to: *mut u8, at: u32, frames: u32, silent: bool) {
+    let out = SliceMut.fromRaw(to, (frames * a.frame) as usize);
+    out.fill(0);
+    if (silent) {
+        return;
+    }
+    let ring = Slice.fromRaw(a.ring as *u8, RING as usize);
+    let high = a.f.bytes as usize - 2; // the ring's 16 bits are a wider sample's upper ones
+    for (i in 0..frames) {
+        let from = ((at + i * FRAME) % RING) as usize;
+        let to0 = (i * a.frame) as usize;
+        if (a.f.channels == 1) {
+            let sum = signed16(ring[from], ring[from + 1]) + signed16(ring[from + 2], ring[from + 3]);
+            let mean = truncate<u32>(sum / 2);
+            out[to0 + high] = truncate<u8>(mean);
+            out[to0 + high + 1] = truncate<u8>(mean >> 8);
+            continue;
+        }
+        let to1 = to0 + a.f.bytes as usize;
+        out[to0 + high] = ring[from];
+        out[to0 + high + 1] = ring[from + 1];
+        out[to1 + high] = ring[from + 2];
+        out[to1 + high + 1] = ring[from + 3];
+    }
+}
+
+fn signed16(low: u8, high: u8) -> i32 {
+    let v = low as i32 + high as i32 * 256;
+    return if (v >= 32768) v - 65536 else v;
+}
+
+/// Submits every packet that is back, with the ring's next samples or silent. Whether another step of the ring went.
+/// Safety: under the lock; any context.
+unsafe fn feed(a: borrow Audio, s: borrow mut Shared, silent: bool) -> bool {
+    let before = s.place / STEP;
+    while (s.on && !s.busy[s.next as usize]) {
+        let due = s.part + s.now;
+        let frames = if (due >> 16 > a.most) a.most else due >> 16;
+        let p = Ptr.toBorrowMut(packetAt(a, s.next as usize));
+        fill(a, p.buf, s.place, frames, silent);
+        p.req.len = frames * a.frame;
+        p.req.quiet = (s.next + 1) % (a.count / PARTS) != 0;
+        s.busy[s.next as usize] = true;
+        if (usb_submit(borrow mut p.req as *mut usb_request) != 0) {
+            s.busy[s.next as usize] = false;
+            break; // it is going
+        }
+        s.part = due & 0xffff;
+        s.next = (s.next + 1) % a.count;
+        if (!silent) {
+            s.place = (s.place + frames * FRAME) % RING;
+        }
+    }
+    return s.place / STEP != before;
+}
+
+/// Asks how fast the device is, unless that is asked already.
+/// Safety: as feed.
+unsafe fn ask(a: borrow Audio, s: borrow mut Shared) {
+    if (a.f.back != 0 && s.on && !s.asking) {
+        s.asking = usb_submit(borrow mut Ptr.toBorrowMut(packetAt(a, FEEDBACK_AT)).req as *mut usb_request) == 0;
+    }
+}
+
+/// The frames a packet that a device's answer comes to, in 65536ths: 3 bytes are 10.14 of a frame's at full speed, and
+/// 4 bytes 16.16 of a microframe's (USB 2.0 5.12.4.2). Some devices say one and mean the other, so what makes sense is
+/// taken: within an eighth of the rate that was set. 0 otherwise.
+fn asked(b: Slice<u8>, exponent: u32, nominal: u32) -> u32 {
+    if (b.length < 3) {
+        return 0;
+    }
+    let v = (if (b.length == 3) le24(b, 0) else le32(b, 0)) as u64;
+    for (shift in [2u32, 0]) {
+        let is = v << (shift + exponent);
+        let off = if (is > nominal as u64) is - nominal as u64 else nominal as u64 - is;
+        if (off <= (nominal / 8) as u64) {
+            return truncate<u32>(is);
+        }
+    }
+    return 0;
+}
+
+/// A packet is played, or its time went by.
+/// Safety: `r` is a packet of a live device's: remove takes every one back before the state goes.
+@callback
+@context(irq)
+fn packetDone(r: *mut usb_request) {
+    unsafe {
+        let p = Ptr.toBorrow(Ptr.toBorrow(r as *usb_request).arg as *Packet);
+        let a = Ptr.toBorrow(p.owner as *Audio);
+        var step = false;
+        {
+            var guard = a.state.lock();
+            let s = guard.data();
+            s.busy[p.index as usize] = false;
+            step = feed(a, s, false);
+        }
+        if (step) {
+            dsp_moved();
+        }
+    }
+}
+
+/// The device has said how fast it is.
+/// Safety: as packetDone.
+@callback
+@context(irq)
+fn feedbackDone(r: *mut usb_request) {
+    unsafe {
+        let q = Ptr.toBorrow(r as *usb_request);
+        let p = Ptr.toBorrow(q.arg as *Packet);
+        let a = Ptr.toBorrow(p.owner as *Audio);
+        var guard = a.state.lock();
+        let s = guard.data();
+        s.asking = false;
+        if (q.status == 0 && q.actual <= FEEDBACK) {
+            let is = asked(Slice.fromRaw(p.buf as *u8, q.actual as usize), a.f.exponent, s.nominal);
+            if (is != 0) {
+                s.now = is;
+            }
+        }
+        ask(a, s);
+    }
+}
+
+// ---- dsp.cee's calls ----
+
+/// `run`: the ring from its beginning, after the packets that are still out and silence up to LEAD; or no more of it.
+/// Safety: `arg` is a registered device's Audio.
+@callback
+@context(irq)
+fn audioRun(arg: *mut void, on: bool) {
+    let a = unsafe { Ptr.toBorrow(arg as *Audio) };
+    var guard = a.state.lock();
+    let s = guard.data();
+    s.on = on;
+    if (on) {
+        s.place = 0;
+        s.part = 0;
+        unsafe {
+            let _ = feed(a, s, true);
+            ask(a, s);
+        }
+    }
+}
+
+/// `place`: the ring's byte that goes out next.
+/// Safety: as audioRun.
+@callback
+@context(irq)
+fn audioPlace(arg: *mut void) -> u32 {
+    let a = unsafe { Ptr.toBorrow(arg as *Audio) };
+    var guard = a.state.lock();
+    return guard.data().place;
+}
+
+/// Frames a packet at `rate`, in 65536ths.
+fn framesAt(rate: u32, pace: u32) -> u32 => truncate<u32>(((rate as u64 << 16) + pace as u64 / 2) / pace as u64);
+
+/// `prepare`: what is still out is heard, and the device takes the rate.
+/// Safety: as audioRun; thread context, stopped.
+@callback
+fn audioPrepare(arg: *mut void, rate: u32) -> i32 {
+    let a = unsafe { Ptr.toBorrow(arg as *Audio) };
+    if (anyOut(a)) {
+        unsafe { thread_sleep_ns(LEAD as u64 * 1000000); }
+    }
+    if (!unsafe { takeBack(a) }) {
+        return -EIO;
+    }
+    let rc = unsafe { setRate(a, rate) };
+    if (rc != 0) {
+        unsafe { klog(KLOG_ERROR, "usb_audio: %s: %u Hz: %d\0".ptr as *CChar, Usb.nameOf(a.udev), rate, rc); }
+        return rc;
+    }
+    var guard = a.state.lock();
+    let s = guard.data();
+    s.nominal = framesAt(rate, a.pace);
+    s.now = s.nominal;
+    return 0;
+}
+
+fn anyOut(a: borrow Audio) -> bool {
+    var guard = a.state.lock();
+    let s = guard.data();
+    for (i in 0..PACKETS) {
+        if (s.busy[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Every request back from the controller; false when it keeps one for good (U10).
+/// Safety: thread context; nothing submits: `on` is false, and dsp.cee does not start the card.
+unsafe fn takeBack(a: borrow Audio) -> bool {
+    var all = true;
+    for (i in 0..PACKETS + 1) {
+        let p = packetAt(a, i);
+        if (!p.isNull() && usb_cancel(borrow mut Ptr.toBorrowMut(p).req as *mut usb_request, -ECANCELED) == -EIO) {
+            all = false;
+        }
+    }
+    return all;
+}
+
+/// A request of the class's to a unit of the control interface, with `n` bytes at `b`: what usb_control_msg answers.
+/// Safety: thread context; `b` has the bytes.
+unsafe fn unit(a: borrow Audio, id: u8, kind: u8, value: u16, b: borrow mut [u8; 64], n: u16) -> i32 =>
+    usb_control_msg(
+        a.udev, USB_CLASS_REQUEST | USB_TO_INTERFACE | (if ((kind & 0x80) != 0) USB_IN else 0), kind, value,
+        (id as u16) << 8 | a.f.control as u16, b as *mut [u8; 64] as *mut void, n, 0,
+    );
+
+/// As unit, for the requests of 2.0, whose direction is not in their number.
+/// Safety: as unit.
+unsafe fn read2(a: borrow Audio, id: u8, kind: u8, value: u16, b: borrow mut [u8; 64], n: u16) -> i32 =>
+    usb_control_msg(
+        a.udev, USB_CLASS_REQUEST | USB_TO_INTERFACE | USB_IN, kind, value, (id as u16) << 8 | a.f.control as u16,
+        b as *mut [u8; 64] as *mut void, n, 0,
+    );
+
+/// Safety: thread context.
+unsafe fn choose(a: borrow Audio, setting: u8) -> i32 {
+    let rc = usb_control_msg(
+        a.udev, USB_TO_INTERFACE, USB_SET_INTERFACE, setting as u16, a.f.stream as u16, 0 as *mut void, 0, 0,
+    );
+    return if (rc < 0) rc else 0;
+}
+
+/// Chooses the setting with the pipe, and the rate: 1.0 has the rate in the pipe, 2.0 in a clock that must not change
+/// while the pipe is there.
+/// Safety: thread context.
+unsafe fn setRate(a: borrow Audio, rate: u32) -> i32 {
+    var b: [u8; 64] = [0; 64];
+    b[0] = truncate<u8>(rate);
+    b[1] = truncate<u8>(rate >> 8);
+    b[2] = truncate<u8>(rate >> 16);
+    if (a.f.v2) {
+        let _ = choose(a, 0);
+        if (a.f.several) {
+            let rc = unit(a, a.clock, SET_CUR, FREQUENCY, mut b, 4);
+            if (rc < 0) {
+                return rc;
+            }
+        }
+        return choose(a, a.f.setting);
+    }
+    let rc = choose(a, a.f.setting);
+    if (rc != 0 || !a.f.setsRate) {
+        return rc;
+    }
+    let set = usb_control_msg(
+        a.udev, USB_CLASS_REQUEST | USB_TO_ENDPOINT, SET_CUR, FREQUENCY, a.f.out as u16,
+        borrow mut b as *mut [u8; 64] as *mut void, 3, 0,
+    );
+    return if (set < 0 && a.f.several) set else 0; // one that has a single rate need not take it
+}
+
+// ---- Probe and remove ----
+
+/// 2.0: the clock of the terminal, past the selectors and multipliers before it; 0 when there is none.
+/// Safety: thread context.
+unsafe fn clockOf(a: borrow Audio, p: Slice<u8>) -> u8 {
+    let t = unitOf(p, a.f.control, INPUT_TERMINAL, a.f.terminal, 0);
+    var id: u8 = if (t.length >= 8) t[7] else 0;
+    for (hop in 0..4) {
+        if (id == 0 || unitOf(p, a.f.control, CLOCK_SOURCE, id, 0).length != 0) {
+            return id;
+        }
+        let m = unitOf(p, a.f.control, CLOCK_MULTIPLIER, id, 0);
+        if (m.length != 0) {
+            id = m[4];
+            continue;
+        }
+        let s = unitOf(p, a.f.control, CLOCK_SELECTOR, id, 0);
+        var b: [u8; 64] = [0; 64];
+        if (s.length == 0 || read2(a, id, SET_CUR, FREQUENCY, mut b, 1) != 1 ||
+            4 + b[0] as usize >= s.length || b[0] > s[4]) {
+            return 0;
+        }
+        id = s[4 + b[0] as usize];
+    }
+    return 0;
+}
+
+/// 2.0: the rates that the clock can have, or the one it has.
+/// Safety: thread context.
+unsafe fn clockRates(a: borrow mut Audio) -> u32 {
+    var b: [u8; 64] = [0; 64];
+    var is: u32 = 0;
+    // As many ranges as the buffer holds: the count, then the least, the most and the step of each.
+    let n = read2(a, a.clock, RANGE, FREQUENCY, mut b, 62);
+    if (n >= 14 && n <= 62) {
+        let said = b[0..truncate<usize>(n)];
+        for (i in 0..le16(said, 0)) {
+            let at = 2 + 12 * i as usize;
+            if (at + 12 > said.length) {
+                break;
+            }
+            is |= ratesIn(le32(said, at), le32(said, at + 4), le32(said, at + 8));
+        }
+        a.f.several = le16(said, 0) != 1 || le32(said, 2) != le32(said, 6);
+    }
+    if (is == 0 && read2(a, a.clock, SET_CUR, FREQUENCY, mut b, 4) == 4) {
+        a.f.several = false;
+        let one = le32(b[0..4], 0);
+        is = ratesIn(one, one, 0);
+    }
+    return is;
+}
+
+/// The device's own loudness: unmuted, and in the middle of its range where it starts at the bottom, which would be
+/// silence that nothing here can end. A device that has it set keeps it.
+/// Safety: thread context.
+unsafe fn turnUp(a: borrow Audio, p: Slice<u8>) {
+    var from = a.f.terminal;
+    for (hop in 0..4) {
+        let u = unitOf(p, a.f.control, FEATURE_UNIT, 0, from);
+        if (from == 0 || u.length < 7) {
+            return;
+        }
+        from = u[3];
+        let size: usize = if (a.f.v2) 4 else u[5] as usize;
+        let first: usize = if (a.f.v2) 5 else 6;
+        for (channel in 0..3usize) {
+            if (size == 0 || first + (channel + 1) * size > u.length) {
+                break;
+            }
+            let has = u[first + channel * size];
+            var b: [u8; 64] = [0; 64];
+            if (if (a.f.v2) (has & 3) == 3 else (has & 1) != 0) {
+                let _ = unit(a, u[3], SET_CUR, MUTE | truncate<u16>(channel), mut b, 1);
+            }
+            if (if (a.f.v2) (has & 12) == 12 else (has & 2) != 0) {
+                turnUpOne(a, u[3], VOLUME | truncate<u16>(channel));
+            }
+        }
+    }
+}
+
+/// Safety: thread context.
+unsafe fn turnUpOne(a: borrow Audio, id: u8, value: u16) {
+    var b: [u8; 64] = [0; 64];
+    var low: i32 = 0;
+    var high: i32 = 0;
+    if (a.f.v2) {
+        if (read2(a, id, RANGE, value, mut b, 8) != 8) {
+            return;
+        }
+        low = signed16(b[2], b[3]);
+        high = signed16(b[4], b[5]);
+    } else {
+        if (unit(a, id, GET_MIN, value, mut b, 2) != 2) {
+            return;
+        }
+        low = signed16(b[0], b[1]);
+        if (unit(a, id, GET_MAX, value, mut b, 2) != 2) {
+            return;
+        }
+        high = signed16(b[0], b[1]);
+    }
+    let got = if (a.f.v2) read2(a, id, SET_CUR, value, mut b, 2) else unit(a, id, GET_CUR, value, mut b, 2);
+    if (got != 2 || high <= low || signed16(b[0], b[1]) > low) {
+        return;
+    }
+    let middle = truncate<u32>((low + high) / 2);
+    b[0] = truncate<u8>(middle);
+    b[1] = truncate<u8>(middle >> 8);
+    let _ = unit(a, id, SET_CUR, value, mut b, 2);
+}
+
+/// The device's state, with nothing allocated yet.
+fn makeAudio(udev: *mut usb_device, f: Function) -> Result<Box<Audio, KernelHeap>, AllocError> {
+    let shared = IrqSpinLock<Shared>.create("usb-audio\0".ptr as *CChar, Shared {
+        on: false, place: 0, nominal: 0, now: 0, part: 0, next: 0, busy: [false; 240], asking: false,
+    })?;
+    return Box.createIn(KernelHeap {}, Audio {
+        udev: udev, f: f, clock: 0, pace: 0, count: 0, frame: f.channels * f.bytes, most: 0, rates: 0, ring: 0 as *mut u8,
+        packets: 0 as *mut *mut Packet, state: shared,
+    });
+}
+
+/// One request with a buffer of `size` bytes, for endpoint `ep`; null when there is no memory.
+/// Safety: `raw` is the state being probed, which the request goes with; `done` is one of the completions above.
+unsafe fn makePacket(
+    raw: *mut Audio, ep: u8, index: u32, size: usize, done: extern "C" fn(*mut usb_request),
+) -> *mut Packet {
+    let buf = kmalloc(size, 0) as *mut u8;
+    if (buf.isNull()) {
+        return 0 as *mut Packet;
+    }
+    match (Box.createIn(KernelHeap {}, Packet { owner: raw, index: index, buf: buf })) {
+        Ok(b) => {
+            let p = Box.intoRaw(b);
+            let r = borrow mut Ptr.toBorrowMut(p).req;
+            r.udev = Ptr.toBorrow(raw as *Audio).udev;
+            r.ep = ep;
+            r.buf = buf as *mut void;
+            r.len = truncate<u32>(size);
+            r.quiet = true;
+            r.done = done;
+            r.arg = p as *mut void;
+            return p;
+        }
+        Err(e) => {
+            kfree(buf as *mut void);
+            return 0 as *mut Packet;
+        }
+    }
+}
+
+/// Every request and its buffer, in a list. False when any is missing.
+/// Safety: as makePacket.
+unsafe fn makePackets(raw: *mut Audio) -> bool {
+    let a = Ptr.toBorrowMut(raw);
+    a.packets = kmalloc((PACKETS + 1) * 8, 0) as *mut *mut Packet;
+    if (a.packets.isNull()) {
+        return false;
+    }
+    for (i in 0..PACKETS + 1) {
+        a.packets.add(i).write(0 as *mut Packet);
+    }
+    for (i in 0..PACKETS + 1) {
+        var p = 0 as *mut Packet;
+        if (i < a.count as usize) {
+            p = makePacket(raw, a.f.out, truncate<u32>(i), (a.most * a.frame) as usize, packetDone);
+        } else if (i == FEEDBACK_AT && a.f.back != 0) {
+            p = makePacket(raw, a.f.back, 0, a.f.backPacket as usize, feedbackDone);
+        } else {
+            continue;
+        }
+        if (p.isNull()) {
+            return false;
+        }
+        a.packets.add(i).write(p);
+    }
+    return true;
+}
+
+/// How often packets go, how many are out, and which rates fit in them; false when none does.
+fn plan(a: borrow mut Audio, fast: bool) -> bool {
+    let base: u32 = if (fast) 8000 else 1000;
+    if (a.f.exponent > 5 || (base >> a.f.exponent) < 250) {
+        return false; // more than 4 ms from packet to packet
+    }
+    a.pace = base >> a.f.exponent;
+    a.count = LEAD * a.pace / 1000;
+    if (a.count > truncate<u32>(PACKETS)) {
+        a.count = truncate<u32>(PACKETS);
+    }
+    let room = a.f.packet / a.frame;
+    var fit: u32 = 0;
+    for (i in 0..11u32) {
+        // A device with a clock of its own may ask for one frame more now and then, and for less than a whole one in a
+        // packet that has just one, which cannot be sent.
+        let frames = (RATES[i as usize] + a.pace - 1) / a.pace;
+        if ((a.rates & (1u32 << i)) != 0 && frames <= room && (a.f.back == 0 || frames > 1)) {
+            fit |= 1u32 << i;
+            let more = if (a.f.back != 0 && frames < room) frames + frames / 8 + 1 else frames;
+            a.most = if (more > room) room else more;
+        }
+    }
+    a.rates = fit;
+    return fit != 0;
+}
+
+/// Brings the device up as far as a registered card: everything probe does after the state exists. On failure returns
+/// the error, having undone nothing (probe's `undo` does, from what the state records).
+/// Safety: `raw` is the state of the device being probed, not yet shared with anything.
+unsafe fn start(raw: *mut Audio) -> i32 {
+    let a = Ptr.toBorrowMut(raw);
+    let u = Ptr.toBorrow(a.udev as *usb_device);
+    let name = Usb.nameOf(a.udev);
+    let n = if (u.raw_len as usize <= u.raw_config.length) u.raw_len as usize else u.raw_config.length;
+    let p = u.raw_config[0..n];
+    a.rates = a.f.rates;
+    if (a.f.v2) {
+        a.clock = clockOf(a, p);
+        a.rates = if (a.clock != 0) clockRates(a) else 0;
+    } else if (a.f.several && !a.f.setsRate) {
+        a.rates &= (~a.rates).wrappingAdd(1); // it has several and no way to say which: the lowest, as it starts with
+    }
+    if (!plan(a, u.speed >= USB_SPEED_HIGH)) {
+        klog(KLOG_ERROR, "usb_audio: %s: no rate that can be played\0".ptr as *CChar, name);
+        return -ENODEV;
+    }
+    a.ring = kmalloc(RING as usize, 0) as *mut u8;
+    if (a.ring.isNull() || !makePackets(raw)) {
+        return -ENOMEM;
+    }
+    turnUp(a, p);
+    klog(
+        KLOG_INFO, "usb_audio: %s: %u channel(s) of %u bits, %u packets a second%s\0".ptr as *CChar, name, a.f.channels,
+        a.f.bytes * 8, a.pace, if (a.f.back != 0) ", at the device's own speed\0".ptr as *CChar else "\0".ptr as *CChar,
+    );
+    let used = dsp_register(
+        raw as *mut void, a.ring, RING, STEP, a.rates, a.count * 1000 / a.pace, true, audioPrepare, audioRun, audioPlace,
+    );
+    if (used >= 0) {
+        klog(KLOG_INFO, "usb_audio: %s: /dev/dsp plays here\0".ptr as *CChar, name);
+    }
+    return if (used < 0) used else 0;
+}
+
+/// Undoes a start, whole or not: every request is taken back, and the memory goes with it. False when the controller
+/// keeps one for good: then the state stays (U10).
+/// Safety: `raw` is the state; dsp.cee does not know the card (any more).
+unsafe fn undo(raw: *mut Audio) -> bool {
+    let a = Ptr.toBorrowMut(raw);
+    {
+        var guard = a.state.lock();
+        let s = guard.data();
+        s.on = false;
+    }
+    if (!a.packets.isNull() && !takeBack(a)) {
+        usb_note_quarantine(a.udev, "usb_audio\0".ptr as *CChar, (a.count * a.most * a.frame) as usize);
+        return false;
+    }
+    for (i in 0..PACKETS + 1) {
+        let p = if (a.packets.isNull()) 0 as *mut Packet else packetAt(a, i);
+        if (!p.isNull()) {
+            kfree(Ptr.toBorrow(p as *Packet).buf as *mut void);
+            let gone: Box<Packet, KernelHeap> = Box.fromRaw(p);
+        }
+    }
+    kfree(a.packets as *mut void);
+    kfree(a.ring as *mut void);
+    return true;
+}
+
+/// The bus's probe.
+/// Safety: the bus passes a live device, not yet bound, and the interface IDS matched.
+@callback
+fn audioProbe(udev: *mut usb_device, intf: *mut usb_interface, id: *usb_id) -> i32 {
+    let control = borrow unsafe { Ptr.toBorrow(intf as *usb_interface) }.desc;
+    let f = functionOf(unsafe { Ptr.toBorrow(udev as *usb_device) }, control.bInterfaceNumber, control.bInterfaceProtocol == VERSION_2) ?? {
+        unsafe { klog(KLOG_INFO, "usb_audio: %s: nothing that plays\0".ptr as *CChar, Usb.nameOf(udev)); }
+        return -ENODEV;
+    };
+    match (makeAudio(udev, f)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            let rc = unsafe { start(raw) };
+            if (rc != 0) {
+                if (unsafe { undo(raw) }) {
+                    let failed: Box<Audio, KernelHeap> = unsafe { Box.fromRaw(raw) };
+                }
+                return rc;
+            }
+            unsafe {
+                let u = Ptr.toBorrowMut(udev);
+                u.drvdata = raw as *mut void;
+            }
+            return 0;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// The bus's remove: /dev/dsp lets go of the card, and every request is taken back. A device still there is told to stop.
+/// Safety: the bus passes a device this driver probed, whose drvdata is its Audio.
+@callback
+fn audioRemove(udev: *mut usb_device) {
+    let raw = unsafe { Ptr.toBorrow(udev as *usb_device) }.drvdata as *mut Audio;
+    if (raw.isNull()) {
+        return;
+    }
+    unsafe {
+        dsp_unregister(raw as *mut void);
+        let u = Ptr.toBorrowMut(udev);
+        u.drvdata = 0 as *mut void;
+        if (!undo(raw)) {
+            return;
+        }
+        let _ = choose(Ptr.toBorrow(raw as *Audio), 0);
+        let gone: Box<Audio, KernelHeap> = Box.fromRaw(raw);
+        klog(KLOG_INFO, "usb_audio: %s removed\0".ptr as *CChar, Usb.nameOf(udev));
+    }
+}
+
+static IDS: [usb_id; 3] = [
+    usb_id { class: CLASS_AUDIO, subclass: SUBCLASS_CONTROL, protocol: 0, flags: USB_ID_CLASS },
+    usb_id { class: CLASS_AUDIO, subclass: SUBCLASS_CONTROL, protocol: VERSION_2, flags: USB_ID_CLASS },
+    usb_id { flags: USB_ID_END_FLAGS },
+];
+
+static mut DRIVER: usb_driver = usb_driver {
+    drv: device_driver { name: "usb-audio\0".ptr as *CChar },
+    ids: borrow IDS[0] as *usb_id,
+    probe: audioProbe,
+    remove: audioRemove,
+};
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("usb_audio_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { usb_register_driver(borrow mut DRIVER as *mut usb_driver) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("usb_audio_module_shutdown")
+fn moduleShutdown() {
+    unsafe { usb_unregister_driver(borrow mut DRIVER as *mut usb_driver); }
+}

@@ -32,8 +32,9 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   `svc start ntpd`, with the servers in `/etc/ntp.conf`. There is no time
   zone, and leap seconds are not inserted.
 - **No Wi-Fi or Bluetooth.**
-- **Sound is played, not recorded,** on Intel High Definition Audio, by one
-  program at a time, with no volume control ([how](shell.md#sound)).
+- **Sound is played, not recorded,** on Intel High Definition Audio and USB
+  speakers. Of several cards the one plugged in last plays
+  ([how](shell.md#sound)).
 
 ## Boot and security
 

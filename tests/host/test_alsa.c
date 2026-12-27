@@ -79,13 +79,45 @@ static void pass(uint32_t frames)
 
 static void plug(uint32_t rates)
 {
-    EXPECT(dsp_register(g_ring, g_ring, g_length, STEP, rates, card_prepare, card_run, card_place));
+    EXPECT(dsp_register(g_ring, g_ring, g_length, STEP, rates, 0, false, card_prepare, card_run, card_place) == 1);
     g_there = true;
 }
 static void unplug(void)
 {
     dsp_unregister(g_ring);
     g_there = false;
+}
+
+/* Another card, which is heard 30 ms after it has played. */
+static struct card { _Alignas(8) uint8_t ring[RING]; uint32_t place, rate, starts; bool on; int16_t heard[2 * 20000]; size_t frames; } H[4];
+static int h_prepare(void *arg, uint32_t rate)
+{
+    EXPECT(!((struct card *)arg)->on && harness_locks_held() == 0);
+    ((struct card *)arg)->rate = rate;
+    return 0;
+}
+static void h_run(void *arg, bool on)
+{
+    struct card *h = arg;
+    h->starts += on && !h->on;
+    h->on = on;
+    h->place = 0;
+}
+static uint32_t h_place(void *arg) { return ((struct card *)arg)->place; }
+static void h_pass(struct card *h, uint32_t frames)
+{
+    for (uint32_t i = 0; i < frames && h->on; i++) {
+        if (h->frames < sizeof(h->heard) / 4)
+            memcpy(&h->heard[2 * h->frames++], h->ring + h->place, 4);
+        h->place = (h->place + 4) % RING;
+        if (h->place % STEP == 0)
+            dsp_moved();
+    }
+}
+static int h_plug(struct card *h, bool plugged)
+{
+    memset(h, 0, sizeof(*h));
+    return dsp_register(h, h->ring, RING, STEP, R48000, 30, plugged, h_prepare, h_run, h_place);
 }
 
 /* ---- the kernel ---- */
@@ -685,6 +717,73 @@ static void two_threads_at_the_same_device(void)
     end();
 }
 
+static void headset(void) { EXPECT(h_plug(&H[0], true) == 1); }
+
+/* A card that is plugged in is used at once, and the one before again when it goes. */
+static void another_card_takes_over(void)
+{
+    int64_t took;
+    struct file old, alsa;
+    begin();
+    set_up(16, 2, 48000, 1024, 4);
+    soft(1024, 4096, 4096);
+    alsa = g_file;
+    EXPECT(g_dsp->open(NULL, &old) == 0);
+    /* One that was only there later waits its turn; and there is an end to them. */
+    EXPECT(h_plug(&H[1], false) == 0 && !H[1].on);
+
+    /* A program in the old way is in the middle of a write: it goes on with the new card, and never hears of it. */
+    static int16_t samples[2 * 40000];
+    for (int i = 0; i < 2 * 40000; i++)
+        samples[i] = (int16_t)(i / 2 + 1);
+    g_waiting = headset;
+    EXPECT(put(g_samples, 2000, &took) == 0 && took == 2000 && status().state == S_PREPARED);
+    EXPECT(g_dsp->write_file(NULL, &old, 0, samples, 4 * 16000) == 4 * 16000);
+    EXPECT(!g_on && H[0].on && H[0].rate == 48000 && H[0].starts == 1 && !H[1].on);
+    int delay = 0;
+    EXPECT(g_dsp->ioctl(NULL, &old, 0x80045017, ARG(&delay)) == 0 && delay == 4 * (640 + 48 * 30));
+    h_pass(&H[0], RING);
+    EXPECT(!H[0].on && H[0].frames >= 640 && g_dsp->ioctl(NULL, &old, 0x80045017, ARG(&delay)) == 0 && delay == 0);
+    for (size_t i = 0; i < 640; i++)       /* a ring but a step went to the first card, and is lost */
+        EXPECT(H[0].heard[2 * i] == (int16_t)(15361 + i));
+
+    /* One in ALSA's has lost what waited, as if it were late, and begins again. */
+    g_file = alsa;
+    EXPECT(status().state == S_XRUN && put(g_samples, 10, &took) == -EPIPE);
+    EXPECT(ask(PREPARE, NULL) == 0 && put(g_samples, 4000, &took) == 0 && ask(START, NULL) == 0 && H[0].on);
+    int64_t waits = 0;
+    EXPECT(ask(DELAY, &waits) == 0 && waits == 4000 + 1440 && status().delay == waits);
+    h_pass(&H[0], 1000);
+    EXPECT(status().hw == 1000 && status().state == S_RUNNING);
+
+    /* It goes in the middle of that, and the first card plays again. */
+    dsp_unregister(&H[0]);
+    EXPECT(!H[0].on && status().state == S_XRUN && ask(DELAY, &waits) == -EPIPE);
+    size_t from = g_frames;
+    EXPECT(ask(PREPARE, NULL) == 0 && put(g_samples, 3000, &took) == 0 && ask(START, NULL) == 0 && g_on && g_rate == 48000);
+    EXPECT(ask(DELAY, &waits) == 0 && waits == 3000);
+    pass(3000);
+    EXPECT(g_frames - from >= 3000 && memcmp(&g_heard[2 * from], g_samples, 3000 * 4) == 0);
+    EXPECT(ask(DROP, NULL) == 0);
+
+    /* The order that they go in is the order that they came in, the other way round, whichever goes first. */
+    unsigned wakes = g_wakes;       /* whoever waits for room has to look again */
+    EXPECT(h_plug(&H[2], true) == 1 && h_plug(&H[3], true) == 1 && g_wakes >= wakes + 2 && h_plug(&H[0], true) == -ENOSPC);
+    dsp_unregister(&H[0]);
+    EXPECT(g_dsp->write_file(NULL, &old, 0, samples, 400) == 400 && H[3].on);
+    dsp_unregister(&H[2]);
+    EXPECT(H[3].on && H[3].starts == 1);
+    dsp_unregister(&H[3]);
+    EXPECT(!H[3].on && g_dsp->write_file(NULL, &old, 0, samples, 400) == 400 && g_on && !H[1].on);
+    unplug();
+    EXPECT(!g_on && g_dsp->write_file(NULL, &old, 0, samples, 400) == 400 && H[1].on);
+    dsp_unregister(&H[1]);
+    EXPECT(!H[1].on && g_dsp->write_file(NULL, &old, 0, samples, 400) == -ENODEV && status().state == S_DISCONNECTED);
+    g_dsp->release(NULL, &old);
+    end();
+    EXPECT(g_blocks == 0);
+}
+
 struct sync {
     uint32_t flags, pad;
     union { struct { int32_t state, pad; uint64_t hw; struct ts now; int32_t suspended, pad2; struct ts audio; } s; uint8_t r[64]; } s;
@@ -1134,6 +1233,7 @@ static const struct host_test tests[] = {
     { "alsa programs beside each other", programs_beside_each_other },
     { "alsa the card is pulled out", the_card_is_pulled_out },
     { "alsa two threads at the same device", two_threads_at_the_same_device },
+    { "alsa another card takes over", another_card_takes_over },
     { "alsa the card says what it is", the_card_says_what_it_is },
     { "alsa a volume is heard", a_volume_is_heard },
 };

@@ -105,7 +105,7 @@ worker is the only caller, so `hcd->lock` serialises it against remove).
    anything longer is read.
 4. `GET_DESCRIPTOR(device, 18)`, then the configuration, chosen as the
    next section says: `GET_DESCRIPTOR(configuration, 9)` for `wTotalLength`, then the whole configuration (at most
-   `USB_CONFIG_MAX` = 512 bytes; a device whose configuration is longer
+   `USB_CONFIG_MAX` = 2048 bytes; a device whose configuration is longer
    is refused, not truncated). The parser walks the descriptor chain by
    `bLength`, refusing a length that would run past the buffer or is
    shorter than the descriptor's own header, and records interfaces and
@@ -116,9 +116,11 @@ worker is the only caller, so `hcd->lock` serialises it against remove).
    transfer ring each. That is setting 0, or, for an interface whose
    setting 0 has no endpoints, the first later one that has: the
    controller knows the endpoints from the start, and the class driver
-   selects the setting in the device (`SET_INTERFACE`) when it is ready. Only bulk and interrupt endpoints get rings;
-   isochronous endpoints are recorded in the descriptor and given no
-   context (no class driver here uses one).
+   selects the setting in the device (`SET_INTERFACE`) when it is ready.
+   What the controller is told of an endpoint is `xhci_ep.cee`'s. An
+   isochronous endpoint that sends to the host gets no context, because the
+   controller sets bandwidth aside for each and a camera's could take it all,
+   but for one of at most 4 bytes a packet: a player's word on its clock.
 6. `SET_CONFIGURATION(bConfigurationValue)`.
 7. `device_register`: the model probes the registered class drivers.
    A probe failure is the model's `DEV_FAILED`, not an enumeration
@@ -221,6 +223,17 @@ which is what makes "one completion per TD" hold. Completion codes:
 Success and Short Packet are 0; Stall is `-EPIPE` and halts the
 endpoint; Babble `-EOVERFLOW`; Transaction Error `-EIO`; anything else
 `-EIO` with the code logged.
+
+**Packets on time.** On an isochronous endpoint a TD is one packet, for one
+interval: an Isoch TRB with `SIA`, which has the controller take it in the
+first interval after the one before. Nothing is sent again, and an error does
+not halt the endpoint. A packet's request may be `quiet`: its completion event
+has `BEI` and raises no interrupt, so that a class driver hears of several
+packets at a time. When the controller could not serve an endpoint in time it
+passes over several TDs and writes one event (Missed Service Error, §4.10.3.2).
+The handler therefore completes every older request of the ring first, with
+`-EXDEV`, and then the one that the event names. A ring that has run dry says
+so in an event without a TRB, which is ignored: the next doorbell goes on.
 
 **Cancel** (a timeout): `Stop Endpoint`, then `Set TR Dequeue Pointer`
 to the ring's enqueue point, completing every request on that ring
@@ -536,6 +549,51 @@ adapters offer beside or instead of ECM, MBIM, RNDIS and makers' protocols;
 checksum offload, which the class has none of; the multicast filter list (every
 group is asked for).
 
+## Speakers and headsets (`usb_audio.cee`)
+
+A function of the USB Audio Class, 1.0 or 2.0. Its control interface has a
+graph of units, of which the driver needs three kinds: the terminal where the
+samples enter, the feature units after it (mute and volume), and in 2.0 the
+clock that the terminal goes by, maybe behind a selector or a multiplier. A
+streaming interface has a setting without endpoints, which is silence, and
+others with one that takes samples. The driver uses the setting that the core
+recorded, the first of those, and plays plain samples of 16 to 32 bits on any
+number of channels: the sound is on the first two, and a device of one channel
+gets the mean. A headset's microphone, a third interface, is left alone.
+
+The device is a card of `/dev/dsp`, used as soon as it is plugged in
+(`docs/drivers/audio/design.md`, "Several cards").
+
+- **Packets.** One each interval, 1 ms at full speed and as short as 125 us at
+  high speed, with as many frames as the rate has in that time. At 44100 Hz
+  that is 44, and 45 every tenth time.
+- **The lead.** 32 ms of packets are with the controller (30 where it takes
+  240 of them), an interrupt comes for every eighth of that, and its handler
+  fills what is free from the ring. A start sends silence for the lead first,
+  so that from then on the ring goes by as fast as it is heard: were the lead
+  filled from the ring at once, a program that has written 20 ms would be told
+  that they are played. What `place` says is the byte that goes out next, and
+  the 32 ms are the card's `lag`.
+- **A clock of its own.** Most converters have one, which is never quite the
+  computer's: at a constant number of frames their buffer would run dry or
+  over every few minutes. Such a device says on an endpoint of the other
+  direction how many frames an interval it wants, to a sixteen thousandth, and
+  gets them. An answer that is further than an eighth from the rate that was
+  set is ignored.
+- **The rate.** In 1.0 the pipe takes it, once its setting is chosen. In 2.0 a
+  clock does, which must not change while the pipe is there. The rates are the
+  descriptors' or the clock's answer, as far as a packet has room for them.
+- **Loudness.** The driver unmutes the device and leaves its volume as it is,
+  unless that is the least it can be: then it goes to the middle. The volume
+  that programs set is `dsp.cee`'s.
+- **A pull.** `dsp_unregister` first, after which nothing submits, then every
+  request is taken back. As for every driver here, what the controller does
+  not give back is never freed (U10).
+
+Not here: microphones; the class's version 3; other settings than the first
+that takes samples, such as a device's 24 bits beside its 16; a device's volume
+knob.
+
 ## The harness
 
 `scripts/qemu-run.sh` gives both machines `-device qemu-xhci` and a
@@ -567,10 +625,8 @@ kernel interface.
 
 ## What is deliberately not here
 
-- **Isochronous transfers.** No class driver here uses them; an
-  isochronous endpoint gets neither a context nor a ring. (Interrupt
-  endpoints had the same status until the keyboard and the hub, which
-  are the first clients that code ever had.)
+- **Isochronous transfers to the host**, which a camera or a microphone
+  needs, and more than one packet an interval.
 - **Absolute pointers, gamepads, keyboards that refuse the boot protocol**,
   a mouse's buttons past the eighth and its sideways wheel.
 - **Hubs deeper than five tiers**, which is what a route string can say

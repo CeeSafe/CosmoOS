@@ -208,15 +208,17 @@ stops. `swapoff /dev/vdb` gives the disk back.
 
 ## Sound
 
-On a computer with Intel High Definition Audio, as nearly every PC has, a WAV
-file is played by writing it to `/dev/dsp`:
+On a computer with Intel High Definition Audio, as nearly every PC has, or with
+USB speakers or a USB headset, a WAV file is played by writing it to `/dev/dsp`:
 
 ```text
 cosmo$ cat song.wav > /dev/dsp
 ```
 
 It takes files of 8 or 16 bits, one channel or two, and up to eight programs play at once.
-Without a sound card, or with another kind, the answer is `No such device`.
+Speakers that are plugged in take over at once, and give the sound back when
+they are pulled out. Without a sound card, or with another kind, the answer is
+`No such device`.
 
 Linux programs play through ALSA, as most do now, or through the older Open
 Sound System. `amixer set Master 60%`, from Linux's `alsa-utils`, sets how loud

@@ -419,8 +419,33 @@ that stops taking frames, a pull with transfers on every pipe, a controller
 that gives nothing back, every way probe can fail with nothing left behind,
 what a device may leave out, and descriptors damaged at random.
 
+## Speakers and headsets
+
+`make test-sound` plugs QEMU's `usb-audio` into the running system, plays two
+files on it, one of which is brought from 11025 Hz, and pulls it out. What the
+device played is a recording of its own: both tones, for as long and as loud as
+they should be, in one piece each, so no packet was late.
+
+`test_usb_audio` (host, with the sanitizers) runs the driver as the module is
+built, with the core's `usb_desc.cee` and the controller's `xhci_ep.cee`, over a
+simulated device whose pipes take one packet an interval. The driver hears of
+packets only when one of them asks for an interrupt. A packet submitted twice,
+longer than the pipe's, not of whole frames, before the setting is chosen or
+after `remove` is a failure. The devices are QEMU's, a headset of three rates
+whose microphone comes first, one of one channel, a converter of 24 bits and one
+of 32 bits at high speed with clocks of their own, and one of eight channels
+whose clock is behind a selector and a multiplier. A second of each rate is
+compared frame by frame with what was in the ring. Then: other answers on the
+clock, starts and stops with packets still out, packets that the controller had
+no time for, a pull, a controller that gives nothing back, every allocation that
+can fail, and 6000 damaged descriptors with a device that answers anything.
+
 ## Not covered
 
+- **Real speakers.** QEMU's have one format, no clock of their own and full
+  speed; the simulated devices were written from the same specification as the
+  driver. A controller that passes over packets (`-EXDEV`) is simulated only as
+  far as the class driver sees it.
 - **A real network adapter.** QEMU's says nothing of its link, never halts an
   endpoint and is slower than any on the market; the simulated device was
   written from the same specification as the driver.
@@ -451,7 +476,7 @@ what a device may leave out, and descriptors damaged at random.
   once and an over-current report is a warning.
 - A HID device that refuses the boot protocol, and every non-keyboard
   HID device: refused with a line, by review.
-- Isochronous endpoints, low-speed devices on a *root* port, 32-bit-DMA controllers (`AC64` = 0;
+- Low-speed devices on a *root* port, 32-bit-DMA controllers (`AC64` = 0;
   the mask is set, the allocator honours it, no model to try it on),
   scratchpad buffers (both QEMU models ask for none: the code path is
   written and untested).

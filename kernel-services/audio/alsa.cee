@@ -76,7 +76,7 @@ extern "C" {
     struct dsp_state;
     /// Card, below, is this struct.
     @cvalue(
-        "sizeof(struct dsp_state) == 32 && offsetof(struct dsp_state, running) == 1 && offsetof(struct dsp_state, unused) == 2 && offsetof(struct dsp_state, rates) == 4 && offsetof(struct dsp_state, waiting) == 16 && offsetof(struct dsp_state, played) == 24",
+        "sizeof(struct dsp_state) == 32 && offsetof(struct dsp_state, running) == 1 && offsetof(struct dsp_state, unused) == 2 && offsetof(struct dsp_state, shaped) == 3 && offsetof(struct dsp_state, rates) == 4 && offsetof(struct dsp_state, lag) == 16 && offsetof(struct dsp_state, waiting) == 20 && offsetof(struct dsp_state, played) == 24",
     )
     const CARD_FITS: bool = true;
     fn dsp_claim() -> i32;
@@ -101,9 +101,11 @@ struct Card {
     there: bool;
     running: bool;
     unused: u8;
+    shaped: bool;
     rates: u32;
     ring: u32;
     step: u32;
+    lag: u32;
     waiting: u32;
     played: u64;
 }
@@ -111,7 +113,7 @@ struct Card {
 /// What the card is and how far it is.
 /// Safety: none: dsp_look writes the whole of it, in any context.
 fn cardNow(n: usize) -> Card {
-    var c = Card { there: false, running: false, unused: 0, rates: 0, ring: 0, step: 0, waiting: 0, played: 0 };
+    var c = Card { there: false, running: false, unused: 0, shaped: false, rates: 0, ring: 0, step: 0, lag: 0, waiting: 0, played: 0 };
     unsafe {
         dsp_look(truncate<u32>(n), borrow mut c as *mut Card as *mut dsp_state);
     }
@@ -369,13 +371,14 @@ struct Pcm {
     origin: u64;   // hw is this less than what dsp.cee has counted
     started: u64;  // by that clock
     mostFree: u64; // since STATUS was last asked
+    lag: u32;      // the card's, of what it has played and nobody has heard yet
     memory: usize; // the vnode, one reference held, of the frames that the program maps; 0 where it writes them
 }
 
 @constant
 fn unset(n: usize) -> Pcm => Pcm {
     n: n, state: OPEN, wide: true, channels: 2, rate: 0, period: 0, buffer: 0, least: 1, startAt: 1, stopAt: 0, stamps: 0,
-    appl: 0, hw: 0, origin: 0, started: 0, mostFree: 0, memory: 0,
+    appl: 0, hw: 0, origin: 0, started: 0, mostFree: 0, lag: 0, memory: 0,
 };
 
 /// Taken before dsp.cee's lock, never inside it.
@@ -395,6 +398,9 @@ static SETTING: Mutex<bool> = Mutex<bool>.constant("alsa.setting\0".ptr as *CCha
 
 fn freeIn(p: borrow Pcm) -> u64 => (p.buffer as u64).saturatingSub(p.appl.saturatingSub(p.hw));
 
+/// So many frames are heard before the next one that the program writes.
+fn delayOf(p: borrow Pcm) -> u64 => p.appl.saturatingSub(p.hw) + (if (p.state == RUNNING || p.state == DRAINING) p.lag as u64 else 0);
+
 /// How far the card is, and what follows from that: a program that came too late, the end of what was to be played, a
 /// card that is gone. ALSA's programs ask often enough that nothing else has to notice it.
 /// Safety: none: dsp.cee's functions may be called at any time.
@@ -404,10 +410,15 @@ fn follow(p: borrow mut Pcm) {
         p.state = DISCONNECTED;
         return;
     }
+    if (!d.shaped && (p.state == PREPARED || p.state == RUNNING)) {
+        p.state = XRUN; // another card has come, and what waited is lost: the program begins again, on the new one
+        return;
+    }
     if (p.state != RUNNING && p.state != DRAINING) {
         return;
     }
     p.hw = d.played.saturatingSub(p.origin);
+    p.lag = if (d.running) d.lag else 0;
     let free = freeIn(borrow *p);
     if (free > p.mostFree) {
         p.mostFree = free;
@@ -837,7 +848,7 @@ unsafe fn status(stream: usize, at: u64) -> i64 {
         seconds(words, 6, stampFor(p.stamps));
         halves(words, 10, p.appl);
         halves(words, 12, p.hw);
-        halves(words, 14, p.appl.saturatingSub(p.hw));
+        halves(words, 14, delayOf(borrow *p));
         halves(words, 16, freeIn(borrow *p));
         halves(words, 18, if (p.mostFree > freeIn(borrow *p)) p.mostFree else freeIn(borrow *p));
         words[22] = p.state;
@@ -982,7 +993,7 @@ unsafe fn pcmIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
                 if (rc != 0) {
                     return rc as i64;
                 }
-                waiting = p.appl.saturatingSub(p.hw);
+                waiting = delayOf(borrow *p);
             }
             return if (req == PCM_HWSYNC) 0 else give(arg, borrow waiting as *u64 as *void, 8);
         }

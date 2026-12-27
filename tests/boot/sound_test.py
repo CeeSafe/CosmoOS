@@ -24,7 +24,10 @@ sides (Goertzel's filter, at the tones played). It requires:
      (tests/linux/lxdsp.c), which sets the rate, the form and the channels;
   g. a Linux program with ALSA's requests (tests/linux/lxalsa.c): half a
      second at the full volume, half a second at half of it, which is an
-     eighth as loud, and half a second that it writes into the device's memory.
+     eighth as loud, and half a second that it writes into the device's memory;
+  h. USB speakers plugged in while the system runs (`usb-audio`, whose sound
+     goes to a file of its own): what is played from then on is heard there and
+     nowhere else, in packets without a gap; pulled out again, the card plays.
 
 Exit 0 PASS, 1 FAIL.
 """
@@ -34,6 +37,7 @@ import functools
 import http.server
 import math
 import os
+import re
 import shutil
 import struct
 import sys
@@ -42,6 +46,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from install_test import Boot, Fail, need  # noqa: E402
+from pci_hotplug_test import Qmp  # noqa: E402
 
 T0 = time.monotonic()
 CARD_RATE = 48000
@@ -125,6 +130,14 @@ def expect(name, got, left, right, seconds, results, loud=LOUD):
     results.append(f"{name}: {left} Hz and {right} Hz for {length:.2f} s")
 
 
+def say(b, pattern, what, timeout=30):
+    """The system's line of this pattern, once it is there."""
+    end = time.monotonic() + timeout
+    while not re.search(pattern, b.text(), re.M) and time.monotonic() < end:
+        time.sleep(0.1)
+    return need(b.text(), pattern, what)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", required=True)
@@ -153,10 +166,12 @@ def main():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     record = os.path.join(args.workdir, "heard.wav")
+    usb = os.path.join(args.workdir, "heard-usb.wav")
     results = []
     b = Boot("sound", args.image, args.workdir, {
         "QEMU_EXTRA": f"-audiodev wav,id=snd,path={record},out.frequency={CARD_RATE},out.channels=2,out.format=s16 "
-                      "-device intel-hda -device hda-output,audiodev=snd",
+                      "-device intel-hda -device hda-output,audiodev=snd "
+                      f"-audiodev wav,id=usbsnd,path={usb},out.frequency={CARD_RATE},out.channels=2,out.format=s16",
     }, args.timeout)
     try:
         b.wait_prompt("the first prompt")
@@ -182,6 +197,19 @@ def main():
         for part in ("card", "refine", "play", "volume", "memory", "late"):
             need(out, rf"^lxalsa: {part} ok$", f"ALSA's part {part}")
         need(out, r"^lx=0$", "the status of ALSA's program")
+        b.run("sleep 1")
+        q = Qmp(b.qmp_path, time.monotonic() + 30)
+        q.cmd("device_add", driver="usb-audio", id="speakers", bus="xhci0.0", audiodev="usbsnd")
+        line = say(b, r"\[ INFO\] usb_audio: (\S+): /dev/dsp plays here$", "the speakers' line")
+        results.append(f"h. {line.group(0)[8:]}")
+        need(b.status("cat /tmp/a.wav > /dev/dsp", "ua"), r"^ua=0$", "a.wav played on them")
+        b.run("sleep 1")
+        need(b.status("cat /tmp/b.wav > /dev/dsp", "ub"), r"^ub=0$", "b.wav played on them")
+        b.run("sleep 1")
+        q.cmd("device_del", id="speakers")
+        say(b, r"\[ INFO\] usb_audio: \S+ removed$", "the speakers' removal")
+        need(b.status("cat /tmp/d.raw > /dev/dsp", "ud"), r"^ud=0$", "d.raw played on the card again")
+        b.run("sleep 1")
     except Fail as e:
         print(f"test-sound: FAIL: {e} (logs in {args.workdir})")
         return 1
@@ -190,8 +218,8 @@ def main():
         srv.shutdown()
     try:
         heard = runs(hear(record, (500, 700, 900, 1200, 1300, 1500, 1750, 2000, 2500, 3000)))
-        if len(heard) != 10:
-            raise Fail(f"heard {len(heard)} sounds, not 10: " +
+        if len(heard) != 11:
+            raise Fail(f"heard {len(heard)} sounds, not 11: " +
                        ", ".join(f"{l}/{r} Hz {n / 50:.2f} s" for l, r, n, _ in heard))
         expect("b. 48000 Hz stereo", heard[0], 500, 1200, 1.0, results)
         expect("c. 11025 Hz mono, 8 bits", heard[1], 700, 700, 1.0, results)
@@ -206,6 +234,13 @@ def main():
         expect("g. a Linux program, ALSA", heard[7], 2500, 2500, 0.5, results)
         expect("g. at half the volume", heard[8], 3000, 3000, 0.5, results, LOUD // 8)
         expect("g. from the device's memory", heard[9], 1750, 1750, 0.5, results)
+        there = runs(hear(usb, (500, 700, 900, 1200, 1300, 1500, 1750, 2000, 2500, 3000)))
+        if len(there) != 2:
+            raise Fail(f"heard {len(there)} sounds from the USB speakers, not 2: " +
+                       ", ".join(f"{l}/{r} Hz {n / 50:.2f} s" for l, r, n, _ in there))
+        expect("h. on USB speakers, 48000 Hz stereo", there[0], 500, 1200, 1.0, results)
+        expect("h. on USB speakers, 11025 Hz mono", there[1], 700, 700, 1.0, results)
+        expect("h. on the card again", heard[10], 1500, 1500, 0.5, results)
     except Fail as e:
         for r in results:
             print(f"test-sound: {r}")
