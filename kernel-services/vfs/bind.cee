@@ -404,7 +404,7 @@ unsafe fn gather(ns: *mut mount_ns, list: *mut Copy, bound: *mut mount) -> i32 {
             break; // it and what came after it are not what was asked for
         }
         if (!x.at.isNull() && !copyOf(list, Ptr.toBorrow(x.at as *vnode).mnt).isNull()) {
-            let c = kmalloc(layoutOf<Copy>().size, KMEM_ZERO) as *mut Copy;
+            let c = kmalloc(layoutOf<Copy>().size, 0) as *mut Copy;
             let copy = kmalloc(layoutOf<mount_ns_ref>().size, KMEM_ZERO) as *mut mount_ns_ref;
             if (c.isNull() || copy.isNull()) {
                 kfree(c as *mut void);
@@ -418,10 +418,7 @@ unsafe fn gather(ns: *mut mount_ns, list: *mut Copy, bound: *mut mount) -> i32 {
                 {
                     let f = Ptr.toBorrowMut(copy);
                     f.opts = x.opts;
-                    let n = Ptr.toBorrowMut(c);
-                    n.from = root;
-                    n.at = x.at;
-                    n.r = copy;
+                    c.write(Copy { next: 0 as *mut Copy, from: root, at: x.at, r: copy, to: 0 as *mut vnode });
                     let before = Ptr.toBorrowMut(last);
                     before.next = c;
                 }

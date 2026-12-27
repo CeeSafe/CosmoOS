@@ -170,19 +170,18 @@ const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 const AT_EACCESS: u32 = 0x200;
 
 /// Safety: the dispatcher's.
-unsafe fn accessAt(a: *mut syscall_args, flags: u32) -> i64 {
+unsafe fn accessAt(dir: i64, named: u64, mode: u32, flags: u32) -> i64 {
     var path = [0u8; 1024];
     let p = borrow mut path as *mut [u8; 1024] as *mut u8 as *mut CChar;
-    var rc = lx_get_path(arg(a, 1), p);
+    var rc = lx_get_path(named, p);
     if (rc != 0) {
         return rc as i64;
     }
     var start = 0 as *mut vnode;
-    rc = baseOf(truncate<i64>(arg(a, 0)), p as *CChar, HANDLE_RIGHT_READ, borrow mut start as *mut *mut vnode);
+    rc = baseOf(dir, p as *CChar, HANDLE_RIGHT_READ, borrow mut start as *mut *mut vnode);
     if (rc != 0) {
         return rc as i64;
     }
-    let mode = truncate<u32>(arg(a, 2));
     if ((mode & (7 ^ NOT)) != 0) {
         vnode_put(start);
         return -EINVAL as i64;
@@ -213,13 +212,19 @@ unsafe fn accessAt(a: *mut syscall_args, flags: u32) -> i64 {
 ///
 /// Safety: the dispatcher's.
 @export("lx_faccessat")
-unsafe fn faccessat(a: *mut syscall_args) -> i64 => accessAt(a, 0);
+unsafe fn faccessat(a: *mut syscall_args) -> i64 => accessAt(truncate<i64>(arg(a, 0)), arg(a, 1), truncate<u32>(arg(a, 2)), 0);
+
+/// x86-64's table only: AArch64 has faccessat alone.
+/// Safety: the dispatcher's.
+@export("lx_access")
+unsafe fn access(a: *mut syscall_args) -> i64 => accessAt(CWD, arg(a, 0), truncate<u32>(arg(a, 1)), 0);
 
 /// Safety: the dispatcher's.
 @export("lx_faccessat2")
 unsafe fn faccessat2(a: *mut syscall_args) -> i64 {
     let flags = truncate<u32>(arg(a, 3));
-    return if ((flags & ((AT_SYMLINK_NOFOLLOW | AT_EACCESS) ^ NOT)) != 0) -EINVAL as i64 else accessAt(a, flags);
+    return if ((flags & ((AT_SYMLINK_NOFOLLOW | AT_EACCESS) ^ NOT)) != 0) -EINVAL as i64
+        else accessAt(truncate<i64>(arg(a, 0)), arg(a, 1), truncate<u32>(arg(a, 2)), flags);
 }
 
 /// Two paths from user memory in one heap block of 2 * VFS_PATH_MAX (two would not fit the kernel stack's frame

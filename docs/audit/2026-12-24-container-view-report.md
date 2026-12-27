@@ -72,6 +72,12 @@ fixed, and all but the last one of this list has a test that fails without the f
 - Passed as well: `make test-net-login` on x86-64; `make host-test`, with every fuzz target for 1,000 runs; and `lxns` on release kernels of both processors, whose new parts fail on the system before the fixes.
 - The analyser has nothing new to say on either architecture.
 
+GitHub's first run of this found what the above had not covered. Two tests said how things had been: `test-busybox`,
+that a remount is refused, and `test-net-login` on ARM64, that `rm` of a file on a mount for reading asks nothing
+(`access` answers `EROFS` now, as on Linux, so BusyBox's `rm` asks). That it did not ask on x86-64 showed that `access`
+there, its own call, had only ever said whether a name exists; it is `faccessat` now. And the analyser took a record
+that is allocated zeroed for one with garbage in it; the record is written whole.
+
 ## Gaps
 
 - No user namespace: only a privileged program makes a container, and its root is uid 0 (SEC-22).

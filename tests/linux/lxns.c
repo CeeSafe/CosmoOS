@@ -159,6 +159,10 @@ static void binds(void)
     /* Nor by way of a file opened there. */
     char path[64];
     long fd = sc4(LX_openat, AT, "/tmp/ns/b/f", RDONLY, 0);
+    CHECK(sc3(LX_faccessat, AT, "/tmp/ns/b/f", 2) == -E_ROFS && sc3(LX_faccessat, AT, "/tmp/ns/b/f", 4) == 0);
+#ifdef __x86_64__
+    CHECK(sc2(LX_access, "/tmp/ns/b/f", 2) == -E_ROFS && sc2(LX_access, "/tmp/ns/b/f", 0) == 0 && sc2(LX_access, "/tmp/ns/b/f", 1) == -E_ACCES);
+#endif
     CHECK(fd >= 0 && look(join3(path, "/proc/self/fd/", fd, "")) == 0 && sc4(LX_openat, AT, path, RDWR, 0) == -E_ROFS);
     CHECK(sc3(LX_fchmodat, AT, path, 0600) == -E_ROFS && sc1(LX_close, fd) == 0);
     CHECK(mount_("/tmp/ns/b", "/tmp/ns/c", 0, MS_MOVE) == 0 && look("/tmp/ns/b/f") == -E_NOENT);

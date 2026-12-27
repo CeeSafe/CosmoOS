@@ -1010,7 +1010,7 @@ def stage_stick(b, results, sha):
     out = b.run(f"ls /media /media/DCIM; sha256sum '/media/dcim/{STICK_NAME.upper()}'; df /media")
     need(out, rf"^{re.escape(STICK_NAME)}$", "the picture's name")
     need(out, rf"^{sha}  ", "the picture's SHA-256, by its name in the other case")
-    out = b.run("touch /media/x; rm /media/DCIM/*; ls /media/DCIM | wc -l")
+    out = b.run("touch /media/x; rm -f /media/DCIM/*; ls /media/DCIM | wc -l")
     if len(re.findall(r"Read-only file system", out)) != 2:
         raise Fail(f"the stick took a write: {out!r}")
     need(out, r"^1$", "the picture still there")
