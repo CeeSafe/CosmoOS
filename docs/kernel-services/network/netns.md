@@ -100,7 +100,7 @@ the `net` privilege.
 |---|---|
 | `rp_filter` | whom it believes. 1: a datagram is dropped unless what answers its sender would leave by this interface; 2: unless there is a way to the sender at all; 0, the start: anyone |
 | `arp_notify` | 1: it says to its neighbours that it has its address, when it gets one or comes up, so that they forget who had it before |
-| `forwarding` | what `net.ipv4.ip_forward` says; writing something else is `-EINVAL`, for the machine forwards as a whole |
+| `forwarding`, `route_localnet` | what `net.ipv4.ip_forward` says; writing something else is `-EINVAL`, for the machine forwards as a whole |
 
 `all` and `default` read 0 and cannot be written.
 
@@ -116,9 +116,30 @@ it, without an IP header. It is for the groups that
 gets one without, as on Linux; root has raw sockets. A network has at most
 1024 of them for each of the two protocols; one more is `ENOMEM`.
 
-This is what Docker and Podman set up with address translation rules of
-their own. Those rules (nftables, iptables) are not here, so a container
-tool is told to set none.
+## A published port
+
+A port of the machine's can lead to a guest's (`nat_pf_add`, `design.md`,
+"Inbound port forwarding"), and since 2026-12-24 (`published-ports`):
+
+- **The machine's own programs reach it too**, by 127.0.0.1 or an address
+  of the machine's. Their `connect` goes to the guest itself, with the
+  address that the guest answers to, also when the socket was bound to
+  127.0.0.1, whose port it keeps (a datagram socket is refused with
+  `EADDRINUSE` when another one has that address and port); `getpeername`, and `recvfrom` of a
+  datagram, say what was asked for (`nat_pf_dialled`, `socket.dialled`). A
+  datagram that is sent without a
+  `connect` is not led on.
+- **One can be for the machine alone** (`nat_pf_publish`, `here` in
+  `struct cosmo_netctl`): it is found by a program that asks for 127.0.0.1
+  and by nothing that comes in from outside.
+
+There are 16 of them on the machine. A guest does not reach another
+through a published port, only by its own address.
+
+Docker and Podman set this up with rules of nftables or iptables, which
+CosmoOS does not have. `nft` is a program here that takes the rules that
+Podman's network tool writes, and puts in force the ones that publish a
+port ([userland design](../../userland/design.md), "nft").
 
 ## By which calls
 
@@ -147,7 +168,7 @@ whose name is taken there (`EEXIST`).
 - Abstract `AF_UNIX` names belong to a root directory here and not to a
   network. Containers have both of their own.
 - `vlan`, `macvlan`, `dummy` and the other kinds of link; more settings of
-  an interface than the three above, and any of IPv6's; user namespaces, so it takes a
+  an interface than the four above, and any of IPv6's; user namespaces, so it takes a
   privilege (SEC-22).
 
 ## Invariants

@@ -5200,6 +5200,13 @@ See the [history index](README.md).
   - `/var/tmp`, on the disk; `NoNewPrivs` and `Seccomp` in `status`.
   - `lxtest`: `seal_tests`, `attribute_tests`.
   - Report: `docs/audit/2026-12-24-image-storage-report.md`.
+- **Published ports** (2026-12-24, `published-ports`):
+  - A port that the machine forwards to a guest is reached by the machine's
+    own programs too (`nat_pf_dialled`), and can be for them alone.
+  - `nft`, in CeeSafe: the part of Linux's that Podman's network tool uses.
+  - `/etc/hosts`.
+  - `test_nft`, `test_nat`, `test_socket`, `test_tap`.
+  - Report: `docs/audit/2026-12-24-published-ports-report.md`.
 - **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
   version 16):
   - CFS-40: a file's map was a list of at most 4096 runs, loaded and

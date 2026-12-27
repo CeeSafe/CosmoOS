@@ -1,10 +1,9 @@
 /*
  * socket.h - Sockets: the kernel API shared by system calls and tests.
  *
- * struct socket is a kobject with the io type, so a connected stream
- * socket in a handle table answers read/write/close. Every ksock_*
- * call blocks (wait queues) and runs in thread context; sock->lock
- * serialises callers and protocol locks nest inside it.
+ * struct socket is a kobject with the io type, so a connected stream socket in a handle table answers read/write/close.
+ * Every ksock_* call blocks (wait queues) and runs in thread context; sock->lock serialises callers and protocol locks
+ * nest inside it.
  */
 
 #ifndef KERNEL_SOCKET_H
@@ -51,6 +50,7 @@ struct socket {
     uint32_t linger, broadcast, sndbuf;   /* SO_LINGER's seconds (0: none), SO_BROADCAST, SO_SNDBUF: atomic accessors only */
     uint32_t nonblock, wakers;  /* a property of the object, shared by every handle (a bool); sock_wake_ref's: both atomic */
     struct mutex lock;
+    struct netaddr dialled;     /* the forwarded port a connect named, whose guest it is connected to; family 0: none */
     uint32_t uid;               /* creator's effective uid, informational (reserved ports are judged on the
                                    caller's credentials at bind time) */
     uint32_t netns;             /* the network it is of (netns.cee), held: its maker's, an accepted one's its listener's */

@@ -5,7 +5,8 @@
  *   join     a network entered by its file (setns), by one thread of two; a file that holds one nobody is in
  *   bridge   two networks on a bridge: to one another, and to the machine
  *   out      through the machine to its own network, once net.ipv4.ip_forward says so, and not before
- *            and what the machine asks of them is answered then too, while it is no more open to them than before
+ *            and what the machine asks of them is answered then too, while it is no more open to them than before;
+ *            a port of the machine's leads to one, for a program that is bound to 127.0.0.1 too
  *   moves    what an interface is called and where it goes: up in the same message, by which name, and which stay
  *   leaves   what a program sent last arrives though its network has nobody left; a zombie has no network
  *   wall     a firewall of its own: what it refuses, another does not
@@ -495,6 +496,13 @@ static int mirror(long s)
     long c = sc4(LX_accept4, s, 0, 0, 0), n;
     while ((n = sc3(LX_read, c, b, sizeof(b))) > 0)
         CHECK(sc3(LX_write, c, b, n) == n);
+    sc1(LX_close, c);
+    return 0;
+}
+static int mirrors_of(long s)   /* the three that `out` makes; then it lets go of its network */
+{
+    for (int i = 0; i < 3; i++)
+        mirror(s);
     return 0;
 }
 
@@ -568,11 +576,11 @@ static int on_bridge(void)
 {
     CHECK(address("eth0", g_at, 24) == 0 && up("eth0") == 0 && up("lo") == 0 && gateway(IP(10, 77, 1, 1)) == 0);
     long t = bound(STREAM, 0, 7074);
-    CHECK(sc2(LX_listen, t, 1) == 0);
+    CHECK(sc2(LX_listen, t, 4) == 0);
     turn();
-    long pid = start(0, mirror, t);
+    long pid = start(0, mirrors_of, t);
     sc1(LX_close, t);
-    (void)pid;   /* it ends with the connection, or with this network's first process */
+    (void)pid;   /* it ends with the last connection, or with this network's first process */
     return echoer(bound(DGRAM, 0, 7074));
 }
 static int asks(void)
@@ -609,6 +617,36 @@ static void bridged(void)
     CHECK(pings(IP(10, 77, 1, 2), 4) && echoes(IP(10, 77, 1, 2), 7074, 4));
 }
 
+/* The machine's port `port` leads to the guest's 7074, for the machine's own programs by 127.0.0.1; or no longer. */
+static int publish(int proto, int port, int on)
+{
+    struct { uint16_t version, op; uint8_t proto, here; uint16_t port, to, zero; uint32_t guest; } c =
+        { 11, on ? 1 : 2, (uint8_t)proto, on ? 1 : 0, (uint16_t)port, on ? 7074 : 0, 0, on ? IP(10, 77, 1, 2) : 0 };
+    long fd = sc4(LX_openat, AT, "/dev/net/tapctl", 1, 0), n = sc3(LX_write, fd, &c, 16);
+    sc1(LX_close, fd);
+    return n == 16;
+}
+
+/* What a program of the machine's says to such a port, from any address or from 127.0.0.1 alone, comes back, and from
+ * whom it was sent to. */
+static int led(int type, int port, uint32_t from)
+{
+    struct sockaddr_in4 to = { INET, PORT(port), LOOPBACK, { 0 } }, who = { 0 };
+    char got[8] = { 0 };
+    int ok = 0;
+    uint32_t n = 16;
+    long s = bound(type, from, 0);
+    if (sc3(LX_connect, s, &to, 16) == 0 && sc3(LX_getpeername, s, &who, &n) == 0 && who.ip == LOOPBACK && who.port == PORT(port))
+        for (int tries = 6; !ok && tries--;) {
+            sc3(LX_write, s, "hello", 6);
+            n = 16;
+            ok = ready(s, 500) && sc6(LX_recvfrom, s, got, 8, 0, &who, &n) == 6 && same(got, "hello") &&
+                 (type == STREAM || (who.ip == LOOPBACK && who.port == PORT(port)));
+        }
+    sc1(LX_close, s);
+    return ok;
+}
+
 static void out(void)
 {
     next(&g_pair[1]);
@@ -616,6 +654,8 @@ static void out(void)
     CHECK(sc2(LX_listen, t, 1) == 0 && put("/proc/sys/net/ipv4/ip_forward", "1\n") == 2);
     CHECK(echoes(IP(10, 77, 1, 2), 7074, 4) && pings(IP(10, 77, 1, 2), 4) && mirrors(IP(10, 77, 1, 2), 7074));
     CHECK(over(&g_pair[1]));
+    CHECK(publish(17, 7079, 1) && led(DGRAM, 7079, 0) && led(DGRAM, 7079, LOOPBACK) && publish(17, 7079, 0));
+    CHECK(publish(6, 7079, 1) && led(STREAM, 7079, 0) && led(STREAM, 7079, LOOPBACK) && publish(6, 7079, 0));
     end(pid);
     sc1(LX_close, s);
     sc1(LX_close, t);

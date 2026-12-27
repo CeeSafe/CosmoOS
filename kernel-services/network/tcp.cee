@@ -2307,7 +2307,16 @@ unsafe fn accept(p: *mut tcp_pcb, owner: *mut socket) -> *mut tcp_pcb {
 /// tcp.h's tcp_connect: the SYN sent; completion through sock_wake. A refused open is told here (-EPERM).
 /// Safety: `p` is a live pcb; `remote` points to a netaddr.
 @export("tcp_connect")
-unsafe fn connect(p: *mut tcp_pcb, remote: *netaddr) -> i32 {
+unsafe fn connect(p: *mut tcp_pcb, remote: *netaddr) -> i32 => connectAs(p, remote, false);
+
+/// The same to a guest whose port the machine leads there from an address of its own (nat_pf_dialled): a pcb bound to
+/// 127.0.0.1 has its port and leaves from the address of the way there, since the guest would answer to no loopback.
+/// Safety: as tcp_connect.
+@export("tcp_connect_guest")
+unsafe fn connectGuest(p: *mut tcp_pcb, remote: *netaddr) -> i32 => connectAs(p, remote, true);
+
+/// Safety: as tcp_connect.
+unsafe fn connectAs(p: *mut tcp_pcb, remote: *netaddr, led: bool) -> i32 {
     let r = Ptr.toBorrow(remote);
     if (!speaks(p, r.family)) {
         return -EAFNOSUPPORT;
@@ -2320,7 +2329,7 @@ unsafe fn connect(p: *mut tcp_pcb, remote: *netaddr) -> i32 {
     local.family = r.family; // a dual pcb's :: is any IPv4 address too, and both are all zeros
     var words: [u32; 5] = [0; 5];
     let localAt = naOf(borrow mut words, borrow local);
-    if (netaddr_is_unspecified(localAt as *netaddr)) {
+    if (netaddr_is_unspecified(localAt as *netaddr) || (led && ntohl(Ptr.toBorrow(localAt as *netaddr).v4) >> 24 == 127)) {
         if (local.family == AF_INET) {
             let src = ipv4_source_for(net, r.v4);
             if (src == 0) {

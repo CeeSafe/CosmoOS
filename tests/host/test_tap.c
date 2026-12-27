@@ -472,8 +472,11 @@ void nat_guest_purge(uint32_t guest_ip) { note(18, guest_ip); }
 
 static int g_rc_pool[] = { 0, 0, 0, -EINVAL, -EEXIST, -ENOSPC };
 
-int nat_pf_add(uint8_t proto, uint16_t host_port, uint32_t guest_ip, uint16_t guest_port)
+static bool g_here;   /* what the last forward was, and every one that is listed */
+
+int nat_pf_publish(uint8_t proto, uint16_t host_port, uint32_t guest_ip, uint16_t guest_port, bool here)
 {
+    g_here = here;
     note(19, ((uint64_t)proto << 48) | ((uint64_t)host_port << 32) | guest_ip);
     note(19, guest_port);
     int rc = g_rc_pool[pick(6)];
@@ -492,6 +495,7 @@ unsigned nat_pf_list(struct nat_pf_rule *out, unsigned max)
     unsigned n = pick(5) == 0 ? max : pick(6);
     for (unsigned i = 0; i < n; i++) {
         out[i].proto = pick(2) ? IPPROTO_TCP : IPPROTO_UDP;
+        out[i].here = g_here;
         out[i].host_port = (uint16_t)next();
         out[i].guest_port = (uint16_t)next();
         out[i].guest_ip = (uint32_t)next();
@@ -941,7 +945,7 @@ static void op_ctl_write(void)
         c.guest_port = pick(8) == 0 ? 0 : (uint16_t)(1 + pick(60000));
         c.guest_addr = pick(8) == 0 ? 0 : IPV4_ADDR(10, 0, 3 + pick(8), 15);
         if (pick(12) == 0)
-            c.reserved = 1;
+            c.here = 2;   /* neither for everybody nor for the machine alone */
         if (pick(12) == 0)
             c.reserved2 = 1;
         memcpy(b, &c, sizeof(c));
@@ -1165,6 +1169,32 @@ static void tap_bench(void)
 /* IPV4_SET, written whole: the machine's interface gets the address, the mask from the prefix and the gateway, after
  * its DHCP client stops; loopback, an unknown name, a bad prefix, a zero address, a reserved byte or a wrong length
  * change nothing. */
+/* A port for the machine's own programs alone: passed on as such, and listed so. */
+static void test_forward_here(void)
+{
+    give_privs();
+    struct cosmo_netctl c = { .version = COSMO_NETCTL_VERSION, .op = COSMO_NETCTL_FORWARD_ADD, .proto = COSMO_NETCTL_PROTO_TCP,
+                              .host_port = 8080, .guest_port = 80, .guest_addr = IPV4_ADDR(10, 88, 0, 2) };
+    for (unsigned here = 0; here < 3; here++) {
+        c.here = (uint8_t)here;
+        g_here = !here;
+        int64_t rc;
+        do                       /* the stand-in refuses some */
+            rc = g_ctl_ops->write(NULL, 0, &c, sizeof(c));
+        while (here < 2 && rc < 0);
+        EXPECT(here < 2 ? rc == (int64_t)sizeof(c) && g_here == (here == 1) : rc == -EINVAL);
+    }
+    static uint8_t buf[65536];
+    struct cosmo_netctl_list l;
+    do {
+        EXPECT(g_ctl_ops->read(NULL, 0, buf, sizeof(buf)) > 0);
+        memcpy(&l, buf, sizeof(l));
+    } while (l.count == 0);
+    struct cosmo_netctl_rule r;
+    memcpy(&r, buf + sizeof(l), sizeof(r));
+    EXPECT(r.here == g_here);
+}
+
 static void test_ipv4_set(void)
 {
     kobject_init(&g_eth0.obj, &g_static_type);
@@ -1385,6 +1415,7 @@ static void test_net6(void)
 
 static const struct host_test tests[] = {
     { "tap digest", test_digest },
+    { "tapctl forward here", test_forward_here },
     { "tapctl ipv4 set", test_ipv4_set },
     { "tapctl ipv6", test_ip6 },
     { "tapctl ipv6 network", test_net6 },

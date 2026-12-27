@@ -156,6 +156,12 @@ struct netif *netif_connected(uint32_t net, uint32_t dst)
     return NULL;
 }
 
+bool netif_owns_ipv4(uint32_t net, uint32_t addr)
+{
+    EXPECT(net == 0);
+    return addr == uplink_ip();
+}
+
 /* The host's sockets: a port is held when the policy says so (or every port, to exhaust the range). */
 static uint64_t g_policy;
 static bool g_all_ports_taken;
@@ -954,8 +960,57 @@ static void nat_bench(void)
     printf("  bench nat_out (a flow behind thirty) %.1f ns, nat_in (its reply) %.1f ns\n", out[4], in[4]);
 }
 
+/* A port published for the machine's own programs alone, beside one for everybody: who from outside reaches which, and
+ * where a connection from here goes. */
+static void test_published(void)
+{
+    static uint8_t buf[200];
+    unsigned ihl;
+    uint16_t total;
+    nat_pf_clear();
+    nat_flush();
+    g_policy = 0;
+    g_fail_in = -1;
+    EXPECT(nat_pf_publish(IPPROTO_TCP, 8300, guest_ip(0), 80, true) == 0);
+    EXPECT(nat_pf_publish(IPPROTO_TCP, 8301, guest_ip(1), 81, false) == 0);
+    EXPECT(nat_pf_publish(IPPROTO_TCP, 8300, guest_ip(1), 80, false) == -EEXIST);
+    struct nat_pf_rule rules[NAT_PF_MAX];
+    EXPECT(nat_pf_list(rules, NAT_PF_MAX) == 2 && rules[0].here && !rules[1].here);
+    for (unsigned k = 0; k < 2; k++) {
+        struct dgram d = { .proto = IPPROTO_TCP, .tcp_flags = TH_SYN, .ttl = 64, .src = A(8, 8, 4, 4), .dst = uplink_ip(),
+                           .sport = 50011, .dport = (uint16_t)(8300 + k) };
+        unsigned len = build(&d, buf, &ihl, &total);
+        struct mbuf *m = m_getcl();
+        m_append(m, buf, len);
+        bool taken = nat_in(&g_nifs[UPLINK], m, (const struct ipv4_hdr *)buf, ihl, total);
+        EXPECT(taken == (k == 1));
+        if (!taken)
+            m_freem(m);
+    }
+    const struct {
+        uint32_t ip;
+        uint16_t port, to;
+        uint8_t proto;
+    } dial[] = {
+        { INADDR_LOOPBACK_N, 8300, 80, IPPROTO_TCP }, { INADDR_LOOPBACK_N, 8301, 81, IPPROTO_TCP },
+        { A(10, 0, 2, 15), 8301, 81, IPPROTO_TCP },   { A(127, 9, 9, 9), 8300, 80, IPPROTO_TCP },
+        { A(10, 0, 2, 15), 8300, 0, IPPROTO_TCP },    { INADDR_LOOPBACK_N, 8300, 0, IPPROTO_UDP },
+        { A(8, 8, 4, 4), 8301, 0, IPPROTO_TCP },      { INADDR_LOOPBACK_N, 8302, 0, IPPROTO_TCP },
+    };
+    for (unsigned i = 0; i < sizeof(dial) / sizeof(dial[0]); i++) {
+        uint32_t ip = dial[i].ip;
+        uint16_t port = dial[i].port;
+        bool taken = nat_pf_dialled(dial[i].proto, &ip, &port);
+        EXPECT(taken == (dial[i].to != 0));
+        EXPECT(taken ? ip == guest_ip(port - 80) && port == dial[i].to : ip == dial[i].ip && port == dial[i].port);
+    }
+    nat_pf_clear();
+    nat_flush();
+}
+
 static const struct host_test tests[] = {
     { "nat digest", test_digest },
+    { "nat published", test_published },
 };
 
 int main(void)

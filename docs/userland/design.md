@@ -603,6 +603,42 @@ restart; a line in `/etc/rc` or a service does that.
 does, so an unprivileged `ip` is refused where Linux's would answer
 (inventory).
 
+## nft (`userland/system/nft.cee`; containers)
+
+Podman's network tool, Netavark, hands the rules of a container's network to
+a program of this name. CosmoOS has no nftables. Of what those rules do, the
+machine does most by itself: it translates what containers send, forwards
+between its networks and answers their name server. So `nft` knows two
+commands, the two that Netavark gives:
+
+- `nft -j -f -` takes a JSON document from standard input, all of it or
+  nothing. Rules that the machine keeps by itself are written down. A `dnat`
+  rule publishes ports, which become forwards of the kernel's
+  (`/dev/net/tapctl`): for everybody, or with `daddr 127.0.0.1` for the
+  machine alone. That counts in the rule itself or in the rules that lead to
+  its chain, when every way there asks for it. Ranges are taken, 64 ports in all, of which the kernel has
+  room for 16.
+- `nft -j list table inet NAME` shows what was written down, with the handles
+  by which Netavark takes its own rules away again.
+
+A rule that would do something else is refused, with what it was, and nothing
+of its document counts: one that was kept and is not in force would be a
+promise broken. That is so for networks that are to be isolated from each
+other, for a port on one address of the machine's, for rules and chains that
+drop (`vmctl filter` has the machine's firewall), and for any table but
+`netavark`: the rules are read as Netavark means them, chains and all.
+
+What is written down is in `/run/nft.state`, a line for each chain and rule,
+replaced by a rename under a lock (`/run/nft.lock`). It lasts as long as the
+kernel's forwards do, until the machine stops. When the kernel refuses a
+forward, the ones made before it are taken back and the old state stays. A
+container that goes without a word takes its network along, and the kernel its
+forwards; so both commands first take the rules out whose forwards are gone,
+and no port is given back that somebody else has by now.
+
+`/etc/hosts` is in the base system since then: a container's own is made from
+it.
+
 ## Mounting (shell completeness S6)
 
 `mount` and `umount` are BusyBox's, over the Linux personality's

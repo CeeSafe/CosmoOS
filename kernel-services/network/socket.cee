@@ -137,6 +137,7 @@ extern "C" {
         /// Wake references held (sock_wake_ref), and GONE once the socket's release has run.
         wakers: AtomicU32;
         lock: mutex;
+        dialled: netaddr;
         uid: u32;
         netns: u32;
     }
@@ -231,6 +232,8 @@ extern "C" {
 extern "C" {
     /// udp.cee: connect(2) and getsockname(2) of a datagram socket.
     fn udp_connect(pcb: *mut udp_pcb, remote: *netaddr) -> i32;
+    fn udp_connect_guest(pcb: *mut udp_pcb, remote: *netaddr) -> i32;
+    fn tcp_connect_guest(pcb: *mut tcp_pcb, remote: *netaddr) -> i32;
     fn udp_local(pcb: *udp_pcb, out: *mut netaddr);
     /// netlink.cee: a netlink socket is a datagram one whose addresses and messages are its own.
     fn netlink_attach(s: *mut socket, protocol: i32) -> i32;
@@ -253,7 +256,9 @@ extern "C" {
     /// udp.cee and raw.cee: a send with what one message asks; and the oldest thing said of a datagram that failed.
     fn udp_sendto_via(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr, via: *net_via) -> i32;
     fn netaddr_is_unspecified(a: *netaddr) -> bool;
+    fn netaddr_equal(a: *netaddr, b: *netaddr) -> bool;
     fn raw_set_name(pcb: *mut raw_pcb, peer: bool, a: *netaddr) -> i32;
+    fn nat_pf_dialled(proto: u8, ip: *mut u32, port: *mut u16) -> bool;
     fn raw_get_name(pcb: *mut raw_pcb, peer: bool, out: *mut netaddr) -> bool;
     fn raw_filter(pcb: *mut raw_pcb, set: bool, words: *mut u32);
     fn raw_sendto_via(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr, via: *net_via) -> i32;
@@ -334,6 +339,8 @@ const CAP_NET_BIND: u32 = 0x8000000A; // cred.h's CRED_CAP(10)
 const CAP_NET_RAW: u32 = 0x8000000D; // cred.h's CRED_CAP(13)
 /// ip.h.
 const IPPROTO_ICMP: i32 = 1;
+const IPPROTO_TCP: u8 = 6;
+const IPPROTO_UDP: u8 = 17;
 const IPPROTO_ICMPV6: i32 = 58;
 /// socket.h's enum socket_state.
 const SS_UNCONNECTED: u32 = 0;
@@ -888,6 +895,33 @@ unsafe fn plainAddr(s: *mut socket, addr: *netaddr, words: borrow mut [u32; 5]) 
     return plain as *netaddr;
 }
 
+/// The connect itself: to `at`, or to the guest whose port the machine leads there. What was asked for is what
+/// getpeername says then, and recvfrom of a datagram.
+/// Safety: `s` is a live inet socket under its lock; `at` points to a netaddr.
+unsafe fn dial(s: *mut socket, at: *netaddr) -> i32 {
+    let b = Ptr.toBorrowMut(s);
+    let dgram = b.kind == SOCK_DGRAM;
+    let udp = borrow mut b.udp as *mut udp_pcb;
+    var room = [0u32; 5];
+    let to = borrow mut room as *mut [u32; 5] as *mut netaddr;
+    copyAddr(to, at);
+    let t = Ptr.toBorrowMut(to);
+    let led = netOf(s) == 0 && Ptr.toBorrow(at).family as i32 == AF_INET && nat_pf_dialled(
+        if (dgram) IPPROTO_UDP else IPPROTO_TCP, borrow mut t.v6 as *mut in6_addr as *mut u32, borrow mut t.port as *mut u16,
+    );
+    let rc = if (!led) (if (dgram) udp_connect(udp, at) else tcp_connect(b.tcp, at))
+        else if (dgram) udp_connect_guest(udp, to as *netaddr) else tcp_connect_guest(b.tcp, to as *netaddr);
+    if (rc == 0) { // else it is connected to whom it was
+        let asked = borrow mut b.dialled as *mut netaddr;
+        if (led) {
+            copyAddr(asked, at);
+        } else {
+            clearAddr(asked);
+        }
+    }
+    return rc;
+}
+
 /// An address the socket tells its program: an IPv6 socket names an IPv4 one in IPv6's way.
 /// Safety: `s` is a live socket; `a` is null or points to a netaddr of the caller's.
 unsafe fn named(s: *mut socket, a: *mut netaddr) {
@@ -1061,7 +1095,7 @@ unsafe fn connect(s: *mut socket, addr: *netaddr) -> i32 {
     var rc: i32 = 0;
     let state = Ptr.toBorrowMut(s).state;
     if (Ptr.toBorrowMut(s).kind == SOCK_DGRAM) {
-        rc = udp_connect(borrow mut Ptr.toBorrowMut(s).udp as *mut udp_pcb, at);
+        rc = dial(s, at);
         if (rc == 0) {
             setState(s, SS_CONNECTED);
         }
@@ -1081,7 +1115,7 @@ unsafe fn connect(s: *mut socket, addr: *netaddr) -> i32 {
             rc = connectOutcome(s);
         }
     } else {
-        rc = tcp_connect(Ptr.toBorrowMut(s).tcp, at);
+        rc = dial(s, at);
         if (rc == 0 && io_nonblocking(nonblockOf(s))) {
             let st = tcp_state_of(Ptr.toBorrowMut(s).tcp);
             if (st == TCP_SYN_SENT || st == TCP_SYN_RCVD) {
@@ -1272,6 +1306,7 @@ unsafe fn fault(
     errorDelivered(s, token);
     if (!from.isNull()) {
         copyAddr(from, borrow Ptr.toBorrow(what as *net_info).dst as *[u32; 5] as *netaddr);
+        asDialled(s, from);
         named(s, from);
     }
     if (!flags.isNull() && whole > len) {
@@ -1296,6 +1331,16 @@ unsafe fn queueOf(s: *mut socket) -> *mut mbufq =>
         Ptr.toBorrowMut(s).raw,
     ).rxq as *mut mbufq
         else borrow mut Ptr.toBorrowMut(s).udp.rxq as *mut mbufq;
+
+/// `from` as the program knows it: a guest that a published port led to answers as that port.
+/// Safety: `s` is a live inet socket; `from` is null or the sender of a datagram of its.
+unsafe fn asDialled(s: *mut socket, from: *mut netaddr) {
+    let b = Ptr.toBorrowMut(s);
+    if (!from.isNull() && b.kind == SOCK_DGRAM && b.dialled.family != 0 &&
+        netaddr_equal(from as *netaddr, borrow b.udp.remote as *netaddr)) {
+        copyAddr(from, borrow b.dialled as *netaddr);
+    }
+}
 
 /// The next datagram of a datagram or raw socket, waited for: its bytes and sender, and its length when it is longer
 /// than `len` (then `cut`), or an errno, or `none` at a shut-down socket.
@@ -1344,6 +1389,7 @@ unsafe fn datagram(
             return w as i64;
         }
     }
+    asDialled(s, from);
     named(s, from);
     cut = truncate<u64>(whole) > len as u64;
     return if (cut && (how & TRUNC) == 0) truncate<i64>(len) else whole;
@@ -1797,7 +1843,9 @@ unsafe fn getPeerName(s: *mut socket, out: *mut netaddr) -> i32 {
     if (Ptr.toBorrowMut(s).state != SS_CONNECTED) {
         return -ENOTCONN;
     }
-    if (kind == SOCK_DGRAM) {
+    if (Ptr.toBorrow(s as *socket).dialled.family != 0) {
+        copyAddr(out, borrow Ptr.toBorrowMut(s).dialled as *netaddr);
+    } else if (kind == SOCK_DGRAM) {
         copyAddr(out, borrow Ptr.toBorrowMut(s).udp.remote as *netaddr);
     } else {
         copyAddr(out, borrow Ptr.toBorrow(Ptr.toBorrowMut(s).tcp as *tcp_pcb).remote as *netaddr);

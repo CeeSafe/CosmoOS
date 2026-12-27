@@ -90,7 +90,7 @@ struct cosmo_netctl {
     uint16_t version;      /* COSMO_NETCTL_VERSION */
     uint16_t op;           /* COSMO_NETCTL_FORWARD_* */
     uint8_t  proto;        /* COSMO_NETCTL_PROTO_TCP / UDP */
-    uint8_t  reserved;     /* must be 0 */
+    uint8_t  here;         /* 1: only the machine's own programs, by 127.0.0.1, reach it; 0: everybody */
     uint16_t host_port;    /* host byte order */
     uint16_t guest_port;   /* host byte order (ignored by DEL) */
     uint16_t reserved2;    /* must be 0 */
@@ -130,7 +130,7 @@ struct cosmo_netctl_list {
 
 struct cosmo_netctl_rule {
     uint8_t  proto;
-    uint8_t  reserved;
+    uint8_t  here;
     uint16_t host_port;    /* host byte order */
     uint16_t guest_port;   /* host byte order */
     uint16_t reserved2;

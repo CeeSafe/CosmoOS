@@ -807,6 +807,8 @@ PORTS = [
      "vmctl's network commands, port-forward, filter and flows (moved from vmctl.c with IPv6's rules, NET-5)", None, False),
     ("userland/system/ip.cee", "userland/system/ip.c",
      "ip: addresses, links, routes and neighbours shown, and IPv6's changed (userland.mk's USER_CEE_PROGRAMS)", None, False),
+    ("userland/system/nft.cee", "userland/system/nft.c",
+     "nft: the ports that Netavark publishes for containers (docs/userland/design.md)", None, False),
     ("userland/system/netcfg.cee", "userland/system/netcfg.c",
      "netcfg: the DHCP leases, and /etc/resolv.conf from them (userland.mk's USER_CEE_PROGRAMS)", None, False),
     ("pkg/pkgparse.cee", "pkg/pkgparse.c",

@@ -54,6 +54,7 @@ extern "C" {
     }
     struct nat_pf_rule {
         proto: u8;
+        here: bool;
         host_port: u16;
         guest_port: u16;
         guest_ip: u32;
@@ -99,6 +100,7 @@ extern "C" {
     fn netparse_l4_view(b: *u8, avail: u32) -> u64;
     fn netparse_ipv4_quote(q: *u8, ihl: *mut u32) -> bool;
     fn ipv4_output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32;
+    fn netif_owns_ipv4(net: u32, addr: u32) -> bool;
     fn netif_connected(net: u32, dst: u32) -> *mut netif;
     /// Called under the conntrack lock: each takes its own transport's spin lock, never NAT's, and does not sleep.
     @effects()
@@ -189,9 +191,11 @@ struct Table {
 static NAT: IrqSpinLock<Table> =
     IrqSpinLock<Table>.constant("nat\0".ptr as *CChar, Table { entries: [noEntry(); 256], portNext: PORT_MIN });
 
-/// One port-forward rule: a client dialling `hostPort` on any host address is forwarded to guestIp:guestPort.
+/// One port-forward rule: a client dialling `hostPort` on any host address is forwarded to guestIp:guestPort. One that
+/// is `here` alone was published on 127.0.0.1: only the machine's own programs reach it (nat_pf_dialled).
 struct Pf {
     inUse: bool;
+    here: bool;
     proto: u8;
     hostPort: u16;
     guestIp: u32;
@@ -199,7 +203,7 @@ struct Pf {
 }
 
 @constant
-fn noPf() -> Pf => Pf { inUse: false, proto: 0, hostPort: 0, guestIp: 0, guestPort: 0 };
+fn noPf() -> Pf => Pf { inUse: false, here: false, proto: 0, hostPort: 0, guestIp: 0, guestPort: 0 };
 
 struct PfTable {
     rules: [Pf; 16];
@@ -790,7 +794,8 @@ unsafe fn dnatIn(
         var guestIp: u32 = 0;
         var guestPort: u16 = 0;
         for (i in 0..PF_MAX) {
-            if (!hasRule && pf.rules[i].inUse && pf.rules[i].proto == proto && pf.rules[i].hostPort == hostPort) {
+            if (!hasRule && !pf.rules[i].here && pf.rules[i].inUse && pf.rules[i].proto == proto &&
+                pf.rules[i].hostPort == hostPort) {
                 guestIp = pf.rules[i].guestIp;
                 guestPort = pf.rules[i].guestPort;
                 hasRule = true;
@@ -968,7 +973,13 @@ fn pfClear() {
 /// nat.h's nat_pf_add: 0, -EINVAL (a bad field, or the target not on a guest tap's subnet), -EEXIST or -ENOSPC.
 /// Safety: netif_connected returns a referenced interface or null.
 @export("nat_pf_add")
-fn pfAdd(proto: u8, hostPort: u16, guestIp: u32, guestPort: u16) -> i32 {
+fn pfAddAll(proto: u8, hostPort: u16, guestIp: u32, guestPort: u16) -> i32 =>
+    pfAdd(proto, hostPort, guestIp, guestPort, false);
+
+/// nat.h's nat_pf_publish: the same, or for the machine's own programs alone.
+/// Safety: as pfAddAll.
+@export("nat_pf_publish")
+fn pfAdd(proto: u8, hostPort: u16, guestIp: u32, guestPort: u16, here: bool) -> i32 {
     if ((proto != IPPROTO_TCP && proto != IPPROTO_UDP) || hostPort == 0 || guestPort == 0 || guestIp == 0) {
         return -EINVAL;
     }
@@ -1000,7 +1011,7 @@ fn pfAdd(proto: u8, hostPort: u16, guestIp: u32, guestPort: u16) -> i32 {
     if (free == NONE) {
         return -ENOSPC;
     }
-    pf.rules[free] = Pf { inUse: true, proto: proto, hostPort: hostPort, guestIp: guestIp, guestPort: guestPort };
+    pf.rules[free] = Pf { inUse: true, here: here, proto: proto, hostPort: hostPort, guestIp: guestIp, guestPort: guestPort };
     return 0;
 }
 
@@ -1029,6 +1040,30 @@ fn pfDel(proto: u8, hostPort: u16) -> bool {
         }
     }
     return true;
+}
+
+/// nat.h's nat_pf_dialled: the machine's own program connects to `*ip`:`*port`, and when that is a forwarded port on an
+/// address of the machine's the two become the guest's. Its packets then leave with the address the guest answers, where
+/// one from 127.0.0.1 would be dropped on the way.
+/// Safety: `ip` and `port` are the caller's own.
+@export("nat_pf_dialled")
+unsafe fn pfDialled(proto: u8, ip: *mut u32, port: *mut u16) -> bool {
+    let to = ip.read();
+    let loop4 = (ntohl(to) >> 24) == 127;
+    if (!loop4 && !netif_owns_ipv4(0, to)) {
+        return false;
+    }
+    var guard = PF.lock();
+    let pf = guard.data();
+    for (i in 0..PF_MAX) {
+        let r = borrow pf.rules[i];
+        if (r.inUse && r.proto == proto && r.hostPort == port.read() && (loop4 || !r.here)) {
+            ip.write(r.guestIp);
+            port.write(r.guestPort);
+            return true;
+        }
+    }
+    return false;
 }
 
 /// nat.h's nat_guest_purge: every rule targeting the guest and every entry whose guest side it is, under the rules'
@@ -1071,6 +1106,7 @@ unsafe fn pfList(out: *mut nat_pf_rule, max: u32) -> u32 {
             o.host_port = pf.rules[i].hostPort;
             o.guest_port = pf.rules[i].guestPort;
             o.guest_ip = pf.rules[i].guestIp;
+            o.here = pf.rules[i].here;
             n += 1;
         }
     }
@@ -1168,7 +1204,7 @@ unsafe fn pfParseApply(cfg: *CChar) {
             ok = pfNum(s, borrow mut p, borrow mut gport, 65535);
         }
         if (ok) {
-            pfAdd(proto, truncate<u16>(hport), gip, truncate<u16>(gport)); // a duplicate or a tap not yet up: skipped
+            pfAddAll(proto, truncate<u16>(hport), gip, truncate<u16>(gport)); // a duplicate or a tap not yet up: skipped
         } else {
             var buffer: [u8; 256] = [0; 256];
             var line = TextWriter.create(mut buffer[..]);

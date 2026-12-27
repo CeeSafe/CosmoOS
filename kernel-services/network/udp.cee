@@ -496,6 +496,34 @@ unsafe fn connect(pcb: *mut udp_pcb, remote: *netaddr) -> i32 {
     return 0;
 }
 
+/// The same to a guest whose port the machine leads there from an address of its own (nat_pf_dialled): a pcb bound to
+/// 127.0.0.1 keeps its port and has the address of the way there from now on, since the guest would answer to no
+/// loopback; -EADDRINUSE where another one has both.
+/// Safety: as udp_connect.
+@export("udp_connect_guest")
+unsafe fn connectGuest(pcb: *mut udp_pcb, remote: *netaddr) -> i32 {
+    let l = Ptr.toBorrowMut(pcb);
+    if ((l.local.v4 & 0xff) == 127) { // in the order of the network
+        let from = ipv4_source_for(l.use_.net, Ptr.toBorrow(remote).v4);
+        if (from == 0) {
+            return -ENETUNREACH;
+        }
+        var words: [u32; 5] = [0; 5];
+        let at = addrIn(borrow mut words);
+        let s = spin_lock_irqsave(pcbsLock());
+        copyAddr(at, borrow l.local as *netaddr);
+        let moved = Ptr.toBorrowMut(at);
+        moved.v4 = from;
+        if (portInUse(l.local.port, at as *netaddr, borrow l.use_ as *net_use, true)) {
+            spin_unlock_irqrestore(pcbsLock(), s);
+            return -EADDRINUSE; // as bind has it: of two sockets of one address and port, one would get the other's answers
+        }
+        l.local.v4 = from;
+        spin_unlock_irqrestore(pcbsLock(), s);
+    }
+    return connect(pcb, remote);
+}
+
 /// getsockname(2) of a datagram socket: its own address and port. A connected one that was bound to no address says the
 /// one its datagrams leave from now, as Linux does.
 /// Safety: `pcb` is a pcb udp_pcb_init made; `out` points to a writable netaddr.
