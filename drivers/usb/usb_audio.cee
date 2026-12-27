@@ -24,6 +24,18 @@ extern "C" {
     fn thread_sleep_ns(ns: u64);
 }
 
+@header("kernel/timer.h")
+extern "C" {
+    // One-shot; the callback runs in interrupt context.
+    struct timer {}
+    @effects()
+    fn timer_setup(t: *mut timer, f: extern "C" fn(*mut timer, *mut void), arg: *mut void);
+    @effects()
+    fn timer_start(t: *mut timer, delayNs: u64);
+    @effects()
+    fn timer_cancel_sync(t: *mut timer) -> bool;
+}
+
 @header("kernel/dsp_types.h")
 extern "C" {
     @effects(sleep)
@@ -69,6 +81,8 @@ const GET_CUR: u8 = 0x81;
 const GET_MIN: u8 = 0x82;
 const GET_MAX: u8 = 0x83;
 const RANGE: u8 = 0x02;
+const NUMERATOR: u16 = 0x0100; // a clock multiplier's
+const DENOMINATOR: u16 = 0x0200;
 const FREQUENCY: u16 = 0x0100; // an endpoint's sampling frequency, and in 2.0 a clock's; a selector's choice too
 const MUTE: u16 = 0x0100;
 const VOLUME: u16 = 0x0200;
@@ -268,13 +282,16 @@ struct Shared {
     next: u32;      // the packet to submit next: they go round
     busy: [bool; 240];
     asking: bool;   // the feedback request is out
+    waiting: bool;  // the timer runs
 }
 
 /// One device. Everything but the lock's contents is set by probe before dsp.cee knows the card, and only read after.
 struct Audio {
     udev: *mut usb_device;
     f: Function;
-    clock: u8;      // 2.0: the unit that has the rate
+    clock: u8;      // 2.0: the unit that has the rate,
+    up: u32;        // times this,
+    down: u32;      // over that
     pace: u32;      // packets a second
     count: u32;     // packets that go round
     frame: u32;     // bytes of the device's
@@ -282,6 +299,7 @@ struct Audio {
     rates: u32;
     ring: *mut u8;
     packets: *mut *mut Packet; // PACKETS of them, null past `count`, and the one for the device's word on its clock
+    again: timer;   // C state, zero-filled when made
     state: Box<IrqSpinLock<Shared>, KernelHeap>;
 }
 
@@ -327,6 +345,7 @@ fn signed16(low: u8, high: u8) -> i32 {
 }
 
 /// Submits every packet that is back, with the ring's next samples or silent. Whether another step of the ring went.
+/// A packet that is not taken goes with the next that comes back; when none is out, the timer sees to it.
 /// Safety: under the lock; any context.
 unsafe fn feed(a: borrow Audio, s: borrow mut Shared, silent: bool) -> bool {
     let before = s.place / STEP;
@@ -338,9 +357,14 @@ unsafe fn feed(a: borrow Audio, s: borrow mut Shared, silent: bool) -> bool {
         p.req.len = frames * a.frame;
         p.req.quiet = (s.next + 1) % (a.count / PARTS) != 0;
         s.busy[s.next as usize] = true;
-        if (usb_submit(borrow mut p.req as *mut usb_request) != 0) {
+        let rc = usb_submit(borrow mut p.req as *mut usb_request);
+        if (rc != 0) {
             s.busy[s.next as usize] = false;
-            break; // it is going
+            if (rc != -ENODEV && !s.waiting && !anyBusy(borrow *s)) {
+                s.waiting = true;
+                timer_start(borrow a.again as *timer as *mut timer, (LEAD / PARTS) as u64 * 1000000);
+            }
+            break;
         }
         s.part = due & 0xffff;
         s.next = (s.next + 1) % a.count;
@@ -391,6 +415,28 @@ fn packetDone(r: *mut usb_request) {
             let s = guard.data();
             s.busy[p.index as usize] = false;
             step = feed(a, s, false);
+            ask(a, s);
+        }
+        if (step) {
+            dsp_moved();
+        }
+    }
+}
+
+/// No packet was taken a while ago, and none is out that would come back: another try.
+/// Safety: started by feed with the device's state, which undo keeps until timer_cancel_sync has returned.
+@callback
+@context(irq)
+fn tryAgain(t: *mut timer, arg: *mut void) {
+    unsafe {
+        let a = Ptr.toBorrow(arg as *Audio);
+        var step = false;
+        {
+            var guard = a.state.lock();
+            let s = guard.data();
+            s.waiting = false;
+            step = feed(a, s, false);
+            ask(a, s);
         }
         if (step) {
             dsp_moved();
@@ -479,7 +525,10 @@ fn audioPrepare(arg: *mut void, rate: u32) -> i32 {
 
 fn anyOut(a: borrow Audio) -> bool {
     var guard = a.state.lock();
-    let s = guard.data();
+    return anyBusy(guard.data());
+}
+
+fn anyBusy(s: borrow Shared) -> bool {
     for (i in 0..PACKETS) {
         if (s.busy[i]) {
             return true;
@@ -530,9 +579,11 @@ unsafe fn choose(a: borrow Audio, setting: u8) -> i32 {
 /// Safety: thread context.
 unsafe fn setRate(a: borrow Audio, rate: u32) -> i32 {
     var b: [u8; 64] = [0; 64];
-    b[0] = truncate<u8>(rate);
-    b[1] = truncate<u8>(rate >> 8);
-    b[2] = truncate<u8>(rate >> 16);
+    let source = truncate<u32>(rate as u64 * a.down as u64 / a.up as u64);
+    b[0] = truncate<u8>(source);
+    b[1] = truncate<u8>(source >> 8);
+    b[2] = truncate<u8>(source >> 16);
+    b[3] = truncate<u8>(source >> 24);
     if (a.f.v2) {
         let _ = choose(a, 0);
         if (a.f.several) {
@@ -556,9 +607,10 @@ unsafe fn setRate(a: borrow Audio, rate: u32) -> i32 {
 
 // ---- Probe and remove ----
 
-/// 2.0: the clock of the terminal, past the selectors and multipliers before it; 0 when there is none.
+/// 2.0: the clock of the terminal, past the selectors before it and the multipliers, which `up` and `down` then hold; 0
+/// when there is none. A multiplier that says nothing of itself is taken for one that changes nothing.
 /// Safety: thread context.
-unsafe fn clockOf(a: borrow Audio, p: Slice<u8>) -> u8 {
+unsafe fn clockOf(a: borrow mut Audio, p: Slice<u8>) -> u8 {
     let t = unitOf(p, a.f.control, INPUT_TERMINAL, a.f.terminal, 0);
     var id: u8 = if (t.length >= 8) t[7] else 0;
     for (hop in 0..4) {
@@ -567,6 +619,17 @@ unsafe fn clockOf(a: borrow Audio, p: Slice<u8>) -> u8 {
         }
         let m = unitOf(p, a.f.control, CLOCK_MULTIPLIER, id, 0);
         if (m.length != 0) {
+            var n: [u8; 64] = [0; 64];
+            var d: [u8; 64] = [0; 64];
+            if (read2(a, id, SET_CUR, NUMERATOR, mut n, 2) == 2 && read2(a, id, SET_CUR, DENOMINATOR, mut d, 2) == 2) {
+                let up = a.up as u64 * le16(n[0..2], 0) as u64;
+                let down = a.down as u64 * le16(d[0..2], 0) as u64;
+                if (up == 0 || down == 0 || up > 0xffff || down > 0xffff) {
+                    return 0;
+                }
+                a.up = truncate<u32>(up);
+                a.down = truncate<u32>(down);
+            }
             id = m[4];
             continue;
         }
@@ -579,6 +642,21 @@ unsafe fn clockOf(a: borrow Audio, p: Slice<u8>) -> u8 {
         id = s[4 + b[0] as usize];
     }
     return 0;
+}
+
+/// 2.0: the rates that come out of the clock at `low` to `high` hertz, every `by`.
+fn ratesOf(a: borrow Audio, low: u32, high: u32, by: u32) -> u32 {
+    var is: u32 = 0;
+    for (i in 0..11u32) {
+        let source = RATES[i as usize] as u64 * a.down as u64;
+        if (source % a.up as u64 == 0 && source / a.up as u64 <= 0xffffffff) {
+            let at = truncate<u32>(source / a.up as u64);
+            if (at >= low && at <= high && (by <= 1 || (at - low) % by == 0)) {
+                is |= 1u32 << i;
+            }
+        }
+    }
+    return is;
 }
 
 /// 2.0: the rates that the clock can have, or the one it has.
@@ -595,14 +673,14 @@ unsafe fn clockRates(a: borrow mut Audio) -> u32 {
             if (at + 12 > said.length) {
                 break;
             }
-            is |= ratesIn(le32(said, at), le32(said, at + 4), le32(said, at + 8));
+            is |= ratesOf(a, le32(said, at), le32(said, at + 4), le32(said, at + 8));
         }
         a.f.several = le16(said, 0) != 1 || le32(said, 2) != le32(said, 6);
     }
     if (is == 0 && read2(a, a.clock, SET_CUR, FREQUENCY, mut b, 4) == 4) {
         a.f.several = false;
         let one = le32(b[0..4], 0);
-        is = ratesIn(one, one, 0);
+        is = ratesOf(a, one, one, 0);
     }
     return is;
 }
@@ -671,9 +749,10 @@ unsafe fn turnUpOne(a: borrow Audio, id: u8, value: u16) {
 fn makeAudio(udev: *mut usb_device, f: Function) -> Result<Box<Audio, KernelHeap>, AllocError> {
     let shared = IrqSpinLock<Shared>.create("usb-audio\0".ptr as *CChar, Shared {
         on: false, place: 0, nominal: 0, now: 0, part: 0, next: 0, busy: [false; 240], asking: false,
+        waiting: false,
     })?;
     return Box.createIn(KernelHeap {}, Audio {
-        udev: udev, f: f, clock: 0, pace: 0, count: 0, frame: f.channels * f.bytes, most: 0, rates: 0, ring: 0 as *mut u8,
+        udev: udev, f: f, clock: 0, up: 1, down: 1, pace: 0, count: 0, frame: f.channels * f.bytes, most: 0, rates: 0, ring: 0 as *mut u8,
         packets: 0 as *mut *mut Packet, state: shared,
     });
 }
@@ -810,6 +889,7 @@ unsafe fn undo(raw: *mut Audio) -> bool {
         let s = guard.data();
         s.on = false;
     }
+    let _ = timer_cancel_sync(borrow mut a.again as *mut timer);
     if (!a.packets.isNull() && !takeBack(a)) {
         usb_note_quarantine(a.udev, "usb_audio\0".ptr as *CChar, (a.count * a.most * a.frame) as usize);
         return false;
@@ -838,6 +918,7 @@ fn audioProbe(udev: *mut usb_device, intf: *mut usb_interface, id: *usb_id) -> i
     match (makeAudio(udev, f)) {
         Ok(state) => {
             let raw = Box.intoRaw(state);
+            unsafe { timer_setup(borrow mut Ptr.toBorrowMut(raw).again as *mut timer, tryAgain, raw as *mut void); }
             let rc = unsafe { start(raw) };
             if (rc != 0) {
                 if (unsafe { undo(raw) }) {

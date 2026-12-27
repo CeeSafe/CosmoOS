@@ -573,7 +573,9 @@ The device is a card of `/dev/dsp`, used as soon as it is plugged in
   so that from then on the ring goes by as fast as it is heard: were the lead
   filled from the ring at once, a program that has written 20 ms would be told
   that they are played. What `place` says is the byte that goes out next, and
-  the 32 ms are the card's `lag`.
+  the 32 ms are the card's `lag`. A packet that the controller does not take,
+  as when nothing can be mapped for it, goes with the next that comes back;
+  when none is out, a timer tries again after 4 ms.
 - **A clock of its own.** Most converters have one, which is never quite the
   computer's: at a constant number of frames their buffer would run dry or
   over every few minutes. Such a device says on an endpoint of the other
@@ -582,7 +584,9 @@ The device is a card of `/dev/dsp`, used as soon as it is plugged in
   set is ignored.
 - **The rate.** In 1.0 the pipe takes it, once its setting is chosen. In 2.0 a
   clock does, which must not change while the pipe is there. The rates are the
-  descriptors' or the clock's answer, as far as a packet has room for them.
+  descriptors' or the clock's answer, as far as a packet has room for them. A
+  clock multiplier in between is asked for its two factors, and the clock is
+  set to what the multiplier makes the rate of.
 - **Loudness.** The driver unmutes the device and leaves its volume as it is,
   unless that is the least it can be: then it goes to the middle. The volume
   that programs set is `dsp.cee`'s.

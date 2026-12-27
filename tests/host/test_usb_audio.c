@@ -17,6 +17,7 @@
 #include <kernel/kmalloc.h>
 #include <kernel/log.h>
 #include <kernel/thread.h>
+#include <kernel/timer.h>
 
 #include <drivers/ceesafe_driver.h>
 #include <drivers/usb.h>
@@ -77,6 +78,7 @@ static struct sim {
     uint8_t ranges[2 + 12 * 4];    /* 2.0: the answer to RANGE */
     unsigned ranges_len;
     uint8_t pin;                   /* a clock selector's */
+    uint16_t up, down;             /* a clock multiplier's, or 0: it says nothing of them */
     bool muted, before;            /* by the unit with the volumes, and in 2.0 by the one before it */
     int16_t volume[3], low, high;
     bool refuses_rate, keeps, hostile;
@@ -86,6 +88,7 @@ static struct sim {
     unsigned answer_len;
     int answer_status;
     unsigned asked, refuses;       /* so many packets are not taken */
+    unsigned unasked;              /* and so many requests on the feedback pipe */
     size_t quarantined;
     /* What the device was given: bytes, and the frames of each packet. */
     uint8_t heard[4 << 20];
@@ -172,6 +175,10 @@ int usb_control_msg(struct usb_device *u, uint8_t type, uint8_t request, uint16_
         b[0] = S.pin;
         return 1;
     }
+    if (g_v2 && index == 0x1300 && (value == 0x0100 || value == 0x0200) && type == 0xa1 && request == 0x01 && len == 2) {
+        memcpy(b, value == 0x0100 ? &S.up : &S.down, 2);
+        return S.up == 0 && S.down == 0 ? -EPIPE : 2;
+    }
     unsigned ch = value & 0xff;
     if (index == 0x0a00 && value == 0x0100 && type == 0x21 && request == 0x01 && len == 1) {
         S.muted = b[0] != 0;
@@ -254,6 +261,10 @@ int usb_submit(struct usb_request *r)
         memset(r->buf, 0xee, r->len);
     if (!(r->ep & 0x80) && S.refuses != 0) {
         S.refuses--;
+        return -ENOSPC;
+    }
+    if ((r->ep & 0x80) && S.unasked != 0) {
+        S.unasked--;
         return -ENOSPC;
     }
     EXPECT(p->n < 254);                                /* the controller's ring */
@@ -342,7 +353,36 @@ static void tick(void)
         tell(&S.out);
     }
 }
-static void ms(unsigned n) { for (unsigned i = 0; i < 8 * n; i++) tick(); }
+static void timers(void);
+static void ms(unsigned n) { for (unsigned i = 0; i < 8 * n; i++) tick(), timers(); }
+
+/* The driver's only timer, in the same time. */
+static struct { struct timer *t; timer_fn fn; void *arg; uint64_t due; bool on; unsigned fired; } g_timer;
+void timer_setup(struct timer *t, timer_fn fn, void *arg)
+{
+    g_timer.t = t, g_timer.fn = fn, g_timer.arg = arg, g_timer.on = false, g_timer.fired = 0;
+}
+void timer_start(struct timer *t, uint64_t delay_ns)
+{
+    EXPECT(t == g_timer.t && !g_timer.on && delay_ns >= 1000000);
+    g_timer.due = S.now + delay_ns / 125000;
+    g_timer.on = true;
+}
+bool timer_cancel_sync(struct timer *t)
+{
+    EXPECT(t == g_timer.t && harness_locks_held() == 0);
+    bool was = g_timer.on;
+    g_timer.on = false;
+    return was;
+}
+static void timers(void)
+{
+    if (g_timer.on && S.now >= g_timer.due) {
+        g_timer.on = false;
+        g_timer.fired++;
+        g_timer.fn(g_timer.t, g_timer.arg);
+    }
+}
 
 static uint64_t g_slept_ns;
 static bool g_frozen;              /* no packet moves */
@@ -540,7 +580,7 @@ static int probe(void)
             }
     return -ENOENT;
 }
-static void nothing_held(void) { EXPECT(g_kmallocs == 0 && S.out.n == 0 && S.back.n == 0 && C.arg == NULL && harness_locks_held() == 0); }
+static void nothing_held(void) { EXPECT(g_kmallocs == 0 && S.out.n == 0 && S.back.n == 0 && C.arg == NULL && !g_timer.on && harness_locks_held() == 0); }
 static void finish(void)
 {
     g_driver->remove(&g_udev);
@@ -706,6 +746,16 @@ static void a_clock_of_its_own(void)
     }
     finish();
 
+    /* A question that the controller does not take is put again with the next packet. */
+    SET_UP(wide, USB_SPEED_FULL);
+    answer(97u << 14, 3);
+    EXPECT(probe() == 0 && C.prepare(C.arg, 96000) == 0);
+    S.unasked = 2;
+    go();
+    play(1100);
+    EXPECT(S.unasked == 0 && S.asked >= 240 && frames_in(100, 1000) == 97000);
+    finish();
+
     /* It gets no more than fits in a packet, though it asks. */
     SET_UP(wide, USB_SPEED_FULL);
     answer(100u << 14, 3);
@@ -775,6 +825,30 @@ static void the_clocks_of_the_second_version(void)
     a_second(48000, 8, 2, 1000, false);
     finish();
 
+    /* A multiplier: the clock is set to what it makes the rate of. One of no factor is no clock. */
+    static const uint8_t half[] = { 2, 0, 0x22, 0x56, 0, 0, 0x22, 0x56, 0, 0, 0, 0, 0, 0,              /* 22050, 24000 */
+                                    0xc0, 0x5d, 0, 0, 0xc0, 0x5d, 0, 0, 0, 0, 0, 0 };
+    SET_UP(eight, USB_SPEED_HIGH);
+    memcpy(S.ranges, half, S.ranges_len = sizeof(half));
+    S.up = 4, S.down = 2;
+    EXPECT(probe() == 0 && C.rates == (bit(44100) | bit(48000)));
+    EXPECT(C.prepare(C.arg, 48000) == 0 && S.rate == 24000 && C.prepare(C.arg, 44100) == 0 && S.rate == 22050);
+    finish();
+    SET_UP(eight, USB_SPEED_HIGH);
+    S.clock_rate = 12288000;
+    S.up = 1, S.down = 256;
+    EXPECT(probe() == 0 && C.rates == bit(48000));
+    a_second(48000, 8, 2, 1000, false);
+    finish();
+    for (unsigned i = 0; i < 2; i++) {
+        SET_UP(eight, USB_SPEED_HIGH);
+        S.clock_rate = 48000;
+        S.up = i, S.down = 1 - i;
+        EXPECT(probe() == -ENODEV && logged("no rate that can be played"));
+        nothing_held();
+        usb_audio_module_shutdown();
+    }
+
     /* Steps of 1000 leave 44100 out; a selector that points nowhere leaves no clock. */
     static const uint8_t steps[] = { 1, 0, 0x40, 0x9c, 0, 0, 0x80, 0xbb, 0, 0, 0xe8, 3, 0, 0 };        /* 40000 to 48000 */
     SET_UP(eight, USB_SPEED_HIGH);
@@ -841,6 +915,33 @@ static void interruptions(void)
     S.refuses = 9;
     play(300);
     EXPECT(S.refuses == 0 && is_sound(4 * frames_in(0, 32), 0, frames_in(32, S.npackets - 32)) && S.npackets >= 280);
+
+    /* Also when not even the first is, and none is out that could come back: a while later they go, and no sound is lost.
+     * A stop in between ends that, and a start after it begins anew. */
+    C.run(C.arg, false);
+    ms(40);
+    EXPECT(S.out.n == 0);
+    S.nheard = 0, S.npackets = 0, g_timer.fired = 0;
+    S.refuses = 3;
+    go();
+    EXPECT(S.out.n == 0 && g_timer.on && C.place(C.arg) == 0);
+    play(300);
+    EXPECT(S.refuses == 0 && g_timer.fired == 3 && S.npackets >= 280 && is_sound(0, 0, frames_in(0, S.npackets)));
+    C.run(C.arg, false);
+    ms(40);
+    S.refuses = 1;
+    go();
+    C.run(C.arg, false);
+    ms(40);
+    EXPECT(S.out.n == 0 && !g_timer.on && S.refuses == 0);
+    S.refuses = 1;
+    go();
+    C.run(C.arg, false);
+    S.refuses = 1;
+    go();                                               /* with the timer still running */
+    EXPECT(g_timer.on && S.out.n == 0);
+    play(100);
+    EXPECT(S.out.n != 0);
 
     /* Packets that never go are taken back before the rate is set; and when they are not given back, it is not. */
     C.run(C.arg, false);

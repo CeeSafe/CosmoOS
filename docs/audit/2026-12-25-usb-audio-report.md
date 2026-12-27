@@ -42,6 +42,9 @@ again when they go.
 Each of the 80 faults put into the new code on purpose made a test fail, but for two that change nothing that can be
 heard.
 
+The pull request's review found two more, each now with its test: a start whose first packet was not taken stayed silent
+for good, and a clock behind a multiplier was set to the rate itself.
+
 ## Validation
 
 - Whole boots with four CPUs under QEMU: x86-64 247.0 s, ARM64 298.7 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.
