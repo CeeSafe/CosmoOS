@@ -296,6 +296,7 @@ bool selftest_process_selftest(const char **reason)
     if (status == -1)
         return true;
     CHECK(status == 0);
+    CHECK(process_late_sheds() == 0);   /* each of them freed its memory itself (P34) */
     return true;
 }
 

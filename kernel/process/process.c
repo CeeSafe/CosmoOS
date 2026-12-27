@@ -1447,6 +1447,50 @@ static void leaving_locked(struct process *p, struct thread *self)
             sched_wake(t);
 }
 
+/*
+ * What `p` holds goes: its address space, its handles and its working directory. Before the state that waitpid reaps on
+ * (EXITED) is published, so by the time anyone can learn that this process has exited -- its waiter, its parent, a
+ * kill(pid, 0) -- its frames are free, its text no longer holds its program busy (-ETXTBSY: a program that waited for a
+ * child and rewrote its binary was refused 10 times in 4,200, docs/audit/next-subsystem-exit-space.md), its locks are
+ * given up, its ports free and its pipes at their end (P40). Nothing reads a zombie's space, and release and
+ * thread_clear_tid accept NULL; /proc reads its sizes (P38), so the pointers are cleared under `p->lock`. Its last
+ * thread does it in its own turn: the reaper, which is one for all, took seconds. Done twice, it does nothing.
+ */
+#if CONFIG_SELFTEST
+static unsigned g_late_sheds;   /* atomic; the reaper found a space to free */
+unsigned process_late_sheds(void) { return __atomic_load_n(&g_late_sheds, __ATOMIC_RELAXED); }
+#endif
+
+static void process_shed(struct process *p)
+{
+    arch_irq_state_t s = spin_lock_irqsave(&p->lock);
+    struct vm_space *space = p->space;
+    struct exec_record *rec = p->exec_rec;   /* holds the program's file */
+    struct vnode *cwd = p->cwd_locked;
+    p->space = NULL;
+    p->exec_rec = NULL;
+    p->cwd_locked = NULL;
+    if (space != NULL && this_cpu()->cur_space == space) {
+        vm_space_switch(space, &kernel_space);   /* a thread with no space runs on the kernel's (arch_switch) */
+        this_cpu()->cur_space = &kernel_space;
+    }
+    spin_unlock_irqrestore(&p->lock, s);
+    if (space != NULL)
+        vm_space_put(space);
+    exec_record_put(rec);
+    process_vfork_release(p);   /* a vfork parent stops waiting once nothing runs on its space */
+    handle_table_destroy(&p->handles);
+    if (cwd)
+        vnode_put(cwd);
+}
+
+/* The last thread of `p` to leave: once the others are gone too, which may stand on its space still. */
+static void process_last_leaves(struct process *p)
+{
+    wait_event(&p->exec_wq, __atomic_load_n(&p->nr_threads, __ATOMIC_ACQUIRE) == 1);
+    process_shed(p);
+}
+
 void process_exit(int status)
 {
     struct thread *self = thread_current();
@@ -1473,6 +1517,8 @@ void process_exit(int status)
     if (last)
         domain_end(p);
     trace_gone(self, status);
+    if (last)
+        process_last_leaves(p);
     thread_exit(status);
 }
 
@@ -1508,21 +1554,18 @@ void process_thread_exit(int status)
         p->exit_status = status;
     }
     spin_unlock_irqrestore(&p->lock, s);
-    /*
-     * The joiner is woken *after* this thread stops being counted, so that
-     * a caller whose join has returned may immediately create another
-     * thread: waking first left nr_live still counting this one, and a
-     * program that joined PROCESS_MAX_THREADS threads and then created
-     * more was refused -EAGAIN for slots it had already released. (Found by
-     * thrtest under the GIC variant's schedule, where it fails and the
-     * default one passes.) The user copy and the futex cannot run under
-     * p->lock -- the copy may fault and the futex takes its own lock -- so
-     * this is last rather than inside the critical section.
-     */
+    /* The joiner is woken *after* this thread stops being counted, so that a caller whose join has returned may
+     * immediately create another thread: waking first left nr_live still counting this one, and a program that
+     * joined PROCESS_MAX_THREADS threads and then created more was refused -EAGAIN for slots it had already
+     * released. (Found by thrtest under the GIC variant's schedule, where it fails and the default one passes.) The
+     * user copy and the futex cannot run under p->lock -- the copy may fault and the futex takes its own lock -- so
+     * this is last rather than inside the critical section. */
     thread_clear_tid(self);
     if (last)
         domain_end(p);
     trace_gone(self, status);
+    if (last)
+        process_last_leaves(p);
     thread_exit(status);
 }
 
@@ -1562,11 +1605,9 @@ int process_add_thread(struct process *p, const struct arch_user_regs *regs, uin
         thread_put(t);
         return -EAGAIN;
     }
-    /* A thread created while the process is stopped belongs to a
-     * stopped process: it parks at its first return to user mode like
-     * every other. Without this it would count towards `nr_live` and
-     * never towards `nr_stopped`, so the process would never be *fully*
-     * stopped and a parent's waitpid(WUNTRACED) would wait for ever. */
+    /* A thread created while the process is stopped belongs to a stopped process: it parks at its first return to
+     * user mode like every other. Without this it would count towards `nr_live` and never towards `nr_stopped`, so
+     * the process would never be *fully* stopped and a parent's waitpid(WUNTRACED) would wait for ever. */
     t->sig_must_stop = p->stopped;
     seccomp_inherit(t, cur);
     thread_set_nice(t, p->nice);
@@ -1631,14 +1672,10 @@ bool process_is_init(const struct process *p)
     return is;
 }
 
-/*
- * Security S20 (shell completeness S5): a signal to init needs
- * PRIV_SYS_ADMIN on top of cred_may_signal's rule. Init's signals end the
- * system -- SIGTERM reboots, SIGUSR1 halts, SIGUSR2 powers off, and one it
- * has no handler for kills it, which ends the boot -- so sending one is
- * reboot(2)'s act and takes reboot(2)'s privilege. Signal 0, the probe,
- * changes nothing and keeps the plain rule.
- */
+/* Security S20 (shell completeness S5): a signal to init needs PRIV_SYS_ADMIN on top of cred_may_signal's rule.
+ * Init's signals end the system -- SIGTERM reboots, SIGUSR1 halts, SIGUSR2 powers off, and one it has no handler
+ * for kills it, which ends the boot -- so sending one is reboot(2)'s act and takes reboot(2)'s privilege. Signal 0,
+ * the probe, changes nothing and keeps the plain rule. */
 bool process_may_signal(const struct process *sender, const struct process *target, int sig)
 {
     if (!cred_may_signal(&sender->cred, &target->cred))
@@ -1666,11 +1703,8 @@ static struct process *find_init_locked(struct process *except)
     return NULL;
 }
 
-/*
- * Reaper context, once every thread of `p` is gone. Children are handed
- * to init or to the kernel; `p` becomes a zombie its parent must collect,
- * or is dropped at once when it has no parent.
- */
+/* Reaper context, once every thread of `p` is gone. Children are handed to init or to the kernel; `p` becomes a
+ * zombie its parent must collect, or is dropped at once when it has no parent. */
 #if CONFIG_DEBUG
 static void reap_hold_at(struct process *p, unsigned point);
 #endif
@@ -1678,36 +1712,10 @@ static void reap_hold_at(struct process *p, unsigned point);
 void process_last_thread_gone(struct process *p)
 {
     process_itimer_stop(p);   /* no SIGALRM for a process with no thread to take it */
-    /*
-     * The address space goes first: before the table lock, and before
-     * the state that waitpid reaps on (EXITED) is published. So by the time
-     * anyone can learn that this process has exited -- its waiter, its
-     * parent, a kill(pid, 0) -- its frames are free and its text no
-     * longer holds its program busy (-ETXTBSY). It used to go only at
-     * release, when the last reference dropped, which a waiter could
-     * outrun: a program that waited for a child and rewrote its binary
-     * was refused 10 times in 4,200 (docs/audit/next-subsystem-exit-space.md).
-     * Placed after EXITED is set, a parent already looking still reaped
-     * mid-teardown. Nothing reads a zombie's space: its threads are
-     * gone, every syscall uses the caller's own, and release and
-     * thread_clear_tid accept NULL. /proc reads its sizes (P38): so the
-     * pointer is cleared under `p->lock` and the space put after it, and
-     * a reader holding the lock sees the space whole or not at all.
-     */
-    arch_irq_state_t ss = spin_lock_irqsave(&p->lock);
-    struct vm_space *space = p->space;
-    p->space = NULL;
-    spin_unlock_irqrestore(&p->lock, ss);
-    if (space != NULL)
-        vm_space_put(space);
-    process_vfork_release(p);   /* a vfork parent stops waiting once nothing runs on its space */
-    /* The handles too: whoever learns of the exit finds its locks given
-     * up, its ports free and its pipes at their end (P40). */
-    handle_table_destroy(&p->handles);
-    if (p->cwd_locked) {
-        vnode_put(p->cwd_locked);
-        p->cwd_locked = NULL;
-    }
+#if CONFIG_SELFTEST
+    __atomic_add_fetch(&g_late_sheds, p->space != NULL, __ATOMIC_RELAXED);
+#endif
+    process_shed(p);   /* its last thread has: this is for one that never ran */
 #if CONFIG_DEBUG
     reap_hold_at(p, 1);   /* the space and the handles are gone and EXITED not yet published */
 #endif
@@ -1758,10 +1766,9 @@ void process_last_thread_gone(struct process *p)
     bool zombie = parent != NULL;
     if (!zombie)
         __atomic_store_n(&p->reaped, true, __ATOMIC_RELEASE);
-    /* A session leader takes its session's terminal with it: nothing
-     * left can claim it back, and the processes still on it are told
-     * the line dropped. Read here because the session fields live under
-     * this lock; the hangup happens after it is released. */
+    /* A session leader takes its session's terminal with it: nothing left can claim it back, and the processes
+     * still on it are told the line dropped. Read here because the session fields live under this lock; the hangup
+     * happens after it is released. */
     bool was_session_leader = p->pid == p->sid;
     pid_t leaving_sid = p->sid;
     spin_unlock_irqrestore(&g_process_table_lock, ts);
@@ -1795,13 +1802,9 @@ int process_wait_exit(struct process *p)
 /* --- Phase 9: wait, kill, cwd, introspection --- */
 
 /* Parent lock held. */
-/*
- * What `waitpid` reports about one child. A stop or a continue is
- * reported *without* reaping, and cleared as it is, so a parent polling
- * with NOHANG does not see the same stop for ever; a stop only once
- * every thread has parked, or a shell would take the terminal back
- * while a thread of the job was still running.
- */
+/* What `waitpid` reports about one child. A stop or a continue is reported *without* reaping, and cleared as it is,
+ * so a parent polling with NOHANG does not see the same stop for ever; a stop only once every thread has parked, or
+ * a shell would take the terminal back while a thread of the job was still running. */
 enum wait_event_kind { WAIT_NONE, WAIT_EXITED, WAIT_STOPPED, WAIT_CONTINUED };
 
 /* parent->lock held. */
@@ -2383,13 +2386,9 @@ bool process_log_permitted(void)
  * now, so there can be several writers as well as readers on other CPUs:
  * the lock -- which was taken for that day -- is what keeps the update
  * atomic. */
-/*
- * A change of the effective uid or gid clears the dumpable flag, as
- * Linux's commit_creds does (with suid_dumpable 0): what the process
- * held under its old ids -- its exec-time environment above all -- must
- * not become readable by its new user through /proc (procfs P5). The
- * process may set the flag again (PR_SET_DUMPABLE), and exec does.
- */
+/* A change of the effective uid or gid clears the dumpable flag, as Linux's commit_creds does (with suid_dumpable 0):
+ * what the process held under its old ids -- its exec-time environment above all -- must not become readable by its
+ * new user through /proc (procfs P5). The process may set the flag again (PR_SET_DUMPABLE), and exec does. */
 static void ids_changed_locked(struct process *p, uint32_t old_euid, uint32_t old_egid)
 {
     if (p->cred.euid != old_euid || p->cred.egid != old_egid)

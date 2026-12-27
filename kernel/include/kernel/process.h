@@ -693,7 +693,7 @@ bool process_describe(pid_t pid, char *buf, size_t n);
 /* Test-only, debug builds (docs/audit/next-subsystem-proc-settle.md):
  * the reaper parks after `pid` has become a zombie and before it drops
  * the exited thread's reference to it, until released. Armed by pid. */
-void process_test_hold_reap(pid_t pid);
+void process_test_hold_reap(pid_t pid); unsigned process_late_sheds(void);
 /* The same hold, earlier: in process_last_thread_gone after the address
  * space is gone and before EXITED is published (the exit-space unit). */
 void process_test_hold_exiting(pid_t pid);
