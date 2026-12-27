@@ -571,6 +571,14 @@ length is 1 TiB past its one page is cut and deleted, and every block
 is free at the end);
 `tools/cosmofs-free-bound-probe.py --old`.
 
+**CF37. No block of an address is answered from what was at that address
+before.** A mount remembers up to a 32nd of the machine's memory in clean
+blocks, so a block's last life can still be there when its address is handed
+out again. `scanMember`, through which every allocation goes, drops what is
+kept of the addresses it hands out (`cfs_buf_forget`), and nothing is ever
+written in place. **Checked by** `test_cfsbuf` (`forget`, `raw`),
+`test_cfsalloc` (each run handed out, and no other, was dropped).
+
 **CF18. From format version 12 a snapshot's identity is its own: every
 snapshot has a uuid no other snapshot of the filesystem has, and no id
 is handed out twice, across remounts included.** The uuid is drawn when

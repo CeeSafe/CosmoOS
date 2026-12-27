@@ -108,9 +108,10 @@ compressor: USR-5) as BusyBox applets or ports; `/usr/bin/env`,
 GNU make 4.4.1 is the `make` package, cross-built (the `make-package` unit,
 2026-12-24). On the target it builds itself with `cc`, and the result builds
 it again, the same byte for byte (`make test-selfhost`, stage `make`).
-`patch` is an applet. BusyBox's build is not tested yet.
+`patch` is an applet. Since the `metadata-cache` unit (2026-12-26) it builds
+BusyBox there too, in the same test's stage `busybox`.
 
-- [ ] **Acceptance:** on the installed system GNU make builds itself
+- [x] **Acceptance:** on the installed system GNU make builds itself
   from its release tarball and the rebuilt `make` builds it again; then
   `make` and `cc` build BusyBox 1.37.0 from source with the checked-in
   `busybox.config`, and that BusyBox passes M3's scripted test and

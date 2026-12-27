@@ -22,6 +22,7 @@ struct cosmofs_pool_req;
 #include <kernel/object.h>
 #include <kernel/pagecache.h>
 #include <kernel/panic.h>
+#include <kernel/pmm.h>
 #include <kernel/storage.h>
 #include <kernel/string.h>
 #include <kernel/thread.h>
@@ -561,6 +562,13 @@ void vnode_stat(struct vnode *vn, struct cosmo_stat *st)
 }
 
 /* --- page cache: the filesystem never gets a page through it here --- */
+
+/* A machine of 1 GiB, whose memory bounds the metadata cache. */
+void pmm_get_stats(struct pmm_stats *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->total_pages = (1024ull << 20) / 4096;
+}
 
 void pagecache_init(struct pagecache *pc)
 {

@@ -62,6 +62,7 @@ extern "C" {
     fn cfs_buf_put(fs: *mut cfs, b: *mut cfs_buf);
     fn cfs_buf_new(fs: *mut cfs, kind: u32, out: *mut *mut cfs_buf) -> i32;
     fn cfs_buf_cow(fs: *mut cfs, bp: *mut *mut cfs_buf, parent_slot: *mut u64) -> i32;
+    fn cfs_buf_forget(fs: *mut cfs, start: u64, n: u64);
     fn cfs_note_dirty(fs: *mut cfs);
     fn cfs_fail(fs: *mut cfs, rc: i32);
     fn cfs_clone_free(fs: *mut cfs, dva: u64);
@@ -162,6 +163,7 @@ unsafe fn scanMember(fs: *mut cfs, v: u32, lo: u64, hi: u64, want: u32, start: *
         cfs_note_dirty(fs);
         start.write(dvaOf(v, b));
         got.write(len);
+        cfs_buf_forget(fs, dvaOf(v, b), len);
         return true;
     }
     return false;

@@ -331,9 +331,11 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
 done
 expect ps-sleep "$sp S 1" "$(ps -o pid,stat,vsz,rss | awk -v p=$sp '$1 == p { print $1, substr($2, 1, 1), ($3 > 0 && $4 > 0) }')"
 expect ps-ruser root "$(ps -o pid,ruser | awk -v p=$sp '$1 == p { print $2 }')"   # status's Uid:
-# init is the console shell's parent (this script's grandparent; init is
-# not pid 1 in a self-test build, whose tests spawn processes first).
-ip=$(ps -o pid,ppid | awk -v p=$PPID '$1 == p { print $2 }')
+# init is the nearest one of that name above this script: the console shell's
+# parent on the live system, its login's on an installed one. It is not pid 1
+# in a self-test build, whose tests spawn processes first.
+ip=$PPID
+while [ "${ip:-0}" -gt 1 ] && [ "$(cat /proc/$ip/comm)" != init ]; do ip=$(awk '/^PPid:/ { print $2 }' /proc/$ip/status); done
 expect ps-init "${ip:-none} S init" "$(ps -o pid,stat,comm | awk '$3 == "init" { print $1, substr($2, 1, 1), $3 }')"
 expect ps-shell "$$ S" "$(ps -o pid,stat | awk -v p=$$ '$1 == p { print $1, substr($2, 1, 1) }')"
 top -bn1 > top3.txt

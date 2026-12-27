@@ -283,8 +283,8 @@ during the open transaction), which slot the committed root came from,
 (one bit per block, authoritative during a transaction) with a dirty
 flag per chunk and an allocation hint, `pending_free` (blocks released
 in this transaction), the metadata buffer cache (`struct cfs_buf`:
-block number, 4 KiB, dirty, refcount; MRU list, clean unreferenced
-buffers evicted beyond 64), one mutex, and the `discard_on_unmount`
+block number, 4 KiB, dirty, refcount; MRU list and a hash of addresses,
+see "What a mount remembers"), one mutex, and the `discard_on_unmount`
 test flag. Per vnode: `struct cfs_vnode` holding the inode as last
 written through.
 
@@ -414,9 +414,33 @@ and above the block layer. `cfs_sync_vnodes` runs before taking it.
 the order `vnode->lock → cfs->lock → mount->lock` never reverses because
 the VFS releases `mount->lock` before calling any filesystem code.
 
+## What a mount remembers
+
+Finding a file means the inode map's two levels, the inode's block and each
+directory on the way, and a build opens thousands of files. The buffer cache
+keeps up to a 32nd of the machine's memory in clean blocks (`buf_limit`: 64
+buffers at the least, 64 MiB at the most), found by a hash of their
+addresses. Without the memory for the hash it is 64 buffers and the list, as
+it always was (CFS-45). When it is full the oldest clean block nobody holds
+goes for each new one, and when the machine has no memory the clean ones go
+one after the other until the new one fits.
+
+It keeps two kinds of blocks:
+
+- metadata, whose header is checked when it is read;
+- a directory's blocks and a link's (`raw`). They have no header: their
+  checksums are in the inode's own tree, and a block is kept only once
+  `cfs_data_read_verified` has checked it, or when it was just written. They
+  are copied out, never held or dirty, and `cfs_buf_find` does not see them.
+
+A block is never written in place, so what is kept is true until its address
+is handed out again. `cfs_alloc_run`, the one place that does, drops what is
+kept of the addresses it gives (`cfs_buf_forget`). `cosmofs_check` drops every
+clean buffer first: a check reads what the devices hold.
+
 ## Memory
 
-Per mount: 64 buffers × 4 KiB, `nblocks/8` bytes of bitmap, one dirty
+Per mount: the buffers above, 4 KiB each, `nblocks/8` bytes of bitmap, one dirty
 flag per chunk, the pending list (grows by doubling from 64 entries),
 `struct cfs`. Per vnode: 256 bytes of cached inode. Directory and
 extent operations use one or two 4 KiB `kmalloc` scratch blocks and

@@ -102,6 +102,8 @@ extern "C" {
     fn cfs_aead_put(fs: *mut cfs, inode: *mut cfs_inode, lblk: u64, e: *cfs_csum_aead) -> i32;
     fn cfs_aead_get(fs: *mut cfs, inode: *mut cfs_inode, lblk: u64, e: *mut cfs_csum_aead) -> i32;
     fn cfs_record_read(fs: *mut cfs, inode: *mut cfs_inode, e: *cfs_extent, out: *mut u8) -> i32;
+    fn cfs_raw_get(fs: *mut cfs, blkno: u64, buf: *mut void) -> bool;
+    fn cfs_raw_keep(fs: *mut cfs, blkno: u64, buf: *void);
     fn cfs_data_read_verified(fs: *mut cfs, inode: *mut cfs_inode, lblk: u64, dva: u64, buf: *mut void) -> i32;
     fn cfs_inode_write(fs: *mut cfs, ino: u64, inode: *cfs_inode) -> i32;
     fn cfs_csum_free(fs: *mut cfs, inode: *mut cfs_inode);
@@ -1943,6 +1945,20 @@ unsafe fn treeBuild(fs: *mut cfs, inp: *mut cfs_inode, ext: *mut cfs_extent, n: 
 
 // ---- Directory blocks by inode ----
 
+/// A block of a directory or a link, at `dva`: the one that is kept, or read, checked and kept.
+/// Safety: as extentsLoad; `inode` this filesystem's, `buf` CFS_BLOCK writable bytes.
+@export("cfs_data_read_kept")
+unsafe fn dataReadKept(fs: *mut cfs, inode: *mut cfs_inode, lblk: u64, dva: u64, buf: *mut void) -> i32 {
+    if (cfs_raw_get(fs, dva, buf)) {
+        return 0;
+    }
+    let rc = cfs_data_read_verified(fs, inode, lblk, dva, buf);
+    if (rc == 0) {
+        cfs_raw_keep(fs, dva, buf as *void);
+    }
+    return rc;
+}
+
 /// Read directory block `lblk` into buf (zeros for a hole). By inode: the VFS path has a vnode, the structural check
 /// has only the inode it read out of the map, and both want the same bytes.
 /// Safety: as extentsLoad; `buf` CFS_BLOCK writable bytes.
@@ -1962,7 +1978,7 @@ unsafe fn dirReadBlockAt(fs: *mut cfs, dir: *cfs_inode, lblk: u64, buf: *mut u8)
     var tmp = [0u64; 32];
     let t = borrow mut tmp as *mut [u64; 32] as *mut cfs_inode;
     memcpy(t as *mut void, dir as *void, layoutOf<cfs_inode>().size);
-    return cfs_data_read_verified(fs, t, lblk, pblk, buf as *mut void);
+    return dataReadKept(fs, t, lblk, pblk, buf as *mut void);
 }
 
 /// By inode, for the test hook that manufactures a bad entry: writes the block and the inode that names it, in the

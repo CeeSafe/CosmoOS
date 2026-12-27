@@ -193,6 +193,26 @@ int cfs_data_write_block(struct cfs *fs, struct cfs_inode *in, uint64_t lblk, co
     return 0;
 }
 
+/* Where the block just written is, and what was kept of it. */
+static uint64_t g_at;
+static unsigned g_kept;
+
+int cfs_map(struct cfs *fs, const struct cfs_inode *in, uint64_t lblk, uint64_t *pblk)
+{
+    EXPECT(fs == &g_fs && in == &g_dircv.inode);
+    if (g_at == 0)
+        return lblk % 2 == 0 ? 0 : -EIO;   /* neither is a failure of the write */
+    *pblk = g_at + lblk;
+    return 1;
+}
+
+void cfs_raw_keep(struct cfs *fs, uint64_t blkno, const void *buf)
+{
+    EXPECT(fs == &g_fs && g_at != 0 && blkno >= g_at && blkno - g_at <= NB);
+    EXPECT(memcmp(buf, g_blk[blkno - g_at], CFS_BLOCK) == 0);   /* what was written there */
+    g_kept++;
+}
+
 uint64_t vfs_now_ns(void) { return 4242; }
 
 int cfs_vnode_inode_sync(struct cfs *fs, struct vnode *vn)
@@ -448,10 +468,34 @@ static void test_digest(void)
     EXPECT(g_digest == DIRBLK_DIGEST);
 }
 
+/* A directory's block just written is kept, at the address it has now; one that was not written is not. */
+static void test_kept(void)
+{
+    static uint8_t b[CFS_BLOCK];
+    memset(b, 0x3C, sizeof(b));
+    g_faults = false;
+    g_at = 700;
+    g_kept = 0;
+    EXPECT(cfs_dir_write_block(&g_fs, &g_dir, 2, b) == 0 && g_kept == 1);
+    g_at = 0;
+    EXPECT(cfs_dir_write_block(&g_fs, &g_dir, 2, b) == 0 && cfs_dir_write_block(&g_fs, &g_dir, 3, b) == 0 && g_kept == 1);
+    g_at = 700;
+    g_faults = true;
+    unsigned ok = 0, n = 200;
+    g_kept = 0;
+    for (unsigned i = 0; i < n; i++)
+        ok += cfs_dir_write_block(&g_fs, &g_dir, 1, b) == 0;
+    /* Each write that went through is kept; the inode's own write can fail after it. */
+    EXPECT(ok < n && g_kept >= ok && g_kept < n);
+    g_faults = false;
+    g_at = 0;
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "dirblk_digest", test_digest },
+        { "a kept block", test_kept },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

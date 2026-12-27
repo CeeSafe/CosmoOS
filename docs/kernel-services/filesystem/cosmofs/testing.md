@@ -126,6 +126,17 @@ nothing else changed, each was still the digest of the C
 (`test_cfscore`'s also holds the line `cosmofs_init` logs, which names
 the version and carries the marker).
 
+The cache of a mount (CFS-45, CF37) on the host: `test_cfsbuf` runs its
+digest's rounds twice, with the list alone and with a hash of eight buckets
+beside it: the same answers, reads and evictions. Its other cases are the
+bound for machines of 0 pages to 4 PiB and without memory for the hash; what
+goes and what stays when the cache is full, a dirty and a held buffer among
+it; a block without a header beside a buffer of the same address; the
+addresses handed out again, whose neighbours stay; and the trim before a
+check. `test_cfsdata`, `test_cfsdirblk` and `test_cfscheck` have the callers'
+sides. The digests of `test_cfsbuf` and `test_cfsdir` were recorded again:
+each is the one before it when the one call that was added is taken out.
+
 The bound on what a transaction frees (CFS-41, CF36) on the host:
 
 - `test_cfsalloc` and `test_cfscommit` run the real `cosmofs_alloc.cee`

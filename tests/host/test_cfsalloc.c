@@ -152,6 +152,16 @@ static struct cfs_buf *buf_of(unsigned i)
     return b;
 }
 
+/* The last run handed out whose old buffers were dropped (cosmofs_buf.cee). */
+static uint64_t g_forgot_start, g_forgot_n;
+
+void cfs_buf_forget(struct cfs *fs, uint64_t start, uint64_t n)
+{
+    EXPECT(fs != NULL && n > 0);
+    g_forgot_start = start;
+    g_forgot_n = n;
+}
+
 int cfs_buf_get(struct cfs *fs, uint64_t blkno, uint32_t kind, struct cfs_buf **out)
 {
     (void)fs;
@@ -410,7 +420,10 @@ static void op(struct cfs *fs)
         uint64_t start = 99, got = 99;
         unsigned cls = pick(2);
         unsigned want = pick(5) == 0 ? 0 : 1 + pick(pick(4) == 0 ? 400 : 8);
+        g_forgot_n = 0;
         rc = cfs_alloc_run(fs, cls == 0 ? CFS_ALLOC_META : CFS_ALLOC_DATA, some_dva(fs), want, &start, &got);
+        /* Every block handed out, and no other, has lost its old buffers. */
+        EXPECT(rc == 0 ? g_forgot_start == start && g_forgot_n == got : g_forgot_n == 0);
         note(51, start);
         note(52, got);
         break;

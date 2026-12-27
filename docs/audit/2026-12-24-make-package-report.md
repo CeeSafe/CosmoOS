@@ -33,7 +33,8 @@ build passes the same tests of its own as the system's. On an installed
 system that takes too long for a test, though. On x86-64 it was not done after 16
 minutes under QEMU, with the processors idle most of the time: the filesystem reads the
 same directories and inodes from the disk again and again, as it keeps 256 KB of them in
-memory. That is a gap of its own, and BusyBox's build can be tested when it is closed.
+memory. That was a gap of its own (CFS-45), closed by the
+`metadata-cache` unit, and `make test-selfhost` builds BusyBox since.
 
 CI's ports test had used up to 38 of its 40 minutes, most of them for building the ports,
 and has 60 now.

@@ -375,6 +375,10 @@ int cfs_record_read(struct cfs *fs, struct cfs_inode *in, const struct cfs_exten
     return 0;
 }
 
+/* The kept blocks of cosmofs_buf.cee, which a file's data never asks for. */
+bool cfs_raw_get(struct cfs *fs, uint64_t blkno, void *buf) { return (void)fs, (void)blkno, (void)buf, false; }
+void cfs_raw_keep(struct cfs *fs, uint64_t blkno, const void *buf) { (void)fs, (void)blkno, (void)buf; EXPECT(false); }
+
 int cfs_data_read_verified(struct cfs *fs, struct cfs_inode *in, uint64_t lblk, uint64_t dva, void *buf)
 {
     (void)fs;
