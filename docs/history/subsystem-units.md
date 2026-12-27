@@ -5580,3 +5580,10 @@ See the [history index](README.md).
   - `test_programs`, `test_start_programs`; `make test-programs`.
   - Backlog BOOT-4 closed.
   - Report: `docs/audit/2026-12-25-program-check-report.md`.
+- **The audit log's clock** (2026-12-27, `audit-clock`):
+  - `kernel/process/audit.cee` reads the time with the log locked: two
+    processors with a record each could stop the kernel.
+  - `lxcgroup`'s weights with 64 threads, which `test-chaos` moves about.
+  - `test_audit`; `tools/audit-clock-probe.py`.
+  - Backlog SEC-28 and TEST-46 closed.
+  - Report: `docs/audit/2026-12-27-audit-clock-report.md`.

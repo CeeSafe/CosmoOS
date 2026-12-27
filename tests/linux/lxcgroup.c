@@ -361,9 +361,10 @@ static void time_(void)
     CHECK(value(TOP "/t/cpu.stat", "nr_throttled ") >= 5);
     CHECK(put(TOP "/t/cpu.max", "max") == 0 && put(TOP "/t/cpu.weight", "0") == -E_RANGE);
     CHECK(put(TOP "/t/cpu.weight", "100") == 0 && put(TOP "/u/cpu.weight", "300") == 0);
-    /* Weights decide where both groups run, so each processor of 2, 4 or 8 has to get as many of the one as of the
-     * other: they are placed in turn, and the number of ones in `i` is odd for just one of i and i + 8. */
-    enum { ALL = 16 };
+    /* Weights decide where both groups run, so each processor of 2, 4 or 8 has to get about as many of the one as of
+     * the other. They are placed in turn, and the number of ones in `i` is odd for just one of i and i + 8; but
+     * `test-chaos` moves threads about, and then it is only their number that evens it out. */
+    enum { ALL = 64 };
     long pid[ALL];
     g_shared->seen = 0;
     for (int i = 0; i < ALL; i++)
