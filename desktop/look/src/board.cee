@@ -1,0 +1,488 @@
+// board.cee - A picture that CeeUI draws, for a program without a window system under it: the frame, the memory it takes,
+// the fonts, and the hand and the keys as the program feeds them in.
+
+import ceeui;
+
+/// What a frame hears of the pointer and the keys. The program that owns the board fills it in between two frames.
+public struct Feed {
+    size: Dims;
+    hand: Pointer;
+    time: f64;
+    step: f32;
+    keysDown: u64;
+    keysPressed: u64;
+    keysRepeated: u64;
+    typed: Vector<u32>;
+    strokes: Vector<Keystroke>;
+    awake: bool;
+    cursor: Cursor;
+    edits: Vector<EditCommand>;
+    commands: Vector<u32>;
+    acted: bool;
+    pasted: Vector<u8>;
+    /// Text that a control copied, for the program to hand on; empty when none was.
+    public copied: Vector<u8>;
+
+    public fn create() -> Feed => Feed {
+        size: Dims { w: 0.0, h: 0.0 },
+        hand: Pointer.at(Vec2 { x: -1.0, y: -1.0 }),
+        time: 0.0,
+        step: 0.016,
+        keysDown: 0,
+        keysPressed: 0,
+        keysRepeated: 0,
+        typed: Vector<u32>.create(),
+        strokes: Vector<Keystroke>.create(),
+        awake: true,
+        cursor: Cursor.Default,
+        edits: Vector<EditCommand>.create(),
+        commands: Vector<u32>.create(),
+        acted: false,
+        pasted: Vector<u8>.create(),
+        copied: Vector<u8>.create(),
+    };
+
+    /// An editing command, for the field that has the keys: 'c' copy, 'x' cut, 'a' everything, 'z' undo, 'y' redo.
+    public fn edit(borrow mut this, command: u32) {
+        let c = match (command) {
+            'c' => EditCommand.Copy,
+            'x' => EditCommand.Cut,
+            'a' => EditCommand.SelectAll,
+            'z' => EditCommand.Undo,
+            _ => EditCommand.Redo,
+        };
+        this.edits.push(c);
+        this.commands.push(command);
+        this.acted = true;
+    }
+
+    /// Text to paste into the field that has the keys.
+    public fn paste(borrow mut this, text: Slice<u8>) {
+        this.pasted.clear();
+        this.pasted.extend(text);
+        this.commands.push('v');
+        this.acted = true;
+    }
+
+    public fn resize(borrow mut this, width: i32, height: i32) {
+        this.size = Dims { w: round<f32>(width), h: round<f32>(height) };
+    }
+
+    /// The pointer is at a place of the board; far outside it stands for not being on it.
+    public fn moveTo(borrow mut this, x: f32, y: f32) {
+        this.hand.position = Vec2 { x: x, y: y };
+    }
+
+    public fn button(borrow mut this, second: bool, down: bool) {
+        this.acted = true;
+        if (second) {
+            this.hand.secondaryPressed = this.hand.secondaryPressed || down;
+            this.hand.secondaryDown = down;
+        } else {
+            this.hand.pressed = this.hand.pressed || down;
+            this.hand.released = this.hand.released || !down;
+            this.hand.down = down;
+        }
+    }
+
+    public fn wheel(borrow mut this, dx: f32, dy: f32) {
+        this.hand.wheel = Vec2 { x: this.hand.wheel.x + dx, y: this.hand.wheel.y + dy };
+    }
+
+    /// Whether the program has the keys (Ui.windowFocused).
+    public fn wake(borrow mut this, on: bool) {
+        this.awake = on;
+        if (!on) {
+            this.keysDown = 0;
+        }
+    }
+
+    /// A key, by Linux's number, with the modifiers held as keymaps number them: shift 1, control 4, alt 8, super 64.
+    /// `character` is what it types without control (0 for nothing), and `types` whether it does type it now.
+    public fn key(borrow mut this, number: u32, character: u32, types: bool, held: u32, down: bool, again: bool) {
+        let named = namedKey(number);
+        if (named is Some(k)) {
+            let bit = (1 as u64) << (keyIndex(k) as u64);
+            if (!down) {
+                this.keysDown &= ~bit;
+                return;
+            }
+            this.keysDown |= bit;
+            if (again) {
+                this.keysRepeated |= bit;
+            } else {
+                this.keysPressed |= bit;
+            }
+        }
+        if (!down) {
+            return;
+        }
+        this.acted = true;
+        this.strokes.push(Keystroke {
+            key: named,
+            character: if (named == null) character else 0,
+            modifiers: Modifiers {
+                shift: (held & 1) != 0, control: (held & 4) != 0, alt: (held & 8) != 0, command: (held & 64) != 0,
+            },
+        });
+        if (types && character >= ' ' && character != 0x7f) {
+            this.typed.push(character);
+        }
+    }
+
+    public fn wantedCursor(borrow this) -> u32 => match (this.cursor) {
+        Cursor.Default => 1,
+        Cursor.Pointer => 4,
+        Cursor.Text => 9,
+    };
+
+    // For a program that draws without a board: what a board's frame would hear.
+    public fn pointerX(borrow this) -> f32 => this.hand.position.x;
+    public fn pointerY(borrow this) -> f32 => this.hand.position.y;
+    public fn isDown(borrow this) -> bool => this.hand.down;
+    public fn wasPressed(borrow this) -> bool => this.hand.pressed;
+    public fn wasReleased(borrow this) -> bool => this.hand.released;
+    public fn wheelY(borrow this) -> f32 => this.hand.wheel.y;
+    public fn isAwake(borrow this) -> bool => this.awake;
+    /// The keys that went down since the last frame, for a program's shortcuts.
+    public fn pressed(borrow this) -> Slice<Keystroke> => this.strokes.view();
+
+    /// Whether a key or a button is in it already. What comes after waits for the next frame, as it may be meant for what
+    /// this one brings about: a name typed after the key that asks for the field.
+    public fn hasActed(borrow this) -> bool => this.acted;
+
+    /// The editing commands since the last frame, as `edit` has them, and 'v' to paste: for a program where no field has the
+    /// keys.
+    public fn asked(borrow this) -> Slice<u32> => this.commands.view();
+
+    /// What was true for one frame is over.
+    public fn settle(borrow mut this) {
+        this.hand.pressed = false;
+        this.hand.released = false;
+        this.hand.secondaryPressed = false;
+        this.hand.wheel = Vec2 { x: 0.0, y: 0.0 };
+        this.keysPressed = 0;
+        this.keysRepeated = 0;
+        this.typed.clear();
+        this.strokes.clear();
+        this.edits.clear();
+        this.commands.clear();
+        this.acted = false;
+        this.pasted.clear();
+    }
+}
+
+fn namedKey(number: u32) -> Key? => match (number) {
+    1 => Key.Escape,
+    14 => Key.Backspace,
+    15 => Key.Tab,
+    28 | 96 => Key.Enter,
+    29 => Key.LeftControl,
+    42 => Key.LeftShift,
+    54 => Key.RightShift,
+    56 => Key.LeftAlt,
+    59 => Key.F1,
+    60 => Key.F2,
+    61 => Key.F3,
+    62 => Key.F4,
+    63 => Key.F5,
+    64 => Key.F6,
+    65 => Key.F7,
+    66 => Key.F8,
+    67 => Key.F9,
+    68 => Key.F10,
+    87 => Key.F11,
+    88 => Key.F12,
+    97 => Key.RightControl,
+    100 => Key.RightAlt,
+    102 => Key.Home,
+    103 => Key.Up,
+    104 => Key.PageUp,
+    105 => Key.Left,
+    106 => Key.Right,
+    107 => Key.End,
+    108 => Key.Down,
+    109 => Key.PageDown,
+    111 => Key.Delete,
+    125 => Key.LeftCommand,
+    126 => Key.RightCommand,
+    _ => null,
+};
+
+impl Platform for Feed {
+    @effects() fn screenSize(borrow this) -> Dims => this.size;
+    @effects() fn windowFocused(borrow this) -> bool => this.awake;
+    @effects() fn frameTime(borrow this) -> f32 => this.step;
+    @effects() fn time(borrow this) -> f64 => this.time;
+    @effects() fn pointer(borrow this) -> Pointer => this.hand;
+    @effects() fn keyDown(borrow this, key: Key) -> bool => (this.keysDown & ((1 as u64) << (keyIndex(key) as u64))) != 0;
+    @effects() fn keyPressed(borrow this, key: Key) -> bool => (this.keysPressed & ((1 as u64) << (keyIndex(key) as u64))) != 0;
+    @effects() fn keyRepeated(borrow this, key: Key) -> bool => (this.keysRepeated & ((1 as u64) << (keyIndex(key) as u64))) != 0;
+    @effects() fn nextChar(borrow mut this) -> u32 => if (this.typed.length == 0) 0 else this.typed.remove(0);
+    @effects() fn nextKeystroke(borrow mut this) -> Keystroke? => if (this.strokes.length == 0) null else this.strokes.remove(0);
+    @effects() fn setCursor(borrow mut this, cursor: Cursor) {
+        this.cursor = cursor;
+    }
+}
+
+/// The memory that a board lies in, which is made first and goes last:
+///
+///     var memory = Memory.create(1024, 768, 4096, 200000, 1500000);
+///     let room = FixedBufferAllocator.over(mut memory.small.viewMut());
+///     var board = Board.over(room, mut memory.large) ?? { return; };
+public struct Memory {
+    public small: Vector<u8>;
+    public large: Large;
+}
+
+public struct Large {
+    pool: Vector<u32>;
+    coverage: Vector<f32>;
+    masks: Vector<u8>;
+    images: Vector<u32>;
+    fonts: Vector<u8>;
+    capacity: RasterCapacity;
+    elements: usize;
+}
+
+impl Memory {
+    /// For frames of up to `width` by `height` and `elements` elements, with `fonts` bytes of fonts.
+    public fn create(width: usize, height: usize, elements: usize, layers: usize, fonts: usize) -> Memory =>
+        Memory.withPictures(width, height, elements, layers, fonts, 65536);
+
+    /// And with `pictures` dots of the program's own pictures.
+    public fn withPictures(width: usize, height: usize, elements: usize, layers: usize, fonts: usize, pictures: usize) -> Memory {
+        var capacity = RasterCapacity.of(width, height);
+        capacity.layerPixels = layers;
+        capacity.maskBytes = layers;
+        capacity.imagePixels = pictures;
+        capacity.glyphCells = 131072;
+        capacity.fontBytes = fonts;
+        var small = Vector<u8>.create();
+        small.resize(capacity.restBytes() + elements * 4096 + 1048576, 0);
+        var m = Large {
+            pool: Vector<u32>.create(),
+            coverage: Vector<f32>.create(),
+            masks: Vector<u8>.create(),
+            images: Vector<u32>.create(),
+            fonts: Vector<u8>.create(),
+            capacity: capacity,
+            elements: elements,
+        };
+        m.pool.resize(capacity.poolPixels(), 0);
+        m.coverage.resize(capacity.coverageCells(), 0.0);
+        m.masks.resize(capacity.maskBytes, 0);
+        m.images.resize(capacity.imagePixels, 0);
+        m.fonts.resize(capacity.fontBytes, 0);
+        return Memory { small: small, large: m };
+    }
+}
+
+/// A part of the picture, in its dots.
+public struct Part {
+    public x: i32;
+    public y: i32;
+    public w: i32;
+    public h: i32;
+
+    /// What of it lies in a picture of this size.
+    public fn within(this, width: i32, height: i32) -> Part {
+        let x = this.x.max(0);
+        let y = this.y.max(0);
+        return Part { x: x, y: y, w: (this.x + this.w).min(width) - x, h: (this.y + this.h).min(height) - y };
+    }
+}
+
+public struct Board<region r> {
+    public ui: Ui<r>;
+    public raster: Raster<r>;
+    damage: Damage<r>;
+    clock: u64;
+
+    /// Null when the memory is too small, which is a fault of the program's.
+    public fn over(small: borrow(r) FixedBufferAllocator, memory: borrow mut(r) Large) -> Board<r>? {
+        let capacity = memory.capacity;
+        let elements = memory.elements;
+        let buffers = RasterBuffers {
+            pool: memory.pool.viewMut(),
+            coverage: memory.coverage.viewMut(),
+            masks: memory.masks.viewMut(),
+            images: memory.images.viewMut(),
+            fonts: memory.fonts.viewMut(),
+        };
+        let Ok(ui) = Ui.create(small, UiCapacity.of(elements)) else { return null; };
+        let Ok(raster) = Raster.over(small, capacity, buffers) else { return null; };
+        let Ok(damage) = Damage.create(small, elements * 4) else { return null; };
+        return Board { ui: ui, raster: raster, damage: damage, clock: Timer.now() };
+    }
+
+    /// Another size, within the memory's. The next frame is drawn whole.
+    public fn resize(borrow mut this, width: i32, height: i32) -> bool {
+        this.damage.invalidate();
+        return this.raster.resize(truncate<usize>(width), truncate<usize>(height));
+    }
+
+    public fn redraw(borrow mut this) {
+        this.damage.invalidate();
+    }
+
+    /// Runs `draw` for one frame, and draws what changed over `clear` (0xRRGGBBAA). The parts that did are in `drawn`.
+    /// After how many thousandths of a second the next one is due: 0 while something moves, and at most `idle`.
+    public fn frame(
+        borrow mut this, feed: borrow mut Feed, clear: u32, drawn: borrow mut Vector<Part>, idle: u32,
+        draw: borrow mut fn(borrow mut Ui<r>),
+    ) -> u32 {
+        let now = Timer.now();
+        feed.step = (round<f32>(now - this.clock) / 1000.0).min(0.1).max(0.001);
+        feed.time += feed.step as f64;
+        this.clock = now;
+        feed.cursor = Cursor.Default;
+        this.ui.begin(mut feed);
+        for (c in feed.edits.view()) {
+            this.ui.editCommand(c);
+        }
+        if (feed.pasted.length > 0) {
+            this.ui.paste(feed.pasted.view());
+        }
+        draw(mut this.ui);
+        let _ = this.ui.endFrame(mut feed, this.raster);
+        feed.copied.clear();
+        if (this.ui.copiedText() is Some(t)) {
+            feed.copied.extend(t);
+        }
+        feed.settle();
+        drawn.clear();
+        if (this.damage.render(mut this.raster, this.ui, Color.hex(clear))) {
+            for (k in 0..this.damage.redrawnCount()) {
+                let b = this.damage.redrawn(k);
+                drawn.push(Part {
+                    x: saturatingTruncate<i32>(b.x), y: saturatingTruncate<i32>(b.y), w: saturatingTruncate<i32>(b.w),
+                    h: saturatingTruncate<i32>(b.h),
+                });
+            }
+        }
+        return if (this.ui.needsFrame()) 0 else this.ui.frameDelayMs(idle);
+    }
+
+    /// Where the element `name` was in the last frame.
+    public fn boxOf(borrow this, name: StringView) -> Part? {
+        let b = this.ui.boxOf(name) ?? { return null; };
+        return Part {
+            x: saturatingTruncate<i32>(b.x), y: saturatingTruncate<i32>(b.y), w: saturatingTruncate<i32>(b.w), h: saturatingTruncate<i32>(b.h),
+        };
+    }
+
+    /// Character `c` in the monospaced font at `size`, bold or not, in a cell of `width` by `height` whose text stands
+    /// `baseline` below its top: how much of each dot it covers, of 255. False when no font has it.
+    public fn letter(
+        borrow mut this, c: u32, bold: bool, size: f32, width: usize, height: usize, baseline: f32, out: SliceMut<u8>,
+    ) -> bool {
+        var bytes = [0u8; 4];
+        let n = utf8Of(c, mut bytes[..]);
+        for (font in [if (bold) FONT_MONO_BOLD else FONT_MONO, FONT_18]) {
+            if (!this.raster.covers(font, c)) {
+                continue;
+            }
+            var glyphs = [ShapedGlyph { font: 0, glyph: 0, x: 0.0, y: 0.0, cluster: 0, advance: 0.0 }; 4];
+            let run = this.raster.shapeRun(bytes[0..n], font, size, 0.0, mut glyphs[..]) ?? { continue; };
+            if (run.count == 0) {
+                continue;
+            }
+            // A letter of another font stands in the middle of its cell.
+            let x = if (font == FONT_18) ((round<f32>(width) - run.width) / 2.0).max(0.0) else glyphs[0].x;
+            return this.raster.rasterizeGlyph(glyphs[0].font, glyphs[0].glyph, size, x, baseline, width, height, mut out);
+        }
+        return false;
+    }
+
+    /// Loads the desktop's fonts from `directory`: Inter for text, in two weights of one file, and JetBrains Mono.
+    public fn loadFonts(borrow mut this, directory: StringView) -> bool {
+        var path = String.from(directory);
+        path.append("/Inter.ttf");
+        var mono = String.from(directory);
+        mono.append("/JetBrainsMono.ttf");
+        let text = fileBytes(path.view());
+        if (!this.raster.loadFont(FONT_18, text.view()) || !this.raster.shareFont(FONT_BOLD, FONT_18)) {
+            return false;
+        }
+        let _ = this.raster.setFontWeight(FONT_18, 450);
+        let _ = this.raster.setFontWeight(FONT_BOLD, 650);
+        let code = fileBytes(mono.view());
+        return this.raster.loadFont(FONT_MONO, code.view()) && this.raster.shareFont(FONT_MONO_BOLD, FONT_MONO) &&
+            this.raster.setFontWeight(FONT_MONO, 450) && this.raster.setFontWeight(FONT_MONO_BOLD, 700);
+    }
+}
+
+/// What a window can show: a picture whose dots are 0xAARRGGBB, each colour times its alpha.
+public interface Painted {
+    /// Copies a part of the picture into the same place of `into`, whose rows are `wide` long.
+    fn copy(borrow this, part: Part, into: SliceMut<u32>, wide: usize);
+}
+
+impl<region r> Painted for Board<r> {
+    public fn copy(borrow this, part: Part, into: SliceMut<u32>, wide: usize) {
+        let from = this.raster.pixels();
+        let width = this.raster.frameWidth();
+        for (y in truncate<usize>(part.y)..truncate<usize>(part.y + part.h)) {
+            for (x in truncate<usize>(part.x)..truncate<usize>(part.x + part.w)) {
+                let p = from[y * width + x];
+                into[y * wide + x] = (p & 0xff00ff00) | ((p & 0xff) << 16) | ((p >> 16) & 0xff);
+            }
+        }
+    }
+}
+
+/// A picture that a program draws itself, its rows as long as its window is wide.
+public struct Dots<region r> {
+    public picture: Slice<r, u32>;
+}
+
+impl<region r> Painted for Dots<r> {
+    public fn copy(borrow this, part: Part, into: SliceMut<u32>, wide: usize) {
+        for (y in truncate<usize>(part.y)..truncate<usize>(part.y + part.h)) {
+            let from = y * wide + truncate<usize>(part.x);
+            let to = from + truncate<usize>(part.w);
+            into[from..to].copyFrom(this.picture[from..to]);
+        }
+    }
+}
+
+/// A file's bytes; none when it cannot be read.
+public fn fileBytes(path: StringView) -> Vector<u8> {
+    var bytes = Vector<u8>.create();
+    if (File.open(path) is Ok(f)) {
+        var file = f;
+        var chunk = [0u8; 16384];
+        while (file.read(mut chunk[..]) is Ok(n) && n > 0) {
+            bytes.extend(chunk[0..n]);
+        }
+    }
+    return bytes;
+}
+
+/// A character's bytes in UTF-8, and how many they are.
+public fn utf8Of(c: u32, out: SliceMut<u8>) -> usize {
+    if (c < 0x80) {
+        out[0] = truncate<u8>(c);
+        return 1;
+    }
+    if (c < 0x800) {
+        out[0] = truncate<u8>(0xc0 | c >> 6);
+        out[1] = truncate<u8>(0x80 | c & 0x3f);
+        return 2;
+    }
+    if (c < 0x10000) {
+        out[0] = truncate<u8>(0xe0 | c >> 12);
+        out[1] = truncate<u8>(0x80 | c >> 6 & 0x3f);
+        out[2] = truncate<u8>(0x80 | c & 0x3f);
+        return 3;
+    }
+    out[0] = truncate<u8>(0xf0 | c >> 18);
+    out[1] = truncate<u8>(0x80 | c >> 12 & 0x3f);
+    out[2] = truncate<u8>(0x80 | c >> 6 & 0x3f);
+    out[3] = truncate<u8>(0x80 | c & 0x3f);
+    return 4;
+}
+
+/// The directory of the desktop's fonts.
+public fn fontDirectory() -> StringView => Environment.variable("COSMO_DESKTOP_FONTS") ?? "/usr/share/fonts/cosmo";

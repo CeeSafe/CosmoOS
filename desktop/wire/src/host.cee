@@ -1,0 +1,316 @@
+// host.cee - What both ends of a connection ask of the system that the standard library does not have: files in memory,
+// for keymaps and pictures, files read at a place without moving in them, and the desktop's socket.
+
+@header("sys/syscall.h", "sys/socket.h", "sys/un.h", "sys/mman.h", "sys/stat.h", "unistd.h", "errno.h", "fcntl.h", "stdlib.h", "poll.h", "sys/ioctl.h")
+extern "C" {
+    fn pread(fd: i32, into: *mut void, bytes: usize, at: i64) -> isize;
+    fn read(fd: i32, into: *mut void, bytes: usize) -> isize;
+    fn write(fd: i32, from: *void, bytes: usize) -> isize;
+    fn fcntl(fd: i32, what: i32, ...) -> i32;
+    @cvalue("SYS_memfd_create")
+    const SYS_MEMFD_CREATE: i64;
+    fn ftruncate(fd: i32, bytes: i64) -> i32;
+    @cvalue("SYS_connect")
+    const SYS_CONNECT: i64;
+    @cvalue("SYS_pipe2")
+    const SYS_PIPE2: i64;
+    @cvalue("SYS_mmap")
+    const SYS_MMAP: i64;
+    @cvalue("SYS_munmap")
+    const SYS_MUNMAP: i64;
+    @cvalue("SYS_accept4")
+    const SYS_ACCEPT4: i64;
+}
+
+// Linux's numbers, which the C libraries show only to programs that ask for more than POSIX.
+const MEMFD_FLAGS: u32 = 3;   // MFD_CLOEXEC, MFD_ALLOW_SEALING
+const F_ADD_SEALS: i32 = 1033;
+const F_SETFL: i32 = 4;
+const F_DUPFD_CLOEXEC: i32 = 1030;
+const SEAL_SIZE: i32 = 6;     // F_SEAL_SHRINK, F_SEAL_GROW
+const SEALS: i32 = 15;        // of its size, both ways, of writes, and of the seals
+
+/// Reads one row of a buffer. What cannot be read stays as it was.
+///
+/// Safety: the system writes into the slice's own memory, and no more than it has.
+public fn readPixels(fd: i32, at: usize, into: SliceMut<u32>, opaque: bool) {
+    // Safety: the slice's own memory, for as many bytes as it has; the file is one that this process holds.
+    let _ = unsafe { pread(fd, into.ptr as *mut void, into.length * 4, truncate<i64>(at)) };
+    if (opaque) {
+        for (i in 0..into.length) {
+            into[i] = into[i] | 0xff000000;
+        }
+    }
+}
+
+/// A file in memory with `text` and a zero after it, which nobody can change.
+///
+/// Safety: the calls read a literal that ends in a zero byte, and the bytes of `text` and of this frame.
+public fn sealed(text: StringView) -> OwnedFile? {
+    // Safety: a literal ends in a zero byte.
+    let fd = truncate<i32>(unsafe { syscall(SYS_MEMFD_CREATE, c"keymap".ptr(), MEMFD_FLAGS) });
+    if (fd < 0) {
+        return null;
+    }
+    let file = OwnedFile.of(fd);
+    let bytes = text.bytes();
+    var at: usize = 0;
+    while (at < bytes.length) {
+        let rest = bytes[at..];
+        // Safety: `rest`, whole.
+        let n = unsafe { write(fd, rest.ptr as *void, rest.length) };
+        if (n <= 0) {
+            return null;
+        }
+        at += truncate<usize>(n);
+    }
+    let zero = [0u8; 1];
+    // Safety: one byte of this frame's; then a call without pointers.
+    unsafe {
+        let _ = write(fd, zero[..].ptr as *void, 1);
+        let _ = fcntl(fd, F_ADD_SEALS, SEALS);
+    }
+    return file;
+}
+
+@header("sys/socket.h", "sys/un.h", "sys/stat.h", "poll.h", "string.h")
+extern "C" {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32;
+    fn listen(fd: i32, waiting: i32) -> i32;
+    fn unlink(path: *CChar) -> i32;
+    fn chmod(path: *CChar, mode: u32) -> i32;
+    fn mkdir(path: *CChar, mode: u32) -> i32;
+    @cvalue("SYS_bind")
+    const SYS_BIND: i64;
+    @cvalue("SYS_rt_sigaction")
+    const SYS_SIGACTION: i64;
+    @cvalue("SYS_ppoll")
+    const SYS_PPOLL: i64;
+    @cvalue("POLLOUT")
+    const OUT_ONLY: i16;
+    @cvalue("AF_UNIX")
+    const AF_UNIX: i32;
+    @cvalue("SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK")
+    const STREAM: i32;
+    @cvalue("SOCK_CLOEXEC | SOCK_NONBLOCK")
+    const ACCEPT_FLAGS: i32;
+    @cvalue("POLLIN")
+    const POLLIN: i16;
+    @cvalue("POLLIN | POLLOUT")
+    const IN_AND_OUT: i16;
+    @cvalue("sizeof(struct pollfd) == 8 && sizeof(struct sockaddr_un) == 110")
+    const LAYOUTS_HOLD: bool = true;
+}
+
+/// A struct pollfd (LAYOUTS_HOLD).
+@repr(C)
+public struct Waited {
+    public fd: i32;
+    wants: i16;
+    has: i16;
+
+    /// Waits for something to read, and with `room` for room to write too. No file (-1) is never ready.
+    public fn on(fd: i32, room: bool) -> Waited => Waited { fd: fd, wants: if (room) IN_AND_OUT else POLLIN, has: 0 };
+
+    /// Whether it is ready, or has ended.
+    public fn ready(this) -> bool => this.has != 0;
+}
+
+/// A socket at `path` that programs connect to, in the place of any that is there.
+///
+/// Safety: a struct sockaddr_un is its family, two bytes, and a path of up to 108 with the zero byte that ends it.
+public fn listenAt(path: StringView) -> OwnedFile? {
+    var at = [0u8; 110];
+    let bytes = path.bytes();
+    if (bytes.length >= 108) {
+        return null;
+    }
+    at[0] = truncate<u8>(truncate<u32>(AF_UNIX));
+    at[2..2 + bytes.length].copyFrom(bytes);
+    let fd = unsafe { socket(AF_UNIX, STREAM, 0) };
+    if (fd < 0) {
+        return null;
+    }
+    let file = OwnedFile.of(fd);
+    var failed = true;
+    unsafe {
+        let _ = unlink(at[2..].ptr as *CChar);
+        // Its owner's alone, before anyone can connect: who has a connection sees what is copied.
+        failed = syscall(SYS_BIND, fd as i64, at[..].ptr, 110i64) != 0 || chmod(at[2..].ptr as *CChar, 0o600) != 0 || listen(fd, 16) != 0;
+    }
+    return if (failed) null else Some(file);
+}
+
+/// A connection to the socket at `path`.
+///
+/// Safety: as listenAt.
+public fn connectTo(path: StringView) -> OwnedFile? {
+    var at = [0u8; 110];
+    let bytes = path.bytes();
+    if (bytes.length >= 108) {
+        return null;
+    }
+    at[0] = truncate<u8>(truncate<u32>(AF_UNIX));
+    at[2..2 + bytes.length].copyFrom(bytes);
+    let fd = unsafe { socket(AF_UNIX, STREAM, 0) };
+    if (fd < 0) {
+        return null;
+    }
+    let file = OwnedFile.of(fd);
+    return if (unsafe { syscall(SYS_CONNECT, fd as i64, at[..].ptr, 110i64) } != 0) null else Some(file);
+}
+
+/// A pipe: the end to read, which never waits, and the end to write.
+///
+/// Safety: the call writes two numbers into this frame's memory.
+public fn makePipe() -> Pipe? {
+    var ends = [0i32; 2];
+    if (unsafe { syscall(SYS_PIPE2, ends[..].ptr, 0o2000000i64) } != 0) {
+        return null;
+    }
+    let pipe = Pipe { from: OwnedFile.of(ends[0]), to: OwnedFile.of(ends[1]) };
+    unsafe { let _ = fcntl(ends[0], F_SETFL, 0o4000i32); }
+    return pipe;
+}
+
+public struct Pipe {
+    public from: OwnedFile;
+    public to: OwnedFile;
+}
+
+/// Memory that a picture lies in and that another program can read: a file, and the same dots here.
+public struct SharedPicture {
+    public file: OwnedFile;
+    at: usize;
+    count: usize;
+
+    /// Room for `count` dots, all clear. Null when the system has none.
+    ///
+    /// Safety: the mapping is this file's, as long as it was made, and stays until `drop`; nobody makes the file shorter,
+    /// since it is sealed so.
+    public fn create(count: usize) -> SharedPicture? {
+        let fd = truncate<i32>(unsafe { syscall(SYS_MEMFD_CREATE, c"picture".ptr(), MEMFD_FLAGS) });
+        if (fd < 0) {
+            return null;
+        }
+        let file = OwnedFile.of(fd);
+        let bytes = truncate<i64>(count * 4);
+        var at: i64 = -1;
+        unsafe {
+            if (ftruncate(fd, bytes) == 0 && fcntl(fd, F_ADD_SEALS, SEAL_SIZE) == 0) {
+                at = syscall(SYS_MMAP, 0i64, bytes, 3i64, 1i64, fd as i64, 0i64); // read and write, shared
+            }
+        }
+        return if (at <= 0) null else Some(SharedPicture { file: file, at: truncate<usize>(at), count: count });
+    }
+
+    public fn length(borrow this) -> usize => this.count;
+
+    /// The file once more, to send to the other end.
+    ///
+    /// Safety: the call takes numbers.
+    public fn share(borrow this) -> OwnedFile =>
+        OwnedFile.of(unsafe { fcntl(this.file.fd, F_DUPFD_CLOEXEC, 3i32) });
+
+    /// Its dots.
+    ///
+    /// Safety: the mapping lives as long as this does, and is borrowed with it.
+    public fn dots(borrow mut this) -> SliceMut<u32> => unsafe { SliceMut.fromRaw(this.at as *mut u32, this.count) };
+
+    /// Safety: the mapping that `create` made, once.
+    drop {
+        let _ = unsafe { syscall(SYS_MUNMAP, truncate<i64>(this.at), truncate<i64>(this.count * 4)) };
+    }
+}
+
+/// The next program that connects, if one does.
+///
+/// Safety: the call is given no memory.
+public fn acceptOne(listener: borrow OwnedFile) -> OwnedFile? {
+    let fd = truncate<i32>(unsafe { syscall(SYS_ACCEPT4, listener.fd as i64, 0 as i64, 0 as i64, ACCEPT_FLAGS as i64) });
+    return if (fd < 0) null else Some(OwnedFile.of(fd));
+}
+
+/// Waits until one of the files has what is wanted of it, and at most so many thousandths of a second.
+///
+/// Safety: the list's own memory, and its length; a struct timespec is two i64 on a 64-bit machine.
+public fn waitFor(list: borrow mut Vector<Waited>, thousandths: i32) {
+    let n = list.length as u64;
+    let most = thousandths.max(0) as i64;
+    let time = [most / 1000, most % 1000 * 1000000];
+    let _ = unsafe { syscall(SYS_PPOLL, list.viewMut().ptr, n, time[..].ptr, 0i64, 0i64) };
+}
+
+/// Safety: the system reads the text's own memory.
+public fn writeText(fd: i32, text: StringView) {
+    let b = text.bytes();
+    let _ = unsafe { write(fd, b.ptr as *void, b.length) };
+}
+
+/// What a file has to read now, into `into`; 0 when there is nothing or it has ended.
+///
+/// Safety: the system writes into the slice's own memory, and no more than it has.
+public fn readBytes(fd: i32, into: SliceMut<u8>) -> usize {
+    let n = unsafe { read(fd, into.ptr as *mut void, into.length) };
+    return if (n < 0) 0 else truncate<usize>(n);
+}
+
+/// Writes dots to a device in one piece. False when it did not take them all.
+///
+/// Safety: the system reads the slice's own memory.
+public fn writeDots(fd: i32, from: Slice<u32>) -> bool {
+    return unsafe { write(fd, from.ptr as *void, from.length * 4) } == truncate<isize>(from.length * 4);
+}
+
+/// Up to `most` bytes of a file from `place` on, as text that ends before its first zero byte.
+///
+/// Safety: the system writes into the vector's own memory, and no more than it has.
+public fn readAt(fd: i32, place: i64, most: usize) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    out.resize(most, 0);
+    let n = unsafe { pread(fd, out.viewMut().ptr as *mut void, most, place) };
+    out.truncate(if (n < 0) 0 else truncate<usize>(n));
+    while (out.length > 0 && out[out.length - 1] == 0) {
+        out.truncate(out.length - 1);
+    }
+    return out;
+}
+
+/// Writes all of `bytes` into a pipe and closes it. One that nobody empties is given up after two seconds.
+///
+/// Safety: the system reads the slice's own memory; a pipe whose reader has gone answers with an error and no signal,
+/// which `quietPipes` has seen to.
+public fn writeAll(file: OwnedFile, bytes: Slice<u8>) {
+    unsafe { let _ = fcntl(file.fd, F_SETFL, 0o4000i32); }
+    var at: usize = 0;
+    let end = Timer.now() + 2000;
+    while (at < bytes.length && Timer.now() < end) {
+        let rest = bytes[at..];
+        let n = unsafe { write(file.fd, rest.ptr as *void, rest.length) };
+        if (n > 0) {
+            at += truncate<usize>(n);
+            continue;
+        }
+        if (errno() != EAGAIN) {
+            return;
+        }
+        var list = Vector<Waited>.create();
+        list.push(Waited { fd: file.fd, wants: OUT_ONLY, has: 0 });
+        waitFor(mut list, 200);
+    }
+}
+
+/// A write to a pipe whose reader has gone is an error from here on, and no signal that ends the program.
+///
+/// What a program is started with stays so in the programs that it starts: `becomeShell` puts it back.
+public fn quietPipes() => pipesDo(1);
+
+const SIGPIPE: i64 = 13;
+
+/// 0 for what is usual, 1 to do nothing.
+///
+/// Safety: the system's struct sigaction, four words: what to do, flags, a function that is not needed, the mask.
+fn pipesDo(what: u64) {
+    let action = [what, 0, 0, 0];
+    let _ = unsafe { syscall(SYS_SIGACTION, SIGPIPE, action[..].ptr, 0 as *void, 8i64) };
+}

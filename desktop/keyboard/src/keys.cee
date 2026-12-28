@@ -1,0 +1,347 @@
+// keys.cee - The keyboard: what /dev/input calls a key, what Wayland's clients call it, and what it types.
+//
+// CosmoOS names a key by its USB usage. A Wayland client is told the number that Linux's input layer has for it, and a
+// text that says what each number types, in XKB's language (`keymapText`); libxkbcommon reads it, and so do CosmoOS's own
+// programs (`Layout.parse`), which have no such library. Here is the table that both come from.
+
+/// The modifiers, as the bits XKB gives them: what a client is told is held.
+public const SHIFT: u32 = 1;
+public const LOCK: u32 = 2;
+public const CONTROL: u32 = 4;
+public const ALT: u32 = 8;
+public const NUM: u32 = 16;
+public const SUPER: u32 = 64;
+public const LEVEL3: u32 = 128;
+
+/// The Linux key numbers for the usages 0x04 to 0x67, 0 where there is none.
+const NUMBERS: [u8; 100] = [
+    30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44, // a to z
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, // 1 to 0
+    28, 1, 14, 15, 57, 12, 13, 26, 27, 43, 43, 39, 40, 41, 51, 52, 53, 58, // Enter to Caps Lock
+    59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, // F1 to F12
+    99, 70, 119, 110, 102, 104, 111, 107, 109, 106, 105, 108, 103, // Print Screen to Up
+    69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71, 72, 73, 82, 83, // the number pad
+    86, 127, 116, 117, // the key beside the left Shift, Menu, Power, the pad's =
+];
+/// And for 0xe0 to 0xe7: Control, Shift, Alt and Super, left and then right.
+const HELD: [u8; 8] = [29, 42, 56, 125, 97, 54, 100, 126];
+
+/// The key's number for a client, or 0 for one that has none.
+public fn numberOf(usage: u8) -> u32 {
+    if (usage >= 0x04 && (usage as usize) < 0x04 + NUMBERS.length) {
+        return NUMBERS[usage as usize - 0x04] as u32;
+    }
+    return if (usage >= 0xe0 && usage <= 0xe7) HELD[usage as usize - 0xe0] as u32 else 0;
+}
+
+/// The modifier that a key is while it is held, or 0.
+public fn modifierOf(number: u32) -> u32 => match (number) {
+    42 | 54 => SHIFT,
+    29 | 97 => CONTROL,
+    56 => ALT,
+    100 => LEVEL3,
+    125 | 126 => SUPER,
+    _ => 0,
+};
+
+/// The modifier that a press turns on, and the next one off, or 0.
+public fn lockOf(number: u32) -> u32 => match (number) {
+    58 => LOCK,
+    69 => NUM,
+    _ => 0,
+};
+
+/// Whether a key held down is pressed again and again.
+public fn repeats(number: u32) -> bool => modifierOf(number) == 0 && lockOf(number) == 0;
+
+/// The keys that type nothing, and XKB's names for them, in the same order.
+const NAMED: [u8; 47] = [
+    1, 14, 15, 28, 29, 42, 54, 55, 56, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 74, 78, 87, 88, 96, 97, 98,
+    99, 100, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 116, 117, 119, 125, 126, 127,
+];
+const NAMES: [StringView; 47] = [
+    "Escape", "BackSpace", "Tab", "Return", "Control_L", "Shift_L", "Shift_R", "KP_Multiply", "Alt_L", "Caps_Lock",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "Num_Lock", "Scroll_Lock", "KP_Subtract", "KP_Add",
+    "F11", "F12", "KP_Enter", "Control_R", "KP_Divide", "Print", "ISO_Level3_Shift", "Home", "Up", "Prior", "Left",
+    "Right", "End", "Down", "Next", "Insert", "Delete", "XF86PowerOff", "KP_Equal", "Pause", "Super_L", "Super_R",
+    "Menu",
+];
+
+/// The keys of the number pad: what each does, and what it types with Num Lock.
+const PAD: [u8; 11] = [
+    71, 72, 73, 75, 76, 77, 79, 80, 81, 82, 83,
+];
+const PAD_NAMES: [StringView; 11] = [
+    "KP_Home", "KP_Up", "KP_Prior", "KP_Left", "KP_Begin", "KP_Right", "KP_End", "KP_Down", "KP_Next", "KP_Insert",
+    "KP_Delete",
+];
+const PAD_DIGITS: [StringView; 11] = [
+    "KP_7", "KP_8", "KP_9", "KP_4", "KP_5", "KP_6", "KP_1", "KP_2", "KP_3", "KP_0", "KP_Decimal",
+];
+
+/// The keys that type, row by row: their numbers for the texts of a layout, each a character to a key.
+const TYPING: [u8; 48] = [
+    41, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 43, 30, 31, 32, 33, 34, 35, 36,
+    37, 38, 39, 40, 86, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
+];
+
+const NOTHING: StringView = "                                                ";
+
+/// The layouts, and what each types: four texts to a layout, for the keys of TYPING alone, with Shift, with the right
+/// Alt and with both. A space where a key types nothing.
+public const LAYOUTS: [StringView; 4] = ["us", "gb", "de", "fr"];
+public const LAYOUT_NAMES: [StringView; 4] = ["English (US)", "English (UK)", "Deutsch", "Français"];
+const LEVELS: [StringView; 16] = [
+    "`1234567890-=qwertyuiop[]\\asdfghjkl;'<zxcvbnm,./",
+    "~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\">ZXCVBNM<>?",
+    NOTHING,
+    NOTHING,
+    "`1234567890-=qwertyuiop[]#asdfghjkl;'\\zxcvbnm,./",
+    "¬!\"£$%^&*()_+QWERTYUIOP{}~ASDFGHJKL:@|ZXCVBNM<>?",
+    "    €                                           ",
+    NOTHING,
+    "^1234567890ß´qwertzuiopü+#asdfghjklöä<yxcvbnm,.-",
+    "°!\"§$%&/()=?`QWERTZUIOPÜ*'ASDFGHJKLÖÄ>YXCVBNM;:_",
+    "  ²³   {[]}\\ @ €        ~            |      µ   ",
+    NOTHING,
+    "²&é\"'(-è_çà)=azertyuiop^$*qsdfghjklmù<wxcvbn,;:!",
+    " 1234567890°+AZERTYUIOP¨£µQSDFGHJKLM%>WXCVBN?./§",
+    "  ~#{[|`\\^@]}  €        ¤                       ",
+    NOTHING,
+];
+
+/// The character number `at` of `text`, or 0.
+fn characterAt(text: StringView, at: usize) -> u32 {
+    var k: usize = 0;
+    for (c in text.chars()) {
+        if (k == at) {
+            return if (c.value == ' ') 0 else c.value;
+        }
+        k += 1;
+    }
+    return 0;
+}
+
+/// The layout named `id`, or the first one.
+public fn layoutNamed(id: StringView) -> usize {
+    for (i in 0usize..LAYOUTS.length) {
+        if (LAYOUTS[i] == id) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+/// Characters by key and level, for a program that types with them.
+public struct Layout {
+    characters: Vector<[u32; 4]>; // by the key's number
+
+    public fn of(which: usize) -> Layout {
+        var all = Layout.empty();
+        for (k in 0..TYPING.length) {
+            for (level in 0..4usize) {
+                all.characters[TYPING[k] as usize][level] = characterAt(LEVELS[which * 4 + level], k);
+            }
+        }
+        return all;
+    }
+
+    fn empty() -> Layout {
+        var characters = Vector<[u32; 4]>.create();
+        characters.resize(128, [0; 4]);
+        for (i in 0..PAD.length) {
+            let digit = if (PAD_DIGITS[i] == "KP_Decimal") '.' as u32 else PAD_DIGITS[i].bytes()[3] as u32;
+            characters[PAD[i] as usize] = [0, digit, 0, 0];
+        }
+        let signs = [[55u32, '*'], [74, '-'], [78, '+'], [98, '/'], [117, '=']];
+        for (s in signs) {
+            characters[s[0] as usize] = [s[1], s[1], s[1], s[1]];
+        }
+        characters[57] = [' ', ' ', ' ', ' '];
+        return Layout { characters: characters };
+    }
+
+    /// What a keymap of keymapText's says. Of another's it finds the keys that are written alike, and no other.
+    public fn parse(text: StringView) -> Layout {
+        var all = Layout.empty();
+        for (line in text.split("\n")) {
+            let halves = line.trim().splitOnce("> { [ ") ?? { continue; };
+            let front = halves.left.trim().splitOnce("key <K") ?? { continue; };
+            let number = front.right.parseInt<u32>() ?? 0;
+            if (number < 8 || number >= 136) {
+                continue;
+            }
+            var level: usize = 0;
+            for (word in halves.right.split(",")) {
+                let name = word.trim();
+                if (level < 4 && name.startsWith("U") && name.length > 4) {
+                    var c: u32 = 0;
+                    for (b in name.bytes()[1..]) {
+                        let digit = if (b >= '0' && b <= '9') b - '0' else if (b >= 'A' && b <= 'F') b - 'A' + 10 else { break; };
+                        c = c * 16 + digit as u32;
+                    }
+                    all.characters[number as usize - 8][level] = c;
+                }
+                level += 1;
+            }
+        }
+        return all;
+    }
+
+    /// What key `number` types while `held` is held, or 0.
+    public fn typed(borrow this, number: u32, held: u32) -> u32 {
+        if (number as usize >= this.characters.length || (held & (CONTROL | ALT | SUPER)) != 0) {
+            return 0;
+        }
+        let c = this.characters[number as usize];
+        if (number >= 71 && number <= 83 && number != 74 && number != 78) {
+            return if ((held & NUM) != 0 && (held & SHIFT) == 0) c[1] else 0;
+        }
+        let third = (held & LEVEL3) != 0 && (c[2] != 0 || c[3] != 0);
+        var shift = (held & SHIFT) != 0;
+        let lock = (held & LOCK) != 0;
+        let letter = Unicode.toUppercase(c[0]) == c[1] && c[0] != c[1];
+        if (lock && letter && !third) {
+            shift = !shift;
+        }
+        let one = c[(if (shift) 1usize else 0) + (if (third) 2usize else 0)];
+        return if (lock && !letter) Unicode.toUppercase(one) else one; // Caps Lock is for letters, wherever they are
+    }
+
+    /// The character that a shortcut means with this key: what it types alone.
+    public fn plain(borrow this, number: u32) -> u32 =>
+        if ((number as usize) < this.characters.length) this.characters[number as usize][0] else 0;
+}
+
+/// The keymap of layout `which` as a client reads it (XKB_V1), without the zero that ends it.
+public fn keymapText(which: usize) -> String {
+    var s = String.create();
+    s.append("xkb_keymap {\nxkb_keycodes \"cosmo\" {\n minimum = 8;\n maximum = 255;\n");
+    for (n in NAMED) {
+        keycode(mut s, n);
+    }
+    for (p in PAD) {
+        keycode(mut s, p);
+    }
+    for (t in TYPING) {
+        keycode(mut s, t);
+    }
+    keycode(mut s, 57);
+    s.append(TYPES);
+    s.append("xkb_symbols \"cosmo\" {\n name[Group1] = \"");
+    s.append(LAYOUT_NAMES[which]);
+    s.append("\";\n");
+    for (i in 0..NAMED.length) {
+        s.format("  key <K{}> \{ [ {} ] \};\n", NAMED[i] as u32 + 8, NAMES[i]);
+    }
+    for (i in 0..PAD.length) {
+        s.format("  key <K{}> \{ [ {}, {} ] \};\n", PAD[i] as u32 + 8, PAD_NAMES[i], PAD_DIGITS[i]);
+    }
+    s.append("  key <K65> { [ U0020 ] };\n");
+    for (k in 0..TYPING.length) {
+        s.format("  key <K{}> \{ [ ", TYPING[k] as u32 + 8);
+        let levels: usize = if (characterAt(LEVELS[which * 4 + 2], k) != 0) 4 else 2;
+        for (level in 0..levels) {
+            if (level > 0) {
+                s.append(", ");
+            }
+            let c = characterAt(LEVELS[which * 4 + level], k);
+            if (c == 0) {
+                s.append("NoSymbol");
+            } else {
+                s.format("U{:04X}", c);
+            }
+        }
+        s.append(" ] };\n");
+    }
+    s.append("""
+          modifier_map Shift { <K50>, <K62> };
+          modifier_map Lock { <K66> };
+          modifier_map Control { <K37>, <K105> };
+          modifier_map Mod1 { <K64> };
+          modifier_map Mod2 { <K77> };
+          modifier_map Mod4 { <K133>, <K134> };
+          modifier_map Mod5 { <K108> };
+        };
+        };
+
+        """);
+    return s;
+}
+
+fn keycode(s: borrow mut String, number: u8) {
+    s.format(" <K{}> = {};\n", number as u32 + 8, number as u32 + 8);
+}
+
+/// How the levels of a key are chosen, and what the modifiers' keys do: the same for every layout.
+const TYPES: StringView = """
+    };
+    xkb_types "cosmo" {
+     virtual_modifiers NumLock, LevelThree;
+     type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+     type "TWO_LEVEL" { modifiers = Shift; map[Shift] = Level2; level_name[Level1] = "Base"; level_name[Level2] = "Shift"; };
+     type "ALPHABETIC" { modifiers = Shift+Lock; map[Shift] = Level2; map[Lock] = Level2;
+      level_name[Level1] = "Base"; level_name[Level2] = "Caps"; };
+     type "KEYPAD" { modifiers = Shift+NumLock; map[NumLock] = Level2;
+      level_name[Level1] = "Base"; level_name[Level2] = "Number"; };
+     type "FOUR_LEVEL" { modifiers = Shift+LevelThree; map[Shift] = Level2; map[LevelThree] = Level3;
+      map[Shift+LevelThree] = Level4; level_name[Level1] = "Base"; level_name[Level2] = "Shift";
+      level_name[Level3] = "AltGr"; level_name[Level4] = "Shift AltGr"; };
+     type "FOUR_LEVEL_ALPHABETIC" { modifiers = Shift+Lock+LevelThree; map[Shift] = Level2; map[Lock] = Level2;
+      map[LevelThree] = Level3; map[Shift+LevelThree] = Level4; map[Lock+LevelThree] = Level3;
+      map[Shift+Lock+LevelThree] = Level4; level_name[Level1] = "Base"; level_name[Level2] = "Shift";
+      level_name[Level3] = "AltGr"; level_name[Level4] = "Shift AltGr"; };
+     type "FOUR_LEVEL_SEMIALPHABETIC" { modifiers = Shift+Lock+LevelThree; map[Shift] = Level2; map[Lock] = Level2;
+      map[LevelThree] = Level3; map[Shift+LevelThree] = Level4; map[Lock+LevelThree] = Level3;
+      map[Shift+Lock+LevelThree] = Level4; level_name[Level1] = "Base"; level_name[Level2] = "Shift";
+      level_name[Level3] = "AltGr"; level_name[Level4] = "Shift AltGr"; };
+    };
+    xkb_compatibility "cosmo" {
+     virtual_modifiers NumLock, LevelThree;
+     interpret.useModMapMods = AnyLevel;
+     interpret.repeat = False;
+     interpret ISO_Level3_Shift+AnyOf(all) { virtualModifier = LevelThree; useModMapMods = level1;
+      action = SetMods(modifiers=LevelThree, clearLocks); };
+     interpret Num_Lock+AnyOf(all) { virtualModifier = NumLock; action = LockMods(modifiers=NumLock); };
+     interpret Caps_Lock+AnyOfOrNone(all) { action = LockMods(modifiers=Lock); };
+     interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods, clearLocks); };
+    };
+
+    """;
+
+@test fn tables() {
+    for (which in 0..LAYOUTS.length) {
+        for (level in 0..4usize) {
+            var n: usize = 0;
+            for (_ in LEVELS[which * 4 + level].chars()) {
+                n += 1;
+            }
+            assert(n == TYPING.length, LAYOUTS[which]);
+        }
+        let mine = Layout.of(which);
+        let read = Layout.parse(keymapText(which).view());
+        for (number in 0u32..128) {
+            for (held in [0u32, SHIFT, LOCK, LOCK | SHIFT, LEVEL3, LEVEL3 | SHIFT, NUM, NUM | SHIFT, CONTROL]) {
+                assert(mine.typed(number, held) == read.typed(number, held), LAYOUTS[which]);
+            }
+        }
+    }
+    let us = Layout.of(0);
+    assert(us.typed(30, 0) == 'a' && us.typed(30, SHIFT) == 'A' && us.typed(30, LOCK) == 'A' && us.typed(30, LOCK | SHIFT) == 'a');
+    assert(us.typed(2, LOCK) == '1' && us.typed(2, SHIFT) == '!' && us.typed(57, 0) == ' ' && us.typed(1, 0) == 0);
+    assert(us.typed(71, NUM) == '7' && us.typed(71, 0) == 0 && us.typed(83, NUM) == '.' && us.typed(30, CONTROL) == 0);
+    assert(us.plain(46) == 'c' && numberOf(0x04) == 30 && numberOf(0xe3) == 125 && numberOf(0x29) == 1 && numberOf(0) == 0);
+}
+
+// ---- For the menus that offer them ----
+
+public fn layoutCount() -> usize => LAYOUTS.length;
+public fn layoutName(i: usize) -> StringView => LAYOUT_NAMES[i];
+
+/// Two capital letters for the menu bar.
+public fn layoutCode(i: usize) -> StringView => match (i) {
+    0 => "US",
+    1 => "GB",
+    2 => "DE",
+    _ => "FR",
+};
