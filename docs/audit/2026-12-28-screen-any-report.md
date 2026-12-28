@@ -28,7 +28,24 @@ zero, now counts the changes.
 
 ## Validation
 
-VALIDATION
+Under QEMU's emulation (no KVM), both architectures side by side on one computer, the
+self-tests' and boots' time limits doubled for these runs alone:
+
+| Step | x86-64 | AArch64 |
+|---|---|---|
+| debug `make test`, 4 CPUs | PASS in 199.5 s | PASS in 253.6 s |
+| `make test-display`'s boots, release: the firmware's screen, virtio-gpu behind it, virtio-gpu alone with its size changed twice under the program | PASS | PASS |
+| `make host-test` | PASS | |
+| `make analyze` | nothing new | nothing new |
+
+- `tests/host/test_screen.c` runs `display.cee` as it is against a screen, a driver and a
+  console that it makes up. Of the file's 31 changed conditions, 30 were caught when made
+  always false, and 30 when made always true; the two others were read by hand.
+- The first whole boots of this branch did not build: the pointer's description had grown,
+  and with it a function's stack frame, over the 2048 bytes that debug kernels allow. The
+  range is kept once for each axis now, and the frame is 1320 bytes.
+- `make test-display`'s panics (its steps d and e) were not run here: nothing in them but
+  the flush through the cover changed, which `test_screen.c` has. CI runs them.
 
 ## Gaps
 
