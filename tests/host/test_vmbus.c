@@ -268,6 +268,7 @@ enum { DISK = 1, NET = 2 };
 struct chan {
     unsigned kind, relid, connection;
     bool open, signalled;
+    unsigned signals;              /* how often the guest signalled it */
     uint32_t ring_gpadl, down;
     /* the network adapter's */
     uint32_t version, ndis_minor, rx_gpadl;
@@ -481,6 +482,7 @@ uint64_t hv_hypercall(uint64_t control, uint64_t input, uint64_t output)
     for (unsigned i = 0; i < H.nch; i++)
         if (H.ch[i].connection == input) {
             H.ch[i].signalled = true;
+            H.ch[i].signals++;
             return 0;
         }
     EXPECT(!"a signal on no channel");
@@ -1023,6 +1025,40 @@ static void test_transmit(void)
     EXPECT(g_mbufs == 0);
 }
 
+/* Hyper-V stops reading the rings of a guest that sends many signals it does not need, for seconds: one is due only
+ * when the host had read everything before the packet, and does not mask them. */
+static void test_signals(void)
+{
+    static const uint8_t f[60] = { 1, 2, 3 };
+    reset();
+    vmbus_init();
+    settle();
+    uint8_t *h = ring_page(net(), 0);
+    unsigned before = net()->signals, from = net()->nsent;
+    H.paused = true;
+    for (unsigned i = 0; i < 64; i++)
+        EXPECT(nic()->ops->transmit(nic(), frame_of(f, 60, false)) == 0);
+    EXPECT(net()->signals == before + 1);
+    H.paused = false;
+    settle();
+    EXPECT(net()->nsent == from + 64);
+    /* The host is at the ring already: it masks signals, and looks once more after it has cleared the mask. */
+    before = net()->signals;
+    put32(h + 8, 1);
+    EXPECT(nic()->ops->transmit(nic(), frame_of(f, 60, false)) == 0);
+    EXPECT(net()->signals == before && !net()->signalled);
+    put32(h + 8, 0);
+    net()->signalled = true;
+    settle();
+    EXPECT(net()->nsent == from + 65);
+    /* Read empty again: the next packet needs its signal. */
+    before = net()->signals;
+    EXPECT(nic()->ops->transmit(nic(), frame_of(f, 60, false)) == 0);
+    EXPECT(net()->signals == before + 1);
+    settle();
+    EXPECT(net()->nsent == from + 66 && g_mbufs == 0);
+}
+
 static void test_receive(void)
 {
     static uint8_t f[64][1700];
@@ -1161,8 +1197,8 @@ int main(void)
 {
     static const struct host_test tests[] = {
         { "no-hyperv", test_no_hyperv }, { "bring-up", test_bring_up }, { "refusals", test_refusals },
-        { "no-memory", test_no_memory }, { "transmit", test_transmit }, { "receive", test_receive },
-        { "bad-input", test_bad_input }, { "link", test_link },
+        { "no-memory", test_no_memory }, { "transmit", test_transmit }, { "signals", test_signals },
+        { "receive", test_receive }, { "bad-input", test_bad_input }, { "link", test_link },
     };
     g_rng = 20261223;
     harness_klog_hook = keep_line;
