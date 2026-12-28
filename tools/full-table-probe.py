@@ -48,6 +48,9 @@ EDITS = (
      "        struct rm_bio *rb = &s->pool[next];\n        next = "),
     (TEST, "    if (held) {\n        /* Nothing", "    if (held) {\n        g_late = 1;\n"
      "        for (uint64_t u = clock_now_ns() + 1000000000ull; g_late != 2 && clock_now_ns() < u;)\n"
+     "            sched_yield();\n"
+     "        for (uint64_t u = clock_now_ns() + 1000000000ull;\n"   # those that waited beside a full table go first
+     "             g_late == 2 && rm_outstanding(&s) > nr_slots && clock_now_ns() < u;)\n"
      "            sched_yield();\n        /* Nothing"),
 )
 # The test, once it has seen the full table: the bio is completed now.
