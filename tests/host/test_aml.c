@@ -464,6 +464,64 @@ static void test_damage(void)
         printf("  %u of %u loaded to their end\n", loaded, rounds);
 }
 
+/* Terms by hand, without a table's header: what iasl would not write. */
+static size_t put(uint8_t *to, size_t at, const void *from, size_t n)
+{
+    memcpy(to + at, from, n);
+    return at + n;
+}
+
+/* What a table can make a field's access ask for in turn, until the kernel's stack is used up: a device's address that
+ * is a field in that device's own settings, and a bank's register that is itself in a bank, and so on. */
+static void test_nesting(void)
+{
+    /* Device(DEVX) { OperationRegion(REGN, PCI_Config, 0, 0xFF) Field(REGN, DWordAcc) { _ADR, 32 } } */
+    static const uint8_t own[] = "\x5b\x82\x1c" "DEVX" "\x5b\x80" "REGN" "\x02\x00\x0a\xff"
+                                 "\x5b\x81\x0b" "REGN" "\x03" "_ADR" "\x20";
+    machine();
+    EXPECT(aml_reset(true) == 0);
+    EXPECT(aml_load(own, sizeof(own) - 1) == 0);
+    uint32_t o = objects();
+    for (int round = 0; round < 2; round++) {       /* the second says that the first left no count behind */
+        EXPECT(aml_evaluate(aml_find(0, "DEVX._ADR"), NULL, 0) == 0 && error() == E_LIMIT);
+        EXPECT(objects() == o && g_accesses == 0);
+    }
+
+    /* The same field where the device above says its address by a method, which is one more level, and has an end. */
+    static const uint8_t above[] = "\x5b\x82\x29" "DEVY" "\x14\x0c" "_ADR" "\x00\xa4\x0c\x00\x00\x02\x00"
+                                   "\x5b\x80" "REGN" "\x02\x00\x0a\xff" "\x5b\x81\x0b" "REGN" "\x03" "VALU" "\x20";
+    machine();
+    EXPECT(aml_reset(true) == 0);
+    EXPECT(aml_load(above, sizeof(above) - 1) == 0);
+    memcpy(g_pci[0][2 * 8], "\x86\x80\x34\x12", 4);
+    EXPECT(number("DEVY.VALU") == 0x12348086);
+
+    /* OperationRegion(REGN, SystemMemory, 0x100000, 0x10) Field(REGN, ByteAcc) { B000, 8 }, then
+     * BankField(REGN, B000, 0, ByteAcc) { B001, 8 }, BankField(REGN, B001, 0, ByteAcc) { B002, 8 }... */
+    enum { BANKS = 9 };
+    uint8_t banks[64 + BANKS * 20];
+    size_t n = put(banks, 0, "\x5b\x80" "REGN" "\x00\x0c\x00\x00\x10\x00\x0a\x10" "\x5b\x81\x0b" "REGN" "\x01" "B000" "\x08", 28);
+    for (int k = 1; k < BANKS; k++) {
+        char was[5], is[5];
+        snprintf(was, sizeof(was), "B%03d", k - 1);
+        snprintf(is, sizeof(is), "B%03d", k);
+        n = put(banks, n, "\x5b\x87\x11" "REGN", 7);
+        n = put(banks, n, was, 4);
+        n = put(banks, n, "\x0a\x00\x01", 3);
+        n = put(banks, n, is, 4);
+        n = put(banks, n, "\x08", 1);
+    }
+    machine();
+    EXPECT(aml_reset(true) == 0);
+    EXPECT(aml_load(banks, (uint32_t)n) == 0);
+    g_memory[0] = 0;
+    EXPECT(number("B003") == 0);
+    unsigned was = g_accesses;
+    EXPECT(aml_evaluate(aml_find(0, "B008"), NULL, 0) == 0 && error() == E_LIMIT);
+    EXPECT(g_accesses == was);                      /* refused on the way in, not after the whole chain */
+    aml_reset(true);
+}
+
 static const struct host_test tests[] = {
     { "aml operators", test_operators },
     { "aml limits", test_limits },
@@ -471,6 +529,7 @@ static const struct host_test tests[] = {
     { "aml names", test_names },
     { "aml two tables", test_power },
     { "aml a register of no bits", test_no_bits },
+    { "aml nesting", test_nesting },
     { "aml damage", test_damage },
 };
 
