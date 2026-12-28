@@ -743,7 +743,7 @@ DISPLAY_SIZE ?= 1920x1080
 # The desktop (docs/desktop/testing.md): its programs on this computer, drawn into memory and read with a client of the
 # test's own (test-desktop-host), and the package on the live system, by what the screen shows (test-desktop).
 test-desktop-host: $(CEEUI_STAMP) $(INTER_TTF) $(JBMONO_TTF)
-	$(Q)$(PYTHON) $(ROOT)/tests/desktop/all.py --ceesafec $(CEESAFEC) --inter $(INTER_TTF) --mono $(JBMONO_TTF) \
+	$(Q)$(PYTHON) $(ROOT)/tests/desktop/all.py --ceesafec $(or $(CEESAFEC),ceesafec) --inter $(INTER_TTF) --mono $(JBMONO_TTF) \
 		--workdir $(ROOT)/out/test-desktop-host
 
 test-desktop: $(IMAGE) $(DESKTOP_REPO)/INDEX

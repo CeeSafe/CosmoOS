@@ -35,7 +35,6 @@ DESKTOP_SHARE    := $(DESKTOP_STAGE)/usr/share
 DESKTOP_SOURCES  := $(wildcard $(ROOT)/desktop/*/ceesafe.* $(ROOT)/desktop/*/src/*.cee)
 DESKTOP_PROGRAMS := $(addprefix $(DESKTOP_DIR)/cosmo-,desktop files settings terminal)
 DESKTOP_FILES    := $(addprefix $(ROOT)/ports/desktop/,package files.desktop settings.desktop terminal.desktop)
-CEESAFEC         ?= ceesafec
 
 $(CEEUI_TAR):
 	$(Q)$(PYTHON) $(ROOT)/scripts/fetch-pinned.py $@ $(CEEUI_SHA256) $(CEEUI_URL) $(PINNED_MIRROR)/$(notdir $@)
@@ -61,17 +60,37 @@ $(CEEUI_STAMP): $(CEEUI_TAR)
 	$(Q)ln -sfn $(notdir $(CEEUI_SRC))/ceeui $(CEEUI_ROOT)/ceeui
 	$(Q)touch $@
 
-# The desktop is the package desktop/session; each other program's package has its name. The map keeps this tree's place
-# out of the programs (make reproducible).
-$(DESKTOP_DIR)/cosmo-%: $(DESKTOP_SOURCES) $(CEEUI_STAMP) $(BB_LIBC) $(BB_BUILTINS) $(BB_CC) $(ROOT)/ports/desktop/desktop.mk \
-		$(ROOT)/scripts/cee-gen.py
+# The C of each program, once for both architectures: the pinned ceesafec makes it, and a `make dist` tree (.cee-dist)
+# has it beside the sources and no ceesafec, as with the kernel's (build/cee.mk). The desktop is the package
+# desktop/session; each other program's package has its name. It is made in a new directory and each file then moved to its place, so
+# that two builds, one for each architecture, can come here at the same time.
+ifneq ($(wildcard $(ROOT)/.cee-dist),)
+DESKTOP_C := $(ROOT)/desktop/c
+else
+DESKTOP_C := $(CEEUI_ROOT)/c
+
+$(DESKTOP_C)/%/main.c: $(DESKTOP_SOURCES) $(CEEUI_STAMP) $(ROOT)/scripts/cee-gen.py
+	$(call log,CEE,cosmo-$*)
+	$(Q)mkdir -p $(DESKTOP_C)/$*/ceesafe
+	$(Q)new=$$(mktemp -d $(CEEUI_ROOT)/new.XXXXXX) && cd $(ROOT)/desktop/$(if $(filter desktop,$*),session,$*) && \
+		{ $(or $(CEESAFEC),ceesafec) build --offline --emit c -o $$new > $$new/log 2>&1 || { tail -40 $$new/log; exit 1; }; } && \
+		mv $$new/ceesafe/*.h $(DESKTOP_C)/$*/ceesafe/ && mv $$new/*.h $$new/*.c $(DESKTOP_C)/$*/
+endif
+
+# What scripts/dist.py puts into its tree.
+.PHONY: desktop-c
+desktop-c: $(foreach p,$(DESKTOP_PROGRAMS),$(DESKTOP_C)/$(patsubst cosmo-%,%,$(notdir $(p)))/main.c)
+
+# The C compiler's flags are those that ceesafec gives it. The map keeps this tree's place out of the programs
+# (make reproducible).
+$(DESKTOP_DIR)/cosmo-%: $(DESKTOP_C)/%/main.c $(BB_LIBC) $(BB_BUILTINS) $(BB_CC) $(ROOT)/ports/desktop/desktop.mk
 	$(call log,DESKTOP,$* $(BB_TARGET))
 	$(Q)mkdir -p $(DESKTOP_DIR)
-	$(Q)cd $(ROOT)/desktop/$(if $(filter desktop,$*),session,$*) && $(CEESAFEC) build --offline --cc $(BB_CC) \
-		--cflag -I$(ROOT)/ports/ceesafec/include --cflag -ffile-prefix-map=$(ROOT)=cosmoos -o $@ \
+	$(Q)$(BB_CC) -std=c11 -O2 -ffp-contract=off -fno-math-errno -ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-ffile-prefix-map=$(DESKTOP_C)=desktop -I$(ROOT)/ports/ceesafec/include -I$(DESKTOP_C)/$* $(DESKTOP_C)/$*/*.c -o $@ \
 		> $(DESKTOP_DIR)/$*.log 2>&1 || { tail -40 $(DESKTOP_DIR)/$*.log; exit 1; }
 
-$(DESKTOP_STAGE)/.stamp: $(DESKTOP_PROGRAMS) $(INTER_TTF) $(INTER_L) $(JBMONO_TTF) $(JBMONO_L) $(DESKTOP_FILES)
+$(DESKTOP_STAGE)/.stamp: $(DESKTOP_PROGRAMS) $(CEEUI_STAMP) $(INTER_TTF) $(INTER_L) $(JBMONO_TTF) $(JBMONO_L) $(DESKTOP_FILES)
 	$(Q)mkdir -p $(DESKTOP_STAGE)/usr/bin $(DESKTOP_SHARE)/applications $(DESKTOP_SHARE)/fonts/cosmo $(DESKTOP_SHARE)/doc/desktop
 	$(Q)for p in $(notdir $(DESKTOP_PROGRAMS)); do \
 		$(OBJCOPY) --strip-all --remove-section=.note --remove-section=.comment $(DESKTOP_DIR)/$$p $(DESKTOP_STAGE)/usr/bin/$$p || exit 1; \
