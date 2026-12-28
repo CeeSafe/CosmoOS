@@ -42,7 +42,7 @@ Boot the installed system:
 ```sh
 qemu-system-x86_64 -machine q35 -cpu qemu64,+nx -smp 2 -m 512M \
     -drive if=pflash,format=raw,readonly=on,file=efi-x86_64.fd \
-    -drive format=raw,file=disk.img \
+    -drive if=none,id=boot,format=raw,file=disk.img -device ide-hd,bus=ide.0,drive=boot,bootindex=1 \
     -device virtio-rng-pci \
     -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=net0 \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
@@ -55,7 +55,7 @@ On AArch64:
 ```sh
 qemu-system-aarch64 -machine virt -cpu cortex-a72 -smp 2 -m 512M \
     -drive if=pflash,format=raw,readonly=on,file=efi-aarch64.fd \
-    -drive if=none,id=boot,format=raw,file=disk.img -device virtio-blk-pci,drive=boot \
+    -drive if=none,id=boot,format=raw,file=disk.img -device virtio-blk-pci,drive=boot,bootindex=1 \
     -device virtio-rng-pci \
     -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=net0 \
     -semihosting-config enable=on,target=native \

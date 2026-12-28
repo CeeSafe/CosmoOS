@@ -437,10 +437,23 @@ here boots from the network. The same probe then passes: thirteen starts of
 thirteen. The stalls on a reset inside one QEMU ("The firmware stalled on the
 reset", below) are the same firmware's and should end with it.
 
-**What stays:** firmware for AArch64 has no such switch, and the guide's
-commands are run as the guide has them, so the sixth, seventh and eleventh
-sightings can come again, and the retry stays. **A new x86-64 sighting in a
-harness boot is something else**: look at its trace of the virtio-rng first.
+**Sixteenth sighting, 2026-12-27, both attempts:** CI on main's merge of
+#764 (`cf9dc6a1`; run 52156456597, job 161299225621), `user guide commands
+(macos, aarch64)`, the guide's first session: `firmware stall, retried (no
+loader banner within 30s)`, then `the firmware did not hand over within 30s,
+twice`.
+
+**AArch64 and the guide, 2026-12-27 (`firmware-bootindex`):** firmware for
+AArch64 has no such switch, but it takes QEMU's `bootindex`: told which device
+to start from, it starts that one and leaves the others alone, the network
+card too. With edk2 2024-08, the version of the macOS sightings, and the slow
+device, 3 starts of 6 stopped without it, with the 625 bytes of the eleventh
+sighting, and none of 22 with it. x86-64 firmware does the same (3 of 5, and
+none of 13). `scripts/qemu-run.sh` has it on AArch64, and the guide's commands
+on both.
+
+**A new sighting is something else**: look at its trace of the virtio-rng
+first. The retry stays, and says so.
 
 The rule moved into
 `tests/boot/firmware_stall.py` and every harness boot uses it --
