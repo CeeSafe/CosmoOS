@@ -320,7 +320,9 @@ struct Walk {
 }
 
 /// Walk every directory under `dir`, read every regular file.
+/// Recursion depth: 6. Each caller passes `depth` 0, a directory passes one more, and `depth` 5 returns at once.
 /// Safety: `dir` a terminated string; `buf` 4096 writable bytes.
+@recursionDepth(6)
 unsafe fn walk(dir: *CChar, depth: u32, w: borrow mut Walk, buf: *mut u8) {
     if (!w.ok || depth > 4) {
         return;
