@@ -5663,3 +5663,9 @@ See the [history index](README.md).
     in, its scripts and its library.
   - `make test-ports`, step l (`tests/perlport/check.pl`).
   - Report: `docs/audit/2026-12-24-perl-package-report.md`.
+- **MSR values that the CPU refuses** (2026-12-28, `guest-msr-check`):
+  - A guest's bad value for LSTAR, CSTAR, SFMASK, KERNEL_GS_BASE, TSC_AUX or XCR0 is its
+    own #GP; under VT-x it stopped the host.
+  - Self-test `hv-guest-msr` (`guest_msr.S`); `tools/guest-msr-probe.py`.
+  - Backlog VIRT-16 closed; VIRT-17 and VIRT-18 opened. Report:
+    `docs/audit/2026-12-28-guest-msr-report.md`.
