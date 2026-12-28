@@ -32,6 +32,12 @@ two copies of the regular expression compiler could not be linked into one progr
 - `make test-ports` on both architectures.
 - The analyser has nothing new to say on either architecture.
 
+## Review
+
+GitHub's reviewer found two faults, both right: `sed -i` without a suffix is GNU's alone, so
+the port did not build on a Mac; and a second build as an ordinary user stopped at the first
+one's read-only files. Each build starts with empty directories now, as the other ports' do.
+
 ## Not done
 
 - Extensions that are not in the program cannot be loaded, as with Python: it is static.
