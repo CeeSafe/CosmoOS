@@ -5717,6 +5717,11 @@ See the [history index](README.md).
     `arch_prctl` did: loading one that is not canonical stopped the kernel.
   - `tptest` (CeeSafe, rc.test), `lxtest`, `lxtrace`; `tools/thread-pointer-probe.py`.
   - Backlog SEC-29 closed. Report: `docs/audit/2026-12-28-thread-pointer-report.md`.
+- **A mapping that moves to grow** (2026-12-28, `mremap-move`):
+  - `mremap` with `MREMAP_MAYMOVE` finds another place where there is no room: `apt` with the usual
+    lists of Ubuntu needs it.
+  - `lxtest`; `tools/mremap-move-probe.py`. Backlog LX-9 in part. Report:
+    `docs/audit/2026-12-28-mremap-move-report.md`.
 - **A vCPU's whole state** (2026-12-28, `vcpu-state`):
   - `SYS_vcpu_state` (124) and `SYS_vm_state` (125): what an engine needs to suspend an x86
     guest and resume it, here or on another host of its kind; the guest's TSC goes on from
