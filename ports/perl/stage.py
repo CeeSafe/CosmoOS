@@ -38,7 +38,7 @@ def main() -> int:
     lib = Path("usr/lib/perl5")
     if not (a.installed / lib / "POSIX.pm").is_file():
         sys.exit(f"stage.py: {a.installed} is not a whole Perl library")
-    shutil.copytree(a.installed / lib, a.stage / lib, ignore=left(a.installed / lib), dirs_exist_ok=True)
+    shutil.copytree(a.installed / lib, a.stage / lib, ignore=left(a.installed / lib))
     for script in sorted((a.installed / "usr/bin").iterdir()):
         if not script.name.startswith("perl5") and script.name != "perl":
             shutil.copy2(script, a.stage / "usr/bin" / script.name)

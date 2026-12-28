@@ -57,15 +57,16 @@ PERL5_MAKE = env -u MAKEFLAGS -u MAKELEVEL -u CC -u CFLAGS -u AR SOURCE_DATE_EPO
 $(PERL5_ELF): $(PERL5_TAR) $(PCROSS_TAR) $(BB_LIBC) $(BB_BUILTINS) $(BB_CC) $(ROOT)/ports/perl/perl.mk \
 		$(ROOT)/ports/perl/stage.py
 	$(call log,PERL,$(PERL5_VERSION) $(BB_TARGET))
+	$(Q)rm -rf $(PERL5_SRC) $(PERL5_INST) $(PERL5_STAGE)
 	$(Q)mkdir -p $(PERL5_SRC) $(PERL5_INST) $(PERL5_STAGE)/usr/bin
 	$(Q)tar -xzf $(PERL5_TAR) -C $(PERL5_SRC) --strip-components=1
 	$(Q)tar -xzf $(PCROSS_TAR) -C $(PERL5_SRC) --strip-components=1
 	$(Q)cd $(PERL5_SRC) && for p in cnf/diffs/perl5-$(PERL5_VERSION)/*.patch; do \
 		GIT_CEILING_DIRECTORIES=$(PERL5_DIR) git apply --whitespace=nowarn $$p && touch $${p%.patch}.applied || exit 1; done
-	$(Q)sed -i 's/LINKTYPE=static static$$/LINKTYPE=static static pm_to_blib/' $(PERL5_SRC)/Makefile
+	$(Q)sed -i.orig 's/LINKTYPE=static static$$/LINKTYPE=static static pm_to_blib/' $(PERL5_SRC)/Makefile
 	$(Q)cd $(PERL5_SRC) && env -u MAKEFLAGS ./configure $(PERL5_CONFIGURE) > $(PERL5_DIR)/configure.log 2>&1 \
 		|| { tail -40 $(PERL5_DIR)/configure.log; exit 1; }
-	$(Q)sed -i -e 's/^dynaloader = *$$/dynaloader = DynaLoader/' -e '/^fullpath_static_ext = /s,$$, $(PERL5_ENCODINGS),' \
+	$(Q)sed -i.orig -e 's/^dynaloader = *$$/dynaloader = DynaLoader/' -e '/^fullpath_static_ext = /s,$$, $(PERL5_ENCODINGS),' \
 		$(PERL5_SRC)/Makefile.config
 	$(Q)$(PERL5_MAKE) -C $(PERL5_SRC) extensions > $(PERL5_DIR)/build.log 2>&1 || { tail -40 $(PERL5_DIR)/build.log; exit 1; }
 	$(Q)cd $(PERL5_SRC)/ext/re && $(LD) -r -o all.o re.o re_comp*.o re_exec.o && \
