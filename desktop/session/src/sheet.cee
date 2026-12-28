@@ -16,6 +16,7 @@ struct Shell<region r> {
     still: Feed; // what the strip does: nothing
     asks: Vector<Ask>;
     stale: bool;
+    accents: Accents; // what is typed in the launcher
     held: bool; // a button went down here
     due: u64;   // when the next picture is due though nothing happens
     x: i32;
@@ -36,6 +37,7 @@ struct Shell<region r> {
             still: Feed.create(),
             asks: Vector<Ask>.create(),
             stale: true,
+            accents: Accents.none(),
             held: false,
             due: 0,
             x: 0,
@@ -127,7 +129,8 @@ struct Shell<region r> {
                 this.open(Menu.None);
                 return true;
             }
-            let character = Layout.of(layout).typed(number, held);
+            let types = Layout.of(layout).typed(number, held);
+            let character = if (modifierOf(number) == 0) this.accents.typed(types, false) else 0;
             this.hand.key(number, character, (held & (CONTROL | ALT)) == 0, held, true, false);
         }
         return modifierOf(number) == 0;

@@ -56,7 +56,9 @@ error and touches no other.
 A key has two names: the USB usage that `/dev/input` says, and the number of Linux's input layer
 that Wayland's clients expect. `keys.cee` has one table for each layout, US, UK, German and French,
 and writes it out in XKB's language for clients. CosmoOS's own programs read that same text back, so
-a layout that is wrong is wrong for everyone and is seen.
+a layout that is wrong is wrong for everyone and is seen. An accent's key (^ and ´ on a German keyboard, ^ and ¨ on
+a French one) types nothing until the letter that it goes on: XKB's `dead_` names say so to a Linux program, which
+puts the two together itself, and `Accents` does it for CosmoOS's own.
 
 ## What was chosen
 
