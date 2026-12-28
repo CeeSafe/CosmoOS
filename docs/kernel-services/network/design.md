@@ -1095,7 +1095,9 @@ connection has segments cut for the old MTU, on their way and to be sent
 again. Its next long segment comes back from `ipv4_output` with
 `-EMSGSIZE`, and `sendBatch` treats that as a router's word that the segment
 was too long, but only from that segment on, since all before it has left
-(`shorten`).
+(`shorten`). The new segments go into the batch that was just sent, and
+`sendBatch` goes round for them; should the MTU have fallen again meanwhile,
+round once more, on the same stack (`test_tcp_link`, `tcp-link-mtu-falls`).
 Raising the MTU empties the path MTU cache, so that new connections use it;
 an open one keeps its size.
 

@@ -240,8 +240,9 @@ flight.
 Driver side: take the bio off the in-flight list, record `status`, bump
 the device's `reads`/`writes`/`flushes`/`errors` and
 `completed_local`/`completed_remote` (whether the completing CPU is the
-issuing one), run `done`, then resubmit from the pending list. Any
-context, typically an MSI handler.
+issuing one), run `done`, then resubmit from the pending list (left to
+the drain that is at work, when this is called from inside its own
+`ops->submit`). Any context, typically an MSI handler.
 
 ### `void bio_segment(const struct bio *bio, unsigned i, struct bio_vec *out)`, `unsigned bio_segments(const struct bio *bio)` *(exported)*
 Segment `i` of a bio in either shape: a plain bio is one segment of
