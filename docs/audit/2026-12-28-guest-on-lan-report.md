@@ -71,6 +71,10 @@ when its last guest had left by another way than closing; netvsc's ids; a port r
 of a guest whose bridge had gone; the errno for a handle passed to another network; an address in use; and two weak
 checks of `porttest`.
 
+The pull request's review found two more, both mended: a card's bridge stayed when its last member was a veth that was
+removed, or moved to another network (`test_netdev` had hidden the first by a second detach); and `porttest` emptied a
+guest's queue until the network was quiet, which a busy one never is.
+
 ## Gaps
 
 - No real `igb` card and no network but QEMU's and Hyper-V's has seen it.

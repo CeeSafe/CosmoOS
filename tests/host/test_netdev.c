@@ -39,6 +39,7 @@ int veth_make(uint32_t net, const char *name, const uint8_t *mac, uint32_t there
 int bridge_make(uint32_t net, const char *name, const uint8_t *mac);
 int bridge_join(struct netif *bridge, struct netif *nif);
 void bridge_part(struct netif *nif);
+void bridge_sweep(void);
 int netdev_remove(struct netif *nif);
 int bridge_attach(const char *name, struct netif *tap, const uint8_t *mac);
 void bridge_detach(struct netif *tap);
@@ -613,8 +614,16 @@ static void test_guests(void)
     EXPECT(bridge_join(found(0, "br-eth0"), found(0, "v")) == 0);
     bridge_detach(&port[1]);
     EXPECT(card.port != 0 && netdev_remove(found(0, "v")) == 0);
-    bridge_detach(&port[1]);
     EXPECT(card.port == 0 && found(0, "br-eth0") == NULL && interfaces(0) == was + 4);
+    /* And when that stranger is moved to another network, by whoever moved it (rtnetlink). */
+    EXPECT(bridge_attach("eth0", &port[1], G[0]) == 0 && veth_make(0, "v", NULL, 0, "w", NULL) == 0);
+    struct netif *v = found(0, "v");
+    EXPECT(bridge_join(found(0, "br-eth0"), v) == 0);
+    bridge_sweep();
+    bridge_detach(&port[1]);
+    EXPECT(card.port != 0 && g_promisc == 1 && netif_move(v, 0, "u") == 0 && v->port == 0);
+    bridge_sweep();
+    EXPECT(card.port == 0 && g_promisc == 0 && found(0, "br-eth0") == NULL && netdev_remove(v) == 0 && interfaces(0) == was + 4);
     EXPECT((port[0].flags & NETIF_GUEST) != 0 && (port[1].flags & NETIF_GUEST) != 0 && (card.flags & NETIF_GUEST) == 0);
     netif_unregister(&port[0]);
     netif_unregister(&port[1]);

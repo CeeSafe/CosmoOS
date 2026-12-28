@@ -366,14 +366,18 @@ unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
     put(mut f, 34, "to the first".bytes());
     ipv4(mut f, b, MAC_A, a.ip, 253, 40);
     var there = false;
-    for (_ in 0..TRIES) { // the first one's queue may be full of what the network says to everybody
-        while (hear(mut a, now() + MS)) {}
-        if (there || !say(b, f[..74])) {
+    for (_ in 0..TRIES) {                 // the first one's queue may be full of what the network says to everybody
+        let drained = now() + SECOND / 5; // no longer: the network may never be quiet
+        while (now() < drained && hear(mut a, now() + MS)) {}
+        if (!say(b, f[..74])) {
             break;
         }
         let until = now() + SECOND;
         while (!there && hear(mut a, until)) {
             there = a.length == 74 && a.frame[..74] == f[..74];
+        }
+        if (there) {
+            break;
         }
     }
     if (!there) {

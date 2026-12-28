@@ -307,6 +307,7 @@ unsafe fn pairRemove(nif: *mut netif) {
         netif_unregister(peer);
         netif_put(peer);
         netif_put(nif);
+        sweep(); // either end may have been the last one on a card's bridge
     }
     mutex_unlock(lock);
 }
@@ -505,6 +506,16 @@ unsafe fn part(nif: *mut netif) {
     netif_change_begin();
     leave(nif);
     netif_change_end();
+    sweep();
+    mutex_unlock(lock);
+}
+
+/// For whoever has moved an interface to another network, which took it off its bridge: as bridge_part's end.
+/// Safety: thread context, outside netif_change_begin and its end.
+@export("bridge_sweep")
+unsafe fn sweepAll() {
+    let lock = borrow mut GOING as *mut mutex;
+    mutex_lock(lock);
     sweep();
     mutex_unlock(lock);
 }

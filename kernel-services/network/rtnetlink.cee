@@ -160,6 +160,7 @@ extern "C" {
     fn bridge_make(net: u32, name: *CChar, mac: *u8) -> i32;
     fn bridge_join(bridge: *mut netif, nif: *mut netif) -> i32;
     fn bridge_part(nif: *mut netif);
+    fn bridge_sweep();
     fn netdev_remove(nif: *mut netif) -> i32;
     fn nsfs_net_of(fd: i32, pid: u32, out: *mut u32) -> i32;
     /// netlink.cee.
@@ -1136,7 +1137,9 @@ unsafe fn gatewayFor(i: borrow mut Item, dst: u32) {
 /// What a message about a link may say; of these a queue's length and number are taken without effect, since a packet
 /// here goes at once.
 fn linkSays() -> u64 =>
-    bit(IFLA_ADDRESS) | bit(IFLA_IFNAME) | bit(IFLA_MTU) | bit(IFLA_EXT_MASK) | bit(IFLA_ALT_IFNAME) | bit(IFLA_MASTER) |
+    bit(
+        IFLA_ADDRESS,
+    ) | bit(IFLA_IFNAME) | bit(IFLA_MTU) | bit(IFLA_EXT_MASK) | bit(IFLA_ALT_IFNAME) | bit(IFLA_MASTER) |
         bit(IFLA_NET_NS_PID) | bit(IFLA_NET_NS_FD) | bit(IFLA_LINKINFO) | bit(IFLA_TXQLEN) | bit(IFLA_NUM_TX_QUEUES) |
         bit(IFLA_NUM_RX_QUEUES);
 
@@ -1149,7 +1152,11 @@ unsafe fn networkIn(all: Slice<u8>, from: usize, out: *mut u32) -> i32 {
         out.write(netns_get(netns_here()));
         return 0;
     }
-    return nsfs_net_of(if (fd.length >= 4) truncate<i32>(wordOf(fd)) else -1, if (pid.length >= 4) wordOf(pid) else 0, out);
+    return nsfs_net_of(
+        if (fd.length >= 4) truncate<i32>(wordOf(fd)) else -1,
+        if (pid.length >= 4) wordOf(pid) else 0,
+        out,
+    );
 }
 
 /// What changes of the link `nif`, which is called `was` and has `state` and `mtu`: its network, MTU, name, bridge, and
@@ -1177,6 +1184,7 @@ unsafe fn change(m: borrow Message, nif: *mut netif, link: borrow Item) -> i32 {
     if (net != here) {
         rc = netif_move(nif, net, if (called) 0 as *CChar else borrow name as *[u8; 16] as *CChar);
         called = true;
+        bridge_sweep(); // it may have been the last one on a card's bridge
         // It is down there, whatever it was: up is a change, where the message speaks of it.
         up = (flags & IFF_UP) != 0 && (mask == 0 || (mask & IFF_UP) != 0);
     }
@@ -1226,7 +1234,10 @@ unsafe fn setLink(m: borrow Message) -> i32 {
     }
     var link = nothing(LINK, AF_UNSPEC);
     if (!linkOf(m, mut link)) {
-        return if (m.kind == RTM_SETLINK || (m.flags & NLM_F_CREATE) == 0 || field32(m, 4) != 0) -ENODEV else makeLink(m);
+        return if (m.kind == RTM_SETLINK || (m.flags & NLM_F_CREATE) == 0 || field32(
+            m,
+            4,
+        ) != 0) -ENODEV else makeLink(m);
     }
     if (m.kind == RTM_NEWLINK && (m.flags & NLM_F_EXCL) != 0) {
         return -EEXIST;
@@ -1339,7 +1350,13 @@ unsafe fn makeLink(m: borrow Message) -> i32 {
         }
     }
     if (rc == 0 && isPair && peer.length != 0) {
-        rc = finish(there, borrow other, findIn(peer, IFINFO, IFLA_MTU), findIn(peer, IFINFO, IFLA_MASTER), wordOf(peer[8..]));
+        rc = finish(
+            there,
+            borrow other,
+            findIn(peer, IFINFO, IFLA_MTU),
+            findIn(peer, IFINFO, IFLA_MASTER),
+            wordOf(peer[8..]),
+        );
     }
     if (rc == 0) {
         rc = finish(net, borrow name, find(m, IFINFO, IFLA_MTU), find(m, IFINFO, IFLA_MASTER), field32(m, 8));
@@ -1612,7 +1629,9 @@ fn sameNews(a: borrow Item, b: borrow Item) -> bool =>
     sameThing(
         a,
         b,
-    ) && a.state == b.state && a.master == b.master && a.mtu == b.mtu && a.name == b.name && a.from == b.from && a.origin == b.origin;
+    ) &&
+        a.state == b.state &&
+        a.master == b.master && a.mtu == b.mtu && a.name == b.name && a.from == b.from && a.origin == b.origin;
 
 fn groupOf(i: borrow Item) -> u32 =>
     if (i.kind == LINK) GROUP_LINK
