@@ -73,6 +73,7 @@ extern "C" {
     const LX_CLONE_FORK_ALLOWED: u64 = 0x6F3A4100;
     const LX_CLONE_EXIT_SIGCHLD: u32 = 17;
     const PROCESS_FORK_SHARE_SPACE: u32 = 1;
+    const EPERM: i32 = 1;
     const ESRCH: i32 = 3;
     const EBADF: i32 = 9;
     const ENAMETOOLONG: i32 = 36;
@@ -134,6 +135,17 @@ unsafe fn childRegs(a: *mut syscall_args, regs: *mut arch_user_regs, newsp: u64)
 /// The words of a set of namespaces (lxns.cee, Set).
 const VIEW_WORDS: usize = 5;
 
+/// Whether CLONE_SETTLS gives a thread pointer that arch_prctl would refuse: x86-64 loads it into FS_BASE, where an
+/// address that is not canonical is a #GP in the kernel (SEC-29). AArch64's register takes any value, and a program
+/// there writes it itself.
+/// Safety: user_range_ok only compares numbers.
+fn isBadTls(flags: u64, tls: u64) -> bool {
+    if (cfg("LX_ABI_IS_X86_64")) {
+        return (flags & LX_CLONE_SETTLS) != 0 && tls != 0 && !unsafe { user_range_ok(tls, 8) };
+    }
+    return false;
+}
+
 /// fork, vfork, and clone without CLONE_THREAD (docs/compat/linux/design.md, "fork"): a new process through
 /// process_fork. CLONE_VM is accepted only with CLONE_VFORK -- the child borrows the space and the caller waits until
 /// it execs or exits; CLONE_VFORK alone is a fork whose caller waits the same way. The exit signal must be SIGCHLD.
@@ -162,6 +174,9 @@ unsafe fn forkCommon(
     }
     if ((flags & (LX_CLONE_CHILD_SETTID | LX_CLONE_CHILD_CLEARTID)) != 0 && !user_range_ok(ctid, 4)) {
         return -EFAULT as i64;
+    }
+    if (isBadTls(flags, tls)) {
+        return -EPERM as i64;
     }
     var regs = [0u64; 34];
     let rp = borrow mut regs as *mut [u64; 34] as *mut arch_user_regs;
@@ -330,6 +345,9 @@ unsafe fn clone(a: *mut syscall_args) -> i64 {
     }
     if ((flags & (LX_CLONE_CHILD_SETTID | LX_CLONE_CHILD_CLEARTID)) != 0 && !user_range_ok(ctid, 4)) {
         return -EFAULT as i64;
+    }
+    if (isBadTls(flags, tls)) {
+        return -EPERM as i64;
     }
     // The child is the caller at this instant: the same registers, the result 0, its own stack and thread pointer.
     var regs = [0u64; 34];
