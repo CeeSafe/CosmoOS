@@ -120,6 +120,7 @@ def check(args, results):
     www = os.path.join(work, "www")
     os.makedirs(www)
     publish(www, args.repo, args.sign_key, 1)
+    shutil.copy(args.lxwin, os.path.join(www, "lxwin"))
     server = tlstest.Server(www)
     w, h = (int(v) for v in args.size.split("x"))
     sock, shot = os.path.join(work, "qmp"), os.path.join(work, "screen.ppm")
@@ -194,7 +195,8 @@ def check(args, results):
         results.append("e. Super+W closed Files, and its program ended")
 
         # f. A Linux program (tests/linux/lxwin.c) from a folder that stands for a distribution, by linux-run and the launcher.
-        out = b.status("mkdir -p /srv/small/bin /srv/small/usr/share/applications && cp /tests/linux/lxwin /srv/small/bin/ && "
+        out = b.status("mkdir -p /srv/small/bin /srv/small/usr/share/applications && "
+                       f"wget -q -O /srv/small/bin/lxwin http://10.0.2.2:{server.port}/lxwin && chmod 755 /srv/small/bin/lxwin && "
                        "printf '[Desktop Entry]\\nName=Linux Window\\nExec=/bin/lxwin %U\\n' > /srv/small/usr/share/applications/lxwin.desktop && "
                        "linux-run --menu /srv/small", "menu")
         need(out, r"^menu=0$", "linux-run --menu")
@@ -211,7 +213,7 @@ def check(args, results):
         s.click(*icons[2])
         time.sleep(1.0)
         press(sock, *typed("echo "))
-        s.keys("meta_l", "v")
+        s.keys("ctrl", "shift", "v")
         time.sleep(0.5)
         press(sock, *typed(" > /tmp/pasted\n"))
         for _ in range(40):
@@ -274,6 +276,7 @@ def main():
     ap.add_argument("--image", required=True)
     ap.add_argument("--repo", required=True, help="a package repository with the desktop's package (DESKTOP_REPO)")
     ap.add_argument("--sign-key", required=True, help="the key the build signed it with (PKGSIGN_KEY)")
+    ap.add_argument("--lxwin", required=True, help="tests/linux/lxwin.c built (a Linux program with a window)")
     ap.add_argument("--workdir", required=True)
     ap.add_argument("--size", default="1280x800")
     ap.add_argument("--timeout", type=float, default=240.0)

@@ -749,10 +749,10 @@ test-desktop-host: $(CEEUI_STAMP) $(INTER_TTF) $(JBMONO_TTF) $(LXWIN_HERE)
 	$(Q)$(PYTHON) $(ROOT)/tests/desktop/all.py --ceesafec $(or $(CEESAFEC),ceesafec) --inter $(INTER_TTF) --mono $(JBMONO_TTF) \
 		$(if $(LXWIN_HERE),--lxwin $(LXWIN_HERE)) --workdir $(ROOT)/out/test-desktop-host
 
-test-desktop: $(IMAGE) $(DESKTOP_REPO)/INDEX
+test-desktop: $(IMAGE) $(DESKTOP_REPO)/INDEX $(LINUX_TEST_OUT)/lxwin.elf
 	$(Q)QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) \
 		$(PYTHON) $(ROOT)/tests/boot/desktop_test.py --image $(IMAGE) --repo $(DESKTOP_REPO) --sign-key $(PKGSIGN_KEY) \
-		--workdir $(OUT)/test-desktop --timeout $(BOOT_TIMEOUT)
+		--lxwin $(LINUX_TEST_OUT)/lxwin.elf --workdir $(OUT)/test-desktop --timeout $(BOOT_TIMEOUT)
 
 test-display: $(IMAGE)
 ifeq ($(ARCH),x86_64)
