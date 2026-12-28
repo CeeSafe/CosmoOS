@@ -73,6 +73,7 @@ public struct Window {
     due: bool;    // the desktop has shown the last frame
     calling: u32; // the callback that says so
     keys: Layout;
+    accents: Accents;
     held: u32;
     /// The key that is down and repeats, when it does so next, and what comes first and then.
     again: u32;
@@ -161,6 +162,7 @@ impl Window {
             due: true,
             calling: 0,
             keys: Layout.of(0),
+            accents: Accents.none(),
             held: 0,
             again: 0,
             againAt: 0,
@@ -722,12 +724,20 @@ impl Window {
 
     /// A key goes down, or repeats.
     fn press(borrow mut this, feed: borrow mut Feed, key: u32, again: bool) {
-        let character = this.keys.typed(key, this.held);
         let plain = this.keys.plain(key);
         if (this.raw) {
-            let meant = this.keys.typed(key, this.held & (0xffffffff ^ (ALT | CONTROL)));
+            var meant = this.keys.typed(key, this.held & (0xffffffff ^ (ALT | CONTROL)));
+            if ((this.held & CONTROL) != 0) {
+                meant = unaccented(meant);
+            } else if (modifierOf(key) == 0) {
+                meant = this.accents.typed(meant, again);
+            }
             this.strokes.push(Stroke { number: key, character: meant, plain: plain, held: this.held });
             return;
+        }
+        var character = this.keys.typed(key, this.held);
+        if (modifierOf(key) == 0) {
+            character = this.accents.typed(character, again);
         }
         // Copy, cut, paste, everything, undo and redo, with Control and with Super.
         let command = this.held & (CONTROL | SUPER);

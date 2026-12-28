@@ -130,6 +130,7 @@ kill
 # Shell completeness S4: ownership (fchownat and fchown in the Linux
 # personality) and su, which needs PRIV_CRED to become another uid.
 chown
+chroot
 chgrp
 su
 # Shell completeness S5: power and clock. reboot and halt signal init

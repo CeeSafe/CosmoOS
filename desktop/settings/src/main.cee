@@ -67,6 +67,7 @@ fn main() -> i32 {
                 Act.Every(v) => { c.every = v; }
                 Act.Speed(v) => { c.speed = v; }
                 Act.Natural => { c.natural = !c.natural; }
+                Act.Start => { c.start = !c.start; }
             }
             if (c != shown.choices) {
                 shown.choices = c;

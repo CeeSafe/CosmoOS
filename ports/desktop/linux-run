@@ -1,0 +1,96 @@
+#!/bin/sh
+# linux-run - programs of a Linux distribution whose files are in a folder here (docs/guide/desktop.md).
+#
+#   linux-run FOLDER [COMMAND [ARGUMENT...]]   runs a command in it, or its shell
+#   linux-run --menu FOLDER                    offers its programs with windows in the launcher
+#   linux-run --end FOLDER                     takes away what linux-run mounted there, as before its removal
+#
+# The folder is the root of all that the command sees. The machine's /dev, /proc, /sys and /tmp are mounted in it, for its
+# devices and for the desktop's socket; they stay until --end or the next start. It is no wall: what runs there is root.
+
+usage() {
+    echo "usage: linux-run FOLDER [COMMAND [ARGUMENT...]] | --menu FOLDER | --end FOLDER" >&2
+    exit 2
+}
+
+fail() {
+    echo "linux-run: $1" >&2
+    exit 1
+}
+
+what=run
+case "$1" in
+--menu) what=menu; shift ;;
+--end) what=end; shift ;;
+-*|'') usage ;;
+esac
+[ $# -ge 1 ] || usage
+root=$(cd "$1" 2>/dev/null && pwd -P) || fail "$1 is no folder"
+shift
+[ "$root" != / ] || fail "this is the machine's own root"
+case "$root" in
+# The path goes into the launcher's files, whose lines a shell reads, and into their names.
+*[!A-Za-z0-9_./+@:=-]*) fail "the path of $root has a sign that it can't use: letters, digits and _ . / + @ : = - are fine" ;;
+esac
+
+mounted() {
+    awk -v at="$1" '$2 == at { found = 1 } END { exit !found }' /proc/mounts
+}
+
+if [ $what = end ]; then
+    for d in dev/pts dev proc sys tmp; do
+        if mounted "$root/$d"; then
+            umount "$root/$d" || fail "$root/$d is in use: end the programs that run there first"
+        fi
+    done
+    exit 0
+fi
+
+if [ $what = menu ]; then
+    menu=${XDG_DATA_HOME:-$HOME/.local/share}/applications
+    mkdir -p "$menu" || exit 1
+    # Those of an earlier time, and of this folder only.
+    grep -lsx "X-Linux-Root=$root" "$menu"/*.desktop | while read -r old; do rm -f "$old"; done
+    n=0
+    from=linux$(echo "$root" | tr / ,) # two folders may have a program of the same name
+    for f in "$root"/usr/share/applications/*.desktop "$root"/usr/local/share/applications/*.desktop; do
+        [ -f "$f" ] || continue
+        id=${f##*/}
+        awk -v root="$root" -v id="${id%.desktop}" '
+            /^\[/ { inside = $0 == "[Desktop Entry]"; next }
+            !inside { next }
+            /^Type=/ && $0 != "Type=Application" { no = 1 }
+            /^(NoDisplay|Hidden|Terminal)=true/ { no = 1 }
+            /^Name=/ { name = $0 }
+            /^StartupWMClass=/ { id = substr($0, 16) }
+            /^Exec=/ { run = substr($0, 6); gsub(/ *%[a-zA-Z]/, "", run) }
+            END {
+                if (no || name == "" || run == "") exit 1
+                # The launcher gives the line to a shell here. What such a one would read in it is for one in the folder.
+                if (run ~ /[^A-Za-z0-9 _.,:=@+\/-]/) {
+                    gsub(/\047/, "\047\\\047\047", run)
+                    run = "/bin/sh -c \047exec " run "\047"
+                }
+                printf "[Desktop Entry]\nType=Application\n%s\nExec=linux-run %s %s\nStartupWMClass=%s\nX-Linux-Root=%s\n", name, root, run, id, root
+            }' "$f" > "$menu/$from,$id.new" && mv "$menu/$from,$id.new" "$menu/$from,$id" && n=$((n + 1))
+        rm -f "$menu/$from,$id.new"
+    done
+    echo "$n programs of $root are in the launcher."
+    exit 0
+fi
+
+mkdir -p "$root/dev" "$root/proc" "$root/sys" "$root/tmp" "$root/root" || exit 1
+for d in dev dev/pts proc sys tmp; do
+    mounted "$root/$d" || mount --bind "/$d" "$root/$d" || fail "/$d can't be mounted in $root"
+done
+# Names on the network are asked as they are here.
+if [ -f /etc/resolv.conf ] && ! [ -s "$root/etc/resolv.conf" ]; then
+    mkdir -p "$root/etc" && rm -f "$root/etc/resolv.conf" && cp /etc/resolv.conf "$root/etc/resolv.conf"
+fi
+[ $# -gt 0 ] || set -- /bin/sh -l
+# Of the variables only what a program there can use. The last ones have the toolkits take Wayland, which they would else
+# try after X11.
+exec env -i HOME=/root USER=root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TERM="${TERM:-linux}" \
+    LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
+    XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland SDL_VIDEODRIVER=wayland MOZ_ENABLE_WAYLAND=1 \
+    /bin/chroot "$root" "$@"

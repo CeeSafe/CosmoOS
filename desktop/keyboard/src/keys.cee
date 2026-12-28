@@ -88,7 +88,7 @@ const TYPING: [u8; 48] = [
 const NOTHING: StringView = "                                                ";
 
 /// The layouts, and what each types: four texts to a layout, for the keys of TYPING alone, with Shift, with the right
-/// Alt and with both. A space where a key types nothing.
+/// Alt and with both. A space where a key types nothing, and one of ACCENTS for a key that waits for the letter it goes on.
 public const LAYOUTS: [StringView; 4] = ["us", "gb", "de", "fr"];
 public const LAYOUT_NAMES: [StringView; 4] = ["English (US)", "English (UK)", "Deutsch", "Français"];
 const LEVELS: [StringView; 16] = [
@@ -100,15 +100,70 @@ const LEVELS: [StringView; 16] = [
     "¬!\"£$%^&*()_+QWERTYUIOP{}~ASDFGHJKL:@|ZXCVBNM<>?",
     "    €                                           ",
     NOTHING,
-    "^1234567890ß´qwertzuiopü+#asdfghjklöä<yxcvbnm,.-",
-    "°!\"§$%&/()=?`QWERTZUIOPÜ*'ASDFGHJKLÖÄ>YXCVBNM;:_",
+    "\u{302}1234567890ß\u{301}qwertzuiopü+#asdfghjklöä<yxcvbnm,.-",
+    "°!\"§$%&/()=?\u{300}QWERTZUIOPÜ*'ASDFGHJKLÖÄ>YXCVBNM;:_",
     "  ²³   {[]}\\ @ €        ~            |      µ   ",
     NOTHING,
-    "²&é\"'(-è_çà)=azertyuiop^$*qsdfghjklmù<wxcvbn,;:!",
-    " 1234567890°+AZERTYUIOP¨£µQSDFGHJKLM%>WXCVBN?./§",
+    "²&é\"'(-è_çà)=azertyuiop\u{302}$*qsdfghjklmù<wxcvbn,;:!",
+    " 1234567890°+AZERTYUIOP\u{308}£µQSDFGHJKLM%>WXCVBN?./§",
     "  ~#{[|`\\^@]}  €        ¤                       ",
     NOTHING,
 ];
+
+/// The accents that wait for a letter, as Unicode's marks: grave, acute, circumflex and diaeresis; what each is alone,
+/// XKB's names for their keys, and the letters that each goes on, before and after.
+const ACCENTS: [u32; 4] = [0x300, 0x301, 0x302, 0x308];
+const ALONE: [u32; 4] = ['`', 0xb4, '^', 0xa8];
+const ACCENT_NAMES: [StringView; 4] = ["dead_grave", "dead_acute", "dead_circumflex", "dead_diaeresis"];
+const BARE: [StringView; 4] = ["aeiounAEIOUN", "aeiouycnszAEIOUYCNSZ", "aeiouycghjsAEIOUYCGHJS", "aeiouyAEIOU"];
+const WITH: [StringView; 4] = ["àèìòùǹÀÈÌÒÙǸ", "áéíóúýćńśźÁÉÍÓÚÝĆŃŚŹ", "âêîôûŷĉĝĥĵŝÂÊÎÔÛŶĈĜĤĴŜ", "äëïöüÿÄËÏÖÜ"];
+
+/// Which of ACCENTS a character is, or null.
+fn accentOf(c: u32) -> usize? {
+    for (i in 0..ACCENTS.length) {
+        if (ACCENTS[i] == c) {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// A key's character where no letter is waited for, as with Control held: an accent alone, or what it is.
+public fn unaccented(c: u32) -> u32 => if (accentOf(c) is Some(i)) ALONE[i] else c;
+
+/// Puts an accent on the letter typed after it.
+public struct Accents {
+    waiting: u32;
+
+    public fn none() -> Accents => Accents { waiting: 0 };
+
+    /// What is typed when a key says `c`, or 0: an accent waits, for the letter that it goes on, for a space, or for itself
+    /// again, which give it alone. Before any other character it is lost. `again` is a key that repeats: an accent does not.
+    public fn typed(borrow mut this, c: u32, again: bool) -> u32 {
+        let next = accentOf(c);
+        if (next != null && again) {
+            return 0;
+        }
+        let which = accentOf(this.waiting) ?? {
+            this.waiting = if (next != null) c else 0;
+            return if (next != null) 0 else c;
+        };
+        this.waiting = 0;
+        if (c == ' ' || c == ACCENTS[which]) {
+            return ALONE[which];
+        }
+        if (next != null) {
+            this.waiting = c;
+            return 0;
+        }
+        for (k in 0..BARE[which].length) {
+            if (characterAt(BARE[which], k) == c) {
+                return characterAt(WITH[which], k);
+            }
+        }
+        return c;
+    }
+}
 
 /// The character number `at` of `text`, or 0.
 fn characterAt(text: StringView, at: usize) -> u32 {
@@ -182,6 +237,11 @@ public struct Layout {
                     }
                     all.characters[number as usize - 8][level] = c;
                 }
+                for (i in 0..ACCENTS.length) {
+                    if (level < 4 && name.startsWith(ACCENT_NAMES[i])) {
+                        all.characters[number as usize - 8][level] = ACCENTS[i];
+                    }
+                }
                 level += 1;
             }
         }
@@ -248,6 +308,8 @@ public fn keymapText(which: usize) -> String {
             let c = characterAt(LEVELS[which * 4 + level], k);
             if (c == 0) {
                 s.append("NoSymbol");
+            } else if (accentOf(c) is Some(i)) {
+                s.append(ACCENT_NAMES[i]);
             } else {
                 s.format("U{:04X}", c);
             }
@@ -331,6 +393,24 @@ const TYPES: StringView = """
     assert(us.typed(2, LOCK) == '1' && us.typed(2, SHIFT) == '!' && us.typed(57, 0) == ' ' && us.typed(1, 0) == 0);
     assert(us.typed(71, NUM) == '7' && us.typed(71, 0) == 0 && us.typed(83, NUM) == '.' && us.typed(30, CONTROL) == 0);
     assert(us.plain(46) == 'c' && numberOf(0x04) == 30 && numberOf(0xe3) == 125 && numberOf(0x29) == 1 && numberOf(0) == 0);
+}
+
+@test fn accents() {
+    var a = Accents.none();
+    assert(a.typed('x', false) == 'x' && a.typed(0x301, false) == 0 && a.typed('e', false) == 'é' as u32 && a.typed('e', false) == 'e');
+    assert(a.typed(0x302, false) == 0 && a.typed(' ', false) == '^' && a.typed(0x308, false) == 0 && a.typed(0x308, true) == 0);
+    assert(a.typed('U', false) == 'Ü' as u32 && a.typed(0x300, false) == 0 && a.typed(0x300, false) == '`');
+    assert(a.typed(0x300, false) == 0 && a.typed(0x301, false) == 0 && a.typed('A', false) == 'Á' as u32); // the last one counts
+    assert(a.typed(0x301, false) == 0 && a.typed('q', false) == 'q' && a.typed('a', false) == 'a');
+    assert(unaccented(0x302) == '^' && unaccented('c') == 'c');
+    for (i in 0..BARE.length) {
+        var n: usize = 0;
+        for (_ in WITH[i].chars()) {
+            n += 1;
+        }
+        assert(n == BARE[i].length);
+    }
+    assert(Layout.of(2).typed(13, 0) == 0x301 && Layout.of(2).typed(13, SHIFT) == 0x300 && Layout.of(3).typed(26, SHIFT) == 0x308);
 }
 
 // ---- For the menus that offer them ----

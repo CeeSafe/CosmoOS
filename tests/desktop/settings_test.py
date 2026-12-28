@@ -98,6 +98,16 @@ def check_pointer(d):
     same([e[1:] for e in client.take(pointer, "axis")], [[0, -15]], "the wheel, turned round")
 
 
+def check_start(d):
+    """The desktop starts with a login where that is chosen: a line that the system's profile looks for."""
+    settings(d, 5)
+    d.press(X + 683, Y + 74)
+    wait(lambda: kept(d).get("start") == "yes", "the file")
+    assert "start=yes" in (d.dir / "choices").read_text().split("\n")
+    d.press(X + 683, Y + 74)
+    wait(lambda: kept(d)["start"] == "no", "not any more")
+
+
 def check_ends(d):
     """Values that the file may have and no line here reaches are shown at its end, and stay until one is chosen."""
     (d.dir / "choices").write_text("pointer-speed=20\nrepeat-after=100\nrepeat-every=10\ndock=32\n")
@@ -129,7 +139,7 @@ def check_file(d):
     settings(d, 1)
     d.press(X + 650, Y + 145)
     wait(lambda: kept(d) == {"look": "light", "accent": "0e9fa8", "dock": "48", "keys": "gb", "repeat-after": "400", "repeat-every": "10",
-                             "pointer-speed": "100", "natural-scrolling": "no"}, "a file made good")
+                             "pointer-speed": "100", "natural-scrolling": "no", "start": "no"}, "a file made good")
     path.write_text("look=dark\n")
     wait(lambda: d.shot().at(X + 60, Y + 480) == (0x20, 0x2c, 0x38), "what another program wrote")
 

@@ -16,6 +16,7 @@ It reports how long the desktop took to its first picture and its memory; neithe
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -119,6 +120,7 @@ def check(args, results):
     www = os.path.join(work, "www")
     os.makedirs(www)
     publish(www, args.repo, args.sign_key, 1)
+    shutil.copy(args.lxwin, os.path.join(www, "lxwin"))
     server = tlstest.Server(www)
     w, h = (int(v) for v in args.size.split("x"))
     sock, shot = os.path.join(work, "qmp"), os.path.join(work, "screen.ppm")
@@ -172,7 +174,7 @@ def check(args, results):
                 break
         out = b.run("sh -c 'cat ~/.config/cosmo/desktop.conf; ls -la ~/.config /root'")
         need(out, r"^look=dark$", "the colours that were chosen, in the person's file")
-        s.until(lambda s: s.at(4, 4) != light, "a dark menu bar")
+        dark = s.until(lambda s: s.at(4, 4) != light and s.at(4, 4), "a dark menu bar")
         results.append("c. Super+Space, a name and Enter opened Settings; Dark was kept in ~/.config/cosmo/desktop.conf, and is seen")
 
         # d. Files.
@@ -192,7 +194,38 @@ def check(args, results):
             raise Fail("Files runs on after its window was closed")
         results.append("e. Super+W closed Files, and its program ended")
 
-        # f. The end of it.
+        # f. A Linux program (tests/linux/lxwin.c) from a folder that stands for a distribution, by linux-run and the launcher.
+        out = b.status("mkdir -p /srv/small/bin /srv/small/usr/share/applications && "
+                       f"wget -q -O /srv/small/bin/lxwin http://10.0.2.2:{server.port}/lxwin && chmod 755 /srv/small/bin/lxwin && "
+                       "printf '[Desktop Entry]\\nName=Linux Window\\nExec=/bin/lxwin %%U\\n' > /srv/small/usr/share/applications/lxwin.desktop && "
+                       "sh -c 'linux-run --menu /srv/small'", "menu")
+        need(out, r"^menu=0$", "linux-run --menu")
+        need(out, r"^1 programs of /srv/small are in the launcher\.$", "the program in the launcher")
+        s.keys("meta_l", "spc")
+        time.sleep(0.5)
+        press(sock, *typed("linux\n"))
+        green = s.until(lambda s: s.dots.find(bytes((0, 0xc0, 0x4f)) * 40) >= 0, "the Linux program's window", 40.0)
+        if not green:
+            raise Fail("no green window")
+        # It copies its words, and the Terminal, which has Super+V, takes them.
+        press(sock, "c")
+        time.sleep(1.0)
+        # The Linux program has its place in the dock, which is in the middle of the screen: the others went half a step left.
+        s.click(icons[2][0] - (icons[1][0] - icons[0][0]) // 2, icons[2][1])
+        time.sleep(1.0)
+        press(sock, *typed("echo "))
+        s.keys("ctrl", "shift", "v")
+        time.sleep(0.5)
+        press(sock, *typed(" > /tmp/pasted\n"))
+        for _ in range(40):
+            out = b.run("cat /tmp/pasted 2>/dev/null")
+            if "Linux program" in out:
+                break
+            time.sleep(0.5)
+        need(out, r"^from a Linux program$", "what the Linux program copied, in the Terminal")
+        results.append("f. a Linux program from a folder: linux-run put it into the launcher, it opened, and the Terminal pasted what it copied")
+
+        # g. The end of it.
         s.keys("meta_l", "shift", "q")
         scale = cell_scale(b.text(), w, h)
         lines = screen_until(sock, shot, load_face(), w, h, scale, lambda ls: any("cosmo-desktop" in ln for ln in ls), 30.0)
@@ -206,9 +239,26 @@ def check(args, results):
         if left:
             raise Fail(f"still running after the desktop's end: {left}")
         said = b.run("cat /tmp/desktop.log").replace("cat /tmp/desktop.log", "")
-        results.append("f. Super+Shift+Q ended the desktop and every program of it, and the console's text was back on the screen")
+        results.append("g. Super+Shift+Q ended the desktop and every program of it, and the console's text was back on the screen")
         if "panic" in said:
             raise Fail(f"the desktop said: {said[-800:]!r}")
+
+        # h. With a login, where that is chosen. (The live system has none: a login shell on the console is what one gives.)
+        login = "sh -l -c 'echo after-it' < /dev/console > /tmp/login.log 2>&1"
+        need(b.run(login + "; cat /tmp/login.log"), r"^after-it$", "a login shell without the desktop")
+        b.run("sh -c 'echo start=yes >> ~/.config/cosmo/desktop.conf'")
+        b.run(login + " &")
+        s.until(lambda s: s.at(4, 4) == dark and s.at(4, h // 2) != dark, "the desktop with a login shell", 60.0)
+        if "after-it" in b.run("cat /tmp/login.log | grep -v cat"):
+            raise Fail("the login shell did not wait for the desktop")
+        s.keys("meta_l", "shift", "q")
+        for _ in range(40):
+            out = b.run("cat /tmp/login.log")
+            if re.search(r"^after-it$", out, re.M):
+                break
+            time.sleep(0.5)
+        need(out, r"^after-it$", "the login shell after the desktop")
+        results.append("h. a login shell on the console started the desktop once that was chosen, and was there when it was left")
         rc = b.finish()
         if rc != install_test.EXIT_SUCCESS:
             raise Fail(f"QEMU exit code {rc}")
@@ -227,6 +277,7 @@ def main():
     ap.add_argument("--image", required=True)
     ap.add_argument("--repo", required=True, help="a package repository with the desktop's package (DESKTOP_REPO)")
     ap.add_argument("--sign-key", required=True, help="the key the build signed it with (PKGSIGN_KEY)")
+    ap.add_argument("--lxwin", required=True, help="tests/linux/lxwin.c built (a Linux program with a window)")
     ap.add_argument("--workdir", required=True)
     ap.add_argument("--size", default="1280x800")
     ap.add_argument("--timeout", type=float, default=240.0)

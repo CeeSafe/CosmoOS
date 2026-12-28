@@ -5647,6 +5647,13 @@ See the [history index](README.md).
   - `make test-display`, check h; `tests/host/test_screen.c`; `screentest`.
   - Backlog DRV-16, its first part, and DRV-37 narrowed. Report:
     `docs/audit/2026-12-28-screen-any-report.md`.
+- **Linux programs in the desktop** (2026-12-28, `desktop-linux`):
+  - `linux-run` runs programs of a Linux distribution unpacked in a folder, and offers those with
+    windows in the launcher, which has the person's own programs too. BusyBox has `chroot`.
+  - The accent keys of the German and French keyboards.
+  - The desktop starts with a login at the console, where Settings says so.
+  - `lxwin`, a Linux program with a window, in `make test-desktop`. Report:
+    `docs/audit/2026-12-28-desktop-linux-report.md`.
 - **Files and Settings** (2026-12-28, `desktop-apps`):
   - `desktop/files` and `desktop/settings`, in the package `desktop`: folders, copies and a trash; the desktop's
     look, the keyboard, the pointer, and what the machine is.

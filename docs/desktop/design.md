@@ -57,7 +57,9 @@ error and touches no other.
 A key has two names: the USB usage that `/dev/input` says, and the number of Linux's input layer
 that Wayland's clients expect. `keys.cee` has one table for each layout, US, UK, German and French,
 and writes it out in XKB's language for clients. CosmoOS's own programs read that same text back, so
-a layout that is wrong is wrong for everyone and is seen.
+a layout that is wrong is wrong for everyone and is seen. An accent's key (^ and ´ on a German keyboard, ^ and ¨ on
+a French one) types nothing until the letter that it goes on: XKB's `dead_` names say so to a Linux program, which
+puts the two together itself, and `Accents` does it for CosmoOS's own.
 
 ## What was chosen
 
@@ -99,10 +101,17 @@ passed over, since a second shell might read the name there.
 
 The file of choices is the person's too: Settings writes the lines it knows and leaves the others.
 
+## The start
+
+`cosmo-desktop` on the console, or with the login: a switch in Settings writes `start=yes`, and
+`/etc/profile` then starts it before the welcome. It asks for the console's own terminal, so neither an
+SSH session nor a shell in the desktop's Terminal starts another. When it is left, or can't start because
+there is no screen, the login's shell is there.
+
 ## Not there
 
 - Three dimensions, video and a GPU's buffers; more than one screen; a scale for sharp screens.
 - X11 programs; dragging from one window to another; input methods for Chinese, Japanese and Korean.
-- A login of its own: it is started from the console, by root.
+- A login of its own: the console's is asked first. It is root's, since only root has the screen and the input.
 - The firmware's framebuffer is written uncached on x86-64, so without a display driver large changes
   are slow.

@@ -54,9 +54,11 @@ public struct Choices {
     public speed: u32;
     /// The page follows the fingers, not the wheel.
     public natural: bool;
+    /// A login at the console starts the desktop (/etc/profile reads it).
+    public start: bool;
 
     public fn usual() -> Choices => Choices {
-        look: 0, accent: ACCENTS[0], icon: 48, layout: 0, first: 400, every: 33, speed: 100, natural: false,
+        look: 0, accent: ACCENTS[0], icon: 48, layout: 0, first: 400, every: 33, speed: 100, natural: false, start: false,
     };
 
     /// What the file's text says; a line that says nothing usable leaves what is usual.
@@ -89,6 +91,8 @@ public struct Choices {
                 c.speed = (number ?? 100).max(20).min(400);
             } else if (name == "natural-scrolling") {
                 c.natural = value == "yes";
+            } else if (name == "start") {
+                c.start = value == "yes";
             }
         }
         return c;
@@ -104,7 +108,8 @@ public struct Choices {
         let every = this.every;
         let speed = this.speed;
         let natural: StringView = if (this.natural) "yes" else "no";
-        let _ = s.format($"look={look}\naccent={accent:06x}\ndock={icon}\nkeys={keys}\nrepeat-after={first}\nrepeat-every={every}\npointer-speed={speed}\nnatural-scrolling={natural}\n");
+        let start: StringView = if (this.start) "yes" else "no";
+        let _ = s.format($"look={look}\naccent={accent:06x}\ndock={icon}\nkeys={keys}\nrepeat-after={first}\nrepeat-every={every}\npointer-speed={speed}\nnatural-scrolling={natural}\nstart={start}\n");
         return s;
     }
 

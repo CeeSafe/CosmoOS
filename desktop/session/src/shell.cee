@@ -122,6 +122,15 @@ struct ShellState {
         return this.windows[i].title.view();
     }
 
+    /// Reads the programs that there are now.
+    fn findPrograms(borrow mut this) {
+        let own = ownApplications();
+        this.apps.clear();
+        addApps(Environment.variable("COSMO_DESKTOP_APPLICATIONS") ?? APPLICATIONS, own.view(), mut this.apps);
+        addApps(own.view(), "", mut this.apps);
+        this.findStrays();
+    }
+
     /// Finds the strays anew.
     fn findStrays(borrow mut this) {
         var found = Vector<App>.create();

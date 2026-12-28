@@ -65,7 +65,7 @@ class Desktop:
         self.log = open(self.dir / "log", "w+")
         self.process = subprocess.Popen(
             [program], stdout=self.log, stderr=self.log, stdin=subprocess.DEVNULL,
-            env={"PATH": os.environ["PATH"], "XDG_RUNTIME_DIR": directory, "COSMO_DESKTOP_SCREEN": "%dx%d" % size,
+            env={"PATH": os.environ["PATH"], "HOME": directory, "XDG_RUNTIME_DIR": directory, "COSMO_DESKTOP_SCREEN": "%dx%d" % size,
                  "COSMO_DESKTOP_CONTROL": f"{directory}/control", "COSMO_DESKTOP_APPLICATIONS": f"{directory}/apps",
                  "COSMO_DESKTOP_FONTS": fonts, "COSMO_DESKTOP_CHOICES": f"{directory}/choices"})
         self.fonts = fonts
