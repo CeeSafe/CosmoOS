@@ -57,7 +57,6 @@ enum Ask {
 
 struct ShellState {
     apps: Vector<App>;
-    appsAt: [UnixTime?; 2]; // when their directories last changed
     strays: Vector<App>; // programs with a window that no file of `apps` speaks of: the dock has them while they run
     windows: Vector<Shown>;
     ending: Ask?; // leaving, a restart or the machine's end, which waits for the windows to close
@@ -74,7 +73,6 @@ struct ShellState {
 
     fn create() -> ShellState => ShellState {
         apps: Vector<App>.create(),
-        appsAt: [null, null],
         strays: Vector<App>.create(),
         windows: Vector<Shown>.create(),
         ending: null,
@@ -124,24 +122,13 @@ struct ShellState {
         return this.windows[i].title.view();
     }
 
-    /// Reads the programs that there are, where that has changed: one was installed, or taken away.
+    /// Reads the programs that there are now.
     fn findPrograms(borrow mut this) {
-        let places = [String.from(Environment.variable("COSMO_DESKTOP_APPLICATIONS") ?? APPLICATIONS), ownApplications()];
-        var other = false;
-        for (i in 0..places.length) {
-            let at: UnixTime? = match (File.modified(places[i].view())) {
-                Ok(t) => Some(t),
-                Err(_) => null,
-            };
-            other = other || at != this.appsAt[i];
-            this.appsAt[i] = at;
-        }
-        if (other) {
-            this.apps.clear();
-            addApps(places[0].view(), places[1].view(), mut this.apps);
-            addApps(places[1].view(), "", mut this.apps);
-            this.findStrays();
-        }
+        let own = ownApplications();
+        this.apps.clear();
+        addApps(Environment.variable("COSMO_DESKTOP_APPLICATIONS") ?? APPLICATIONS, own.view(), mut this.apps);
+        addApps(own.view(), "", mut this.apps);
+        this.findStrays();
     }
 
     /// Finds the strays anew.

@@ -54,6 +54,11 @@ def check_launcher(d):
     d.key(SUPER, SPACE)
     d.type("setti\n")
     wait(lambda: (d.dir / "mine").exists(), "the person's own Settings")
+    # One that is changed where it is, which its directory doesn't show.
+    (own / "settings.desktop").write_text(f"[Desktop Entry]\nName=Settings\nExec=touch {d.dir}/other\n")
+    d.key(SUPER, SPACE)
+    d.type("setti\n")
+    wait(lambda: (d.dir / "other").exists(), "the changed one")
 
 
 def check_menu(d):
@@ -73,21 +78,35 @@ def check_menu(d):
     menu.mkdir(parents=True)
     (menu / "mine.desktop").write_text("[Desktop Entry]\nName=Mine\nExec=mine\n")
 
-    def offered():
-        p = subprocess.run(["sh", str(RUN), "--menu", str(root)], env={"PATH": os.environ["PATH"], "HOME": str(d.dir)},
+    def offered(place=root):
+        p = subprocess.run(["sh", str(RUN), "--menu", str(place)], env={"PATH": os.environ["PATH"], "HOME": str(d.dir)},
                            capture_output=True, text=True)
         assert p.returncode == 0, p.stderr
         return p.stdout, sorted(f.name for f in menu.iterdir())
 
-    same(offered(), (f"3 programs of {root} are in the launcher.\n", ["linux-odd.desktop", "linux-one.desktop", "linux-two.desktop", "mine.desktop"]), "at first")
-    same((menu / "linux-one.desktop").read_text(), "[Desktop Entry]\nType=Application\nName=One's\n"
+    def named(place, *names):
+        return [f"linux{str(place).replace('/', ',')},{name}.desktop" for name in names]
+
+    odd, one, two = named(root, "odd", "one", "two")
+    same(offered(), (f"3 programs of {root} are in the launcher.\n", [odd, one, two, "mine.desktop"]), "at first")
+    same((menu / one).read_text(), "[Desktop Entry]\nType=Application\nName=One's\n"
          f"Exec=linux-run {root} lxwin --new\nStartupWMClass=one\nX-Linux-Root={root}\n", "one of them")
     # What a shell would read reaches one in the folder, not the launcher's.
-    line = next(x for x in (menu / "linux-odd.desktop").read_text().split("\n") if x.startswith("Exec="))
+    line = next(x for x in (menu / odd).read_text().split("\n") if x.startswith("Exec="))
     same(shlex.split(line[5:]), ["linux-run", str(root), "/bin/sh", "-c", "exec sh -c \"it's $HOME; id\""], "the odd one")
-    same("StartupWMClass=Zwei" in (menu / "linux-two.desktop").read_text(), True, "its own name")
+    same("StartupWMClass=Zwei" in (menu / two).read_text(), True, "its own name")
+    # Another folder with a program of the same name: each keeps its own.
+    other = d.dir / "other"
+    (other / "usr/share/applications").mkdir(parents=True)
+    (other / "usr/share/applications/one.desktop").write_text(entries["one"])
+    same(offered(other)[1], sorted([odd, one, two, "mine.desktop", *named(other, "one")]), "with another folder's")
+    (other / "usr/share/applications/one.desktop").unlink()
+    offered(other)
     (root / "usr/share/applications/two.desktop").unlink()
-    same(offered()[1], ["linux-odd.desktop", "linux-one.desktop", "mine.desktop"], "after one has gone")
+    same(offered()[1], [odd, one, "mine.desktop"], "after one has gone")
+    odd_place = d.dir / "a(24)"
+    odd_place.mkdir()
+    assert subprocess.run(["sh", str(RUN), "--menu", str(odd_place)], capture_output=True).returncode == 1
     for wrong in (["/"], ["/no/such/folder"], [], ["--menu"], ["--other", str(root)]):
         assert subprocess.run(["sh", str(RUN), *wrong], capture_output=True).returncode != 0, wrong
 

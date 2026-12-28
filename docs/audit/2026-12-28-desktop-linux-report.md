@@ -14,7 +14,7 @@ After:
 - `linux-run FOLDER COMMAND` runs a command of a Linux distribution whose files are in a folder. It mounts the
   machine's `/dev`, `/proc`, `/sys` and `/tmp` there once, and gives the command a small environment that has the
   toolkits take Wayland. `--menu` offers the folder's programs in the launcher, and `--end` takes the mounts away.
-- The launcher reads `~/.local/share/applications` beside `/usr/share/applications`, and again when either has changed. A
+- The launcher reads `~/.local/share/applications` beside `/usr/share/applications`, each time it opens. A
   file of one's own stands for the machine's of the same name.
 - ´, `, ^ and ¨ wait for the letter that they go on, in CosmoOS's programs too.
 - A switch in Settings starts the desktop with a login at the console.

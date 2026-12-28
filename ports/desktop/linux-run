@@ -29,7 +29,8 @@ root=$(cd "$1" 2>/dev/null && pwd -P) || fail "$1 is no folder"
 shift
 [ "$root" != / ] || fail "this is the machine's own root"
 case "$root" in
-*[\'\"\\%]*|*' '*) fail "a folder with a space, a quote, \\ or % in its path is not one it can use" ;;
+# The path goes into the launcher's files, whose lines a shell reads, and into their names.
+*[!A-Za-z0-9_./+@:=-]*) fail "the path of $root has a sign that it can't use: letters, digits and _ . / + @ : = - are fine" ;;
 esac
 
 mounted() {
@@ -51,6 +52,7 @@ if [ $what = menu ]; then
     # Those of an earlier time, and of this folder only.
     grep -lsx "X-Linux-Root=$root" "$menu"/*.desktop | while read -r old; do rm -f "$old"; done
     n=0
+    from=linux$(echo "$root" | tr / ,) # two folders may have a program of the same name
     for f in "$root"/usr/share/applications/*.desktop "$root"/usr/local/share/applications/*.desktop; do
         [ -f "$f" ] || continue
         id=${f##*/}
@@ -70,8 +72,8 @@ if [ $what = menu ]; then
                     run = "/bin/sh -c \047exec " run "\047"
                 }
                 printf "[Desktop Entry]\nType=Application\n%s\nExec=linux-run %s %s\nStartupWMClass=%s\nX-Linux-Root=%s\n", name, root, run, id, root
-            }' "$f" > "$menu/linux-$id.new" && mv "$menu/linux-$id.new" "$menu/linux-$id" && n=$((n + 1))
-        rm -f "$menu/linux-$id.new"
+            }' "$f" > "$menu/$from,$id.new" && mv "$menu/$from,$id.new" "$menu/$from,$id" && n=$((n + 1))
+        rm -f "$menu/$from,$id.new"
     done
     echo "$n programs of $root are in the launcher."
     exit 0
