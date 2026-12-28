@@ -1511,9 +1511,8 @@ static bool rm_pass(struct blkdev *bd, struct pci_device *pdev, bool held, unsig
     RM_CHECK(s.c_ok >= 4);
 
     if (held) {
-        /* Nothing is taken off the ring from here: accepted minus completed
-         * grows until the table is full. Asked once: a handler can still
-         * complete the bio it took before the hold (TEST-49). */
+        /* Nothing is taken off the ring from here, so the table fills up.
+         * Asked once: a bio taken before can still complete (TEST-49). */
         g_rm->hold_completions(bd);
         end = clock_now_ns() + 2000ull * 1000000ull;
         bool full;
