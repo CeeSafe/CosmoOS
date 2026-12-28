@@ -179,6 +179,8 @@ def check_bars(d):
     first = d.shot()
     assert first.at(400, 10) != first.at(400, 60), "no menu bar"
     assert first.at(500, 640) != first.at(100, 640), "no dock"
+    sky = [first.at(30, y) for y in range(MENU + 2, 480)]
+    assert all(abs(p - q) < 8 for a, b in zip(sky, sky[1:]) for p, q in zip(a, b)), "the sky of the wallpaper has an edge"
     for away in ("escape", "press"):
         d.press(24, 15)
         d.move(500, 300)
