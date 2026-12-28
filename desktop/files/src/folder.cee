@@ -297,6 +297,15 @@ fn wrongName(name: StringView) -> StringView? {
 
 fn exists(path: StringView) -> bool => File.linkStatus(path) is Ok(_);
 
+/// Another name for a file, one that nothing has. The disk itself is asked not to replace; one that cannot be is asked
+/// first whether the name is free.
+fn rename(from: StringView, to: StringView) -> Result<void, IoError> {
+    if (renamedToNew(from, to)) {
+        return Ok();
+    }
+    return if (exists(to)) Err(IoError.AlreadyExists) else File.rename(from, to);
+}
+
 /// `name`, or where a folder has that already, "name 2", with the ending where it was.
 fn freeName(place: StringView, name: StringView) -> String {
     if (!exists(joined(place, name).view())) {
@@ -402,11 +411,13 @@ fn within(path: StringView, place: StringView) -> bool =>
 
 /// To another place: by its name alone where the disk is the same, else by a copy that is whole before the old one goes.
 fn moveTree(from: StringView, to: StringView, p: borrow Progress) -> Result<void, IoError> {
-    if (exists(to)) {
-        return Err(IoError.AlreadyExists);
-    }
-    if (File.rename(from, to) is Ok(_)) {
-        return Ok();
+    match (rename(from, to)) {
+        Ok(_) => { return Ok(); }
+        Err(e) => {
+            if (e is IoError.AlreadyExists) {
+                return Err(e);
+            }
+        }
     }
     if (!mayChange(aboveOf(from))) {
         return Err(IoError.PermissionDenied); // it could not go from there, so nothing is copied

@@ -574,7 +574,7 @@ impl Files {
             this.note = String.from("Something of that name is there already.");
             return;
         }
-        match (File.rename(from.view(), to.view())) {
+        match (rename(from.view(), to.view())) {
             Ok(_) => {
                 this.items[i].chosen = false;
                 this.read(name.view());

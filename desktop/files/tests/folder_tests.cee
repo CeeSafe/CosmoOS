@@ -1,5 +1,7 @@
 // folder_tests.cee - What Files does with files, in directories of the tests' own.
 
+import cosmo_wire;
+
 fn make(place: StringView, name: StringView, text: StringView) -> Result<String, IoError> {
     let path = joined(place, name);
     var f = File.createNew(path.view())?;
@@ -86,6 +88,22 @@ fn aStopLeavesTheOldOne() -> Result<void, IoError> {
     assert(textOf(path.view()).view() == "text");
     let q = Progress.create();
     removeTree(d.view(), borrow q, DEPTH)?;
+    return Ok();
+}
+
+@test
+fn aNameThatIsTakenIsRefused() -> Result<void, IoError> {
+    let d = Directory.temporary()?;
+    let one = make(d.view(), "one", "first")?;
+    let two = make(d.view(), "two", "second")?;
+    assert(!renamedToNew(one.view(), two.view()));
+    assert(rename(one.view(), two.view()) is Err(IoError.AlreadyExists));
+    assert(textOf(one.view()).view() == "first" && textOf(two.view()).view() == "second");
+    let three = joined(d.view(), "three");
+    rename(one.view(), three.view())?;
+    assert(!exists(one.view()) && textOf(three.view()).view() == "first");
+    let p = Progress.create();
+    removeTree(d.view(), borrow p, DEPTH)?;
     return Ok();
 }
 

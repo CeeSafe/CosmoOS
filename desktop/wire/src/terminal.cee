@@ -1,4 +1,4 @@
-// terminal.cee - What the desktop's programs ask of the system beside the wire: a pseudo-terminal, and a directory's rights.
+// terminal.cee - What the desktop's programs ask of the system beside the wire: a pseudo-terminal, and what a directory allows.
 
 @header("sys/syscall.h", "unistd.h")
 extern "C" {
@@ -7,6 +7,8 @@ extern "C" {
     fn execl(path: *CChar, name: *CChar, ...) -> i32;
     @cvalue("SYS_ioctl")
     const SYS_IOCTL: i64;
+    @cvalue("SYS_renameat2")
+    const SYS_RENAMEAT2: i64;
     @cvalue("SYS_faccessat")
     const SYS_FACCESSAT: i64;
     @cvalue("SYS_openat")
@@ -97,4 +99,18 @@ public fn mayChange(place: StringView) -> bool {
     path.append("\0");
     let name = CStr.fromBytesWithNul(path.bytes()) ?? { return false; };
     return unsafe { syscall(SYS_FACCESSAT, AT_FDCWD, name.ptr(), 2i64) } == 0;
+}
+
+/// Gives a file another name, where nothing has that one yet: false when something has, and where the disk cannot say.
+///
+/// Safety: two paths that end in a zero byte each.
+public fn renamedToNew(from: StringView, to: StringView) -> bool {
+    var old = String.from(from);
+    old.append("\0");
+    var new = String.from(to);
+    new.append("\0");
+    let a = CStr.fromBytesWithNul(old.bytes()) ?? { return false; };
+    let b = CStr.fromBytesWithNul(new.bytes()) ?? { return false; };
+    let noReplace: i64 = 1;
+    return unsafe { syscall(SYS_RENAMEAT2, AT_FDCWD, a.ptr(), AT_FDCWD, b.ptr(), noReplace) } == 0;
 }

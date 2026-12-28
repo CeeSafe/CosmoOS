@@ -24,7 +24,7 @@ the desktop looks at.
 
 - `make test-desktop` on x86-64 and AArch64, with two more steps (Settings by its name, a choice that is kept and seen;
   Files from the dock): pass.
-- `make test-desktop-host`: 8 checks of Files and 8 of its folders alone, 4 of Settings: pass.
+- `make test-desktop-host`: 8 checks of Files and 9 of its folders alone, 4 of Settings: pass.
 - Resident memory in that test: Files 20 MiB, Settings 10.
 
 ## Limits

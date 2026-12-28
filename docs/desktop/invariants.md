@@ -32,5 +32,5 @@ test-display`, check h.
 
 **D9. Files never writes over a file, and removes one for good only from the trash and after a question.** A
 new name that is taken is refused, a copy takes a free one. Check: `folder_tests.cee`; `files_test.py`,
-`rename`, `copy`, `trash`. Gap: two programs that take the same new name at the same moment, where the
-file system has no way to rename without replacing.
+`rename`, `copy`, `trash`. A name is taken by a rename that does not replace, so another program cannot
+come in between; where a system has none (CosmoOS and Linux have), Files looks first, and then it can.
