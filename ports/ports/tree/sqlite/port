@@ -1,0 +1,9 @@
+# sqlite3, as the package of the network repository has it (ports/sqlite/sqlite.mk), from the same source.
+name: sqlite
+version: 3.55.0
+summary: the sqlite3 command: SQL databases in ordinary files
+source: https://github.com/sqlite/sqlite/archive/refs/tags/version-3.55.0.tar.gz 6ad9c4e99734c201fb92f59d8866dfd912ec9159c5cb61b07aa9b1c0608e2ec7
+needs: make
+build: build.sh
+test: test.sh
+staged: bin/sqlite3 0755

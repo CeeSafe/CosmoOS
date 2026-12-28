@@ -216,6 +216,9 @@ HOST_NETPARSE_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/netparse.c ker
 HOST_ELF_SRCS := $(HOST_COMMON_SRCS) kernel/process/elfparse.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_elf.c
 HOST_SYSLOGD_SRCS := $(HOST_COMMON_SRCS) userland/system/syslogd.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_syslogd.c
+# What `pkg build` packs with, as a program of this host: test_pkgpack.py runs it.
+HOST_PKGPACK_SRCS := userland/system/pkgpack.c userland/system/ed25519sign.c kernel/security/sha512.c kernel/ceesafe/ceesafe_rt_core.c \
+	tests/host/ceesafe_panic.c tests/host/pkgpack_host.c
 HOST_WALLCLOCK_SRCS := $(HOST_COMMON_SRCS) kernel/timer/wallclock.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_wallclock.c
 HOST_SPEC_SRCS := $(HOST_COMMON_SRCS) kernel/arch/x86_64/spec.c kernel/process/spec_control.c kernel/ceesafe/ceesafe_rt_core.c \
@@ -651,6 +654,11 @@ $(HOST_OUT)/test_syslogd: $(call src_paths,$(HOST_SYSLOGD_SRCS)) $(ROOT)/tests/h
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(ROOT)/tests/host/syslogd $(call src_paths,$(HOST_SYSLOGD_SRCS)) $(HOST_LDFLAGS) -o $@
+
+$(HOST_OUT)/pkgpack: $(call src_paths,$(HOST_PKGPACK_SRCS)) $(ROOT)/tests/host/pkgpack/cosmo/syscall.h | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(ROOT)/tests/host/pkgpack $(call src_paths,$(HOST_PKGPACK_SRCS)) $(HOST_LDFLAGS) -o $@
 
 $(HOST_OUT)/test_wallclock: $(call src_paths,$(HOST_WALLCLOCK_SRCS)) $(ROOT)/kernel/include/kernel/timer.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
@@ -1323,7 +1331,7 @@ $(HOST_OUT)/test_vmbus: $(call src_paths,$(HOST_VMBUS_SRCS)) | $(CEE_STAMP)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE $(call src_paths,$(HOST_VMBUS_SRCS)) $(HOST_LDFLAGS) -o $@
 
 .PHONY: host-test
-host-test: $(HOST_TESTS)
+host-test: $(HOST_TESTS) $(HOST_OUT)/pkgpack
 	$(Q)for t in $(HOST_TESTS); do echo "== $$t"; ASAN_OPTIONS=detect_leaks=0 $$t || exit 1; done
 	@echo "== $(ROOT)/tests/host/test_fetch_pinned.py"
 	$(Q)$(PYTHON) $(ROOT)/tests/host/test_fetch_pinned.py
@@ -1339,6 +1347,10 @@ host-test: $(HOST_TESTS)
 	$(Q)$(PYTHON) $(ROOT)/tests/host/test_mkvmimages.py
 	@echo "== $(ROOT)/tests/host/test_seed.py"
 	$(Q)$(PYTHON) $(ROOT)/tests/host/test_seed.py $(HOST_OUT)/test_seed
+	@echo "== $(ROOT)/tests/host/test_ports_tree.py"
+	$(Q)$(PYTHON) $(ROOT)/tests/host/test_ports_tree.py
+	@echo "== $(ROOT)/tests/host/test_pkgpack.py"
+	$(Q)$(PYTHON) $(ROOT)/tests/host/test_pkgpack.py $(HOST_OUT)/pkgpack
 	@echo "== $(ROOT)/tests/host/test_boot_harness.py"
 	$(Q)$(PYTHON) $(ROOT)/tests/host/test_boot_harness.py
 	@echo "== $(ROOT)/tests/host/test_ci_gate.py"

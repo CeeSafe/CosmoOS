@@ -133,6 +133,11 @@ provides/requires in the INDEX, so a port's library dependencies are
 known), part of PKG-7 (the recipe pins its sources; an unprivileged build
 user as the first sandbox) and USR-3 (`useradd`, for the build user).
 
+The `pkg-build` unit (2026-12-24) does the building: `pkg build`, `pkg keygen`
+and the `ports` package (`docs/pkg/design.md`, "Built on the system"). Its
+part of the acceptance below, the first sentence, is `make test-ports`,
+step p. PKG-6 is still to do.
+
 - [ ] **Acceptance:** `hello`, `fortune` and a library port build and
   install on the target from their recipes; a tarball whose hash differs
   is refused before it is unpacked; a port whose dependency is missing is

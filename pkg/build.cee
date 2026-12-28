@@ -1,0 +1,45 @@
+// build.cee - `pkg build` and `pkg keygen` (docs/pkg/design.md, "Built on the system"): the script /usr/lib/pkg/build
+// (pkg/build.sh), given the command and its arguments. pkg.c's main calls it.
+
+@header("spawn.h")
+extern "C" {
+    struct spawn_handle;
+    fn spawnvp(file: *CChar, argv: **CChar, h: *spawn_handle, nh: usize) -> i32;
+}
+
+@header("sys/wait.h")
+extern "C" {
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+}
+
+@header("stdio.h")
+extern "C" {
+    fn perror(what: *CChar);
+}
+
+const MOST: usize = 16;
+
+/// Runs the script with `argv`, pkg's own arguments from the command on. Its exit status, or 1 when it did not run or a
+/// signal ended it; -1 for more arguments than either command has.
+/// Safety: `argv` holds strings up to a null pointer.
+@export("pkg_build")
+unsafe fn build(argv: *mut *mut CChar) -> i32 {
+    var args: [*CChar; MOST] = [0 as *CChar; MOST];
+    args[0] = "sh\0".ptr as *CChar;
+    args[1] = "/usr/lib/pkg/build\0".ptr as *CChar;
+    var i: usize = 0;
+    while (!argv.add(i).read().isNull()) {
+        if (i + 3 >= MOST) {
+            return -1;
+        }
+        args[i + 2] = argv.add(i).read() as *CChar;
+        i += 1;
+    }
+    let pid = spawnvp("/bin/sh\0".ptr as *CChar, borrow args as *[*CChar; MOST] as **CChar, 0 as *spawn_handle, 0);
+    var status: i32 = 0;
+    if (pid < 0 || waitpid(pid, borrow mut status as *mut i32, 0) != pid) {
+        perror("pkg: /bin/sh\0".ptr as *CChar);
+        return 1;
+    }
+    return if (status < 128) status else 1; // a signal's number is above that (libc's sys/wait.h)
+}

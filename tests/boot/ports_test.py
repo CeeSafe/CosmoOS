@@ -62,6 +62,13 @@ scripts/publish-repo.py does) over HTTPS from 127.0.0.1 (the guest's
      the kernel's sources, the same as this machine's ceesafec makes; then
      the compiler built from its own C by the system's cc, and the same again
      with that one.
+  p. `pkg install ports`, then `pkg build` on the system itself: hello, the
+     fortunes and fortune, which is refused before them; a library, zlib,
+     from its source archive, which is refused unopened while it is another
+     than the recipe names, and a program built with it once installed; a
+     port that says who built it and what it could reach, whose build leaves
+     a process behind; one whose build and one whose test fails; and a
+     package that is refused where the key that signed it is not trusted.
   u. `pkg install tmux`; a session started in one ssh connection, detached,
      and found again by the next with its window as it was.
   z. No program a port installs met a system call the Linux personality
@@ -814,6 +821,148 @@ def stage_ceesafec(args, b, results, www, server):
                    f"({time.monotonic() - t0:.0f} s)")
 
 
+# The port of step p that says who built it, and three that end in other ways.
+WHO_PORT = {
+    "who/port": "name: who\nversion: 1.0-2\nsummary: says who built it\nbuild: build.sh\n"
+                "staged: share/who/ 0600\nfile: share/doc/who/README README\n",
+    "who/README": "Written by tests/boot/ports_test.py.\n",
+    "who/build.sh": """mkdir -p "$STAGE$PREFIX/share/who"
+cd "$STAGE$PREFIX/share/who"
+id -un > user
+priv > privileges
+(cat /etc/pkg/build.key || true) > key 2>&1
+(touch /etc/pkg/keys/mine.pub || true) > keys 2>&1
+pwd > where
+env | cut -d = -f 1 | sort | tr '\\n' ' ' > names
+sleep 3600 > /dev/null 2>&1 &
+""",
+    "fails/port": "name: fails\nversion: 1\nsummary: x\nbuild: build.sh\nstaged: share/x 0644\n",
+    "fails/build.sh": "false\necho went on\n",
+    "short/port": "name: short\nversion: 1\nsummary: x\nbuild: build.sh\nstaged: share/x 0644\n",
+    "short/build.sh": "true\n",
+    "untested/port": "name: untested\nversion: 1\nsummary: x\nbuild: build.sh\ntest: test.sh\nfile: share/x port\n",
+    "untested/build.sh": "true\n",
+    "untested/test.sh": "exit 3\n",
+    # A package at the root, of programs alone, with the test that runs them; what it needs is there as version 1.0.
+    "rooted/port": "name: rooted\nversion: 1\nsummary: x\nprefix: /\nneeds: fortunes = 1.0.0\nprogram: usr/bin/rooted main.c\n"
+                   "test: test.sh\nfile: etc/rooted.conf port\n",
+    "rooted/main.c": "int main(void) { return 7; }\n",
+    "rooted/test.sh": "code=0\n\"$STAGE$PREFIX/usr/bin/rooted\" || code=$?\n[ $code = 7 ]\necho \"rooted under $PREFIX ran\"\n",
+    "unrun/port": "name: unrun\nversion: 1\nsummary: x\nneeds: fortunes = 1.0.1\nprogram: bin/unrun main.c\ntest: test.sh\n",
+    "unrun/main.c": "int main(void) { return 0; }\n",
+    "unrun/test.sh": "exit 3\n",
+}
+
+
+def stage_build(args, b, results, www, server):
+    """p: packages built on the system from their recipes (docs/pkg/design.md, "Built on the system")."""
+    zlib = args.zlib_source
+    good = os.path.join(www, os.path.basename(zlib))
+    with open(zlib, "rb") as f:
+        data = f.read()
+    with open(good, "wb") as f:   # the archive with its last byte another
+        f.write(data[:-1] + bytes([data[-1] ^ 1]))
+    with tarfile.open(os.path.join(www, "who.tar"), "w") as tar:
+        for name, text in WHO_PORT.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(text)
+            tar.addfile(info, io.BytesIO(text.encode()))
+    built = "/var/lib/pkg/built"
+
+    out = b.status("pkg install ports && ls /usr/share/ports", "ptree")
+    need(out, r"^ptree=0$", "pkg install ports")
+    out = b.status("pkg build hello", "nokey")
+    need(out, r"^pkg build: no key to sign with: run 'pkg keygen' once$", "pkg build without a key")
+    need(out, r"^nokey=1$", "pkg build without a key")
+    out = b.status("pkg keygen && ls -l /etc/pkg/build.key && ! pkg keygen", "keygen")
+    need(out, r"^keygen=0$", "pkg keygen, and its refusal to make another")
+    need(out, r"^-rw-------\s", "the key's mode")
+
+    out = b.status(f"pkg build hello && pkg install {built}/hello-1.1.cpk && hello", "phello")
+    need(out, r"^phello=0$", "pkg build hello, installed")
+    need(out, r"^hello, world \(hello 1\.1\)$", "hello as it was built here")
+    out = b.status("pkg build fortune", "early")
+    need(out, r"^early=1$", "pkg build fortune without fortunes")
+    need(out, r"^pkg build: fortune: not installed: fortunes>=1\.0 \(pkg install them first\)$", "what fortune needs")
+    out = b.status(f"pkg build fortunes && pkg install {built}/fortunes-1.0.cpk && pkg build fortune && "
+                   f"pkg install {built}/fortune-1.0.cpk && fortune | grep -c . && pkg build libdemo && "
+                   f"pkg install {built}/libdemo-1.0.cpk && pkg verify", "pfortune")
+    need(out, r"^pfortune=0$", "the fortunes, fortune and libdemo")
+    need(out, r"^1$", "a fortune")
+
+    # A library from its source archive, by a copy of its recipe that names this harness's server.
+    out = b.status("pkg install make && mkdir -p /root/ports && cp -r /usr/share/ports/zlib /root/ports/ && "
+                   f"sed -i 's,https://zlib.net/,https://10.0.2.2:{server.port}/,' /root/ports/zlib/port && "
+                   "pkg build /root/ports/zlib", "tampered")
+    need(out, r"^tampered=1$", "a source that is another's")
+    need(out, r"^pkg build: zlib: \S+ is not the one that the recipe names: ", "why it was refused")
+    if "zlib: build.sh" in out:
+        raise Fail("the build ran with a source that is not the recipe's")
+    need(b.run("ls /var/lib/pkg/sources | wc -l"), r"^0$", "nothing kept of it")
+    with open(good, "wb") as f:
+        f.write(data)
+    b.per_command(1200)
+    out = b.status(f"pkg build /root/ports/zlib && pkg install {built}/zlib-1.4.cpk && pkg info zlib", "pzlib")
+    need(out, r"^pzlib=0$", "zlib, built and installed")
+    need(out, r"zlib 64-bit test OK", "zlib's own test")
+    b.per_command(360)
+    out = b.status("printf '#include <stdio.h>\\n#include <zlib.h>\\nint main(void){char a[99]={0},b[99],c[99];uLong n=99,m=99;"
+                   "return compress((Bytef*)b,&n,(Bytef*)a,99)||uncompress((Bytef*)c,&m,(Bytef*)b,n)||m!=99||n>30?1:"
+                   "printf(\"zlib %%s\\\\n\",zlibVersion())<0;}\\n' > /root/z.c && cc -o /root/z /root/z.c -lz && /root/z", "usez")
+    need(out, r"^usez=0$", "a program with the library")
+    need(out, r"^zlib 1\.4$", "the library's version")
+
+    # Who builds, and what they reach.
+    out = b.status(f"cd /root && wget -q https://10.0.2.2:{server.port}/who.tar && tar -xf who.tar && pkg build ./who && "
+                   f"pkg install {built}/who-1.0-2.cpk && {{ u=$(id -u pkgbuild); grep -lsE \"^Uid:[[:space:]]+$u[[:space:]]\" "
+                   "/proc/[0-9]*/status; cd /usr/share/who; } && "
+                   "for f in *; do echo \"$f: $(cat $f)\"; done; ls -ln /usr/share/who /usr/share/doc/who", "who")
+    need(out, r"^who=0$", "a port that says who built it")
+    need(out, r"^user: pkgbuild$", "the user who builds")
+    need(out, r"^privileges: none$", "that user's privileges: none")
+    need(out, r"^key: .*Permission denied$", "the key, which that user cannot read")
+    need(out, r"^keys: .*Permission denied$", "the trusted keys, which that user cannot add to")
+    need(out, r"^where: /var/lib/pkg/build/work/stage/usr/share/who$", "where it was built")
+    if re.search(r"^/proc/\d+/status$", out, re.M):
+        raise Fail(f"a process of the build is left: {out!r}")
+    if len(re.findall(r"^-rw-------\s+1 0\s+0\s.* (?:user|privileges|key|keys|where|names)$", out, re.M)) != 6:
+        raise Fail(f"six files of root's, for root alone: {out!r}")
+    need(out, r"^-rw-r--r--\s+1 0\s+0\s.* README$", "the port's own file")
+    for name, why in (("fails", "its build failed"), ("short", "not everything that the recipe names was built"),
+                      ("untested", "its test failed")):
+        out = b.status(f"cd /root && pkg build ./{name}", "bad")
+        need(out, r"^bad=1$", f"pkg build {name}")
+        need(out, rf"^pkg build: {name}: {why}$", f"pkg build {name}")
+        if "went on" in out:
+            raise Fail("a build went on after a command that failed")
+    out = b.status("cd /root && pkg build --no-test ./untested; ls -A /var/lib/pkg/build /run/pkg-build.lock", "notest")
+    need(out, r"^pkg build: untested 1: \S+$", "pkg build --no-test")
+    need(out, r"^notest=1$", "nothing left of the builds")
+
+    # Programs without a build script are tested too, a prefix may be the root, and versions compare as pkg's do.
+    out = b.status(f"cd /root && pkg build ./rooted && pkg install {built}/rooted-1.cpk && ls /etc/rooted.conf && "
+                   "{ /usr/bin/rooted; echo \"it says $?\"; } && pkg verify rooted", "rooted")
+    need(out, r"^rooted=0$", "a port whose prefix is the root")
+    need(out, r"^rooted under / ran$", "the test of a port without a build script")
+    need(out, r"^it says 7$", "the program at the root's prefix")
+    out = b.status("cd /root && pkg build ./unrun", "newer")
+    need(out, r"^pkg build: unrun: not installed: fortunes=1\.0\.1 ", "a version that is not there")
+    need(out, r"^newer=1$", "a version that is not there")
+    out = b.status("cd /root && sed -i 's/1\\.0\\.1/1.0/' unrun/port && pkg build ./unrun", "unrun")
+    need(out, r"^pkg build: unrun: its test failed$", "the failed test of a port without a build script")
+    need(out, r"^unrun=1$", "the failed test of a port without a build script")
+
+    # The key that this system signs with is one that it trusts, and no other system does.
+    out = b.status(f"pkg remove hello && mv /etc/pkg/keys/build.pub /root/ && pkg install {built}/hello-1.1.cpk", "untrusted")
+    need(out, r"^untrusted=3$", "a package signed with a key that is not trusted")
+    need(b.status("mv /root/build.pub /etc/pkg/keys/ && pkg verify", "back"), r"^back=0$", "the key put back")
+    results.append("p. pkg install ports; pkg build made packages of hello, the fortunes, fortune (refused before them) and "
+                   "libdemo, and of zlib from its source archive, refused unopened while one byte of it was another; its own "
+                   "test passed, and a program was built with it. The user pkgbuild builds, with no privilege, and read "
+                   "neither the key nor wrote beside the trusted ones; a process that a build left was ended; a build and a "
+                   "test that failed made no package; without this system's key the package was refused")
+
+
 def stage_ports(args, results, inst):
     work = args.workdir
     tls, www = os.path.join(work, "tls"), os.path.join(work, "www")
@@ -857,6 +1006,7 @@ def stage_ports(args, results, inst):
         stage_python(b, results, www, server, untrusted)
         stage_make(args, b, results, www, server)
         stage_ceesafec(args, b, results, www, server)
+        stage_build(args, b, results, www, server)
 
         login_key(work, b)
         waited = ssh_wait(work, port, strict=False)

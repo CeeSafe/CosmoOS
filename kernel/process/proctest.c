@@ -362,14 +362,10 @@ bool selftest_signal_fault(const char **reason)
     return run_signal_probe("signal-fault", reason);
 }
 
-/*
- * A pid whose status has been collected must not be findable, even
- * while the object behind it is still alive -- which is the state
- * between the reap and the last reference going. From user mode that
- * window is a race (CI lost it once on `kill(pid, 0)` after `waitpid`,
- * and 200 tries in a row never lost it on the development machine); the
- * kernel can simply hold the reference and look.
- */
+/* A pid whose status has been collected must not be findable, even while the object behind it is still alive -- which is
+ * the state between the reap and the last reference going. From user mode that window is a race (CI lost it once on
+ * `kill(pid, 0)` after `waitpid`, and 200 tries in a row never lost it on the development machine); the kernel can
+ * simply hold the reference and look. */
 bool selftest_process_reaped(const char **reason)
 {
     const void *image;
@@ -382,17 +378,20 @@ bool selftest_process_reaped(const char **reason)
     struct process *p = NULL;
     CHECK(process_create_from_elf(image, image_size, argv[0], argv, NULL, NULL, &p) == 0);
     pid_t pid = p->pid;
-    /* Alive and findable, and the lookup takes its own reference. */
-    struct process *found = process_lookup(pid);
-    CHECK(found == p);
-    process_put(found);
+    /* Alive and findable, by its group and its user too, and each lookup takes its own reference. */
+    CHECK(process_lookup(pid) == p && process_group_next(p->pgid, pid - 1) == p && process_user_next(UINT32_MAX, pid - 1) == p);
+    for (int i = 0; i < 3; i++)
+        process_put(p);
 
     /* It has no parent, so exiting reaps it -- while this test still
      * holds the creation reference, so the object cannot be released
      * and the pid is still in the table. */
     CHECK(process_wait_exit(p) == 0);
-    CHECK(process_lookup(pid) == NULL);
-    process_put(p);
+    struct process *found[] = { process_group_next(p->pgid, pid - 1), process_user_next(UINT32_MAX, pid - 1), p };
+    CHECK(process_lookup(pid) == NULL && found[0] != p && found[1] != p);
+    for (int i = 0; i < 3; i++)
+        if (found[i] != NULL)
+            process_put(found[i]);
     return true;
 }
 

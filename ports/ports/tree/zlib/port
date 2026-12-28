@@ -1,0 +1,12 @@
+# zlib, as the ports of the network repository link it (ports/zlib/zlib.mk): the library and its headers.
+name: zlib
+version: 1.4
+summary: Compression by the deflate format: the library, static, and its headers
+source: https://zlib.net/zlib-1.4.tar.gz 02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+needs: make
+build: build.sh
+test: test.sh
+staged: include/ 0644
+staged: lib/libz.a 0644
+staged: lib/pkgconfig/zlib.pc 0644
+staged: share/man/man3/zlib.3 0644

@@ -281,6 +281,7 @@ extern "C" {
     fn signal_send_thread(t: *mut thread, sig: i32, info: *signal_info) -> i32;
     fn process_may_signal(sender: *process, target: *process, sig: i32) -> bool;
     fn process_group_next(pgid: u32, after: u32) -> *mut process;
+    fn process_user_next(ruid: u32, after: u32) -> *mut process;
     fn process_put(p: *mut process);
     fn process_getpgid(pid: u32, out: *mut u32) -> i32;
     fn domain_sees(viewer: u32, id: u32) -> bool;
@@ -661,6 +662,37 @@ unsafe fn killGroup(pgid: u32, sig: i32) -> i64 {
     return if (denied > 0) -EPERM as i64 else -ESRCH as i64;
 }
 
+/// process_user_next's word for all users.
+const EVERYONE: u32 = 0xffffffff;
+
+/// `kill(-1, sig)`: every process the caller may signal, but for itself and for what it calls 1: init, or the first of its
+/// PID namespace, which sees no process outside. As on Linux it says 0 when there was any other process at all, whether or
+/// not one could be signalled; those that could not are passed over, and are no refusal for the audit log. The native
+/// ABI has no such call (kernel/syscall/procs.cee).
+/// Safety: the calling thread's.
+unsafe fn killAll(sig: i32) -> i64 {
+    let cur = process_current();
+    let mine = Ptr.toBorrow(cur as *process).domain;
+    var any = false;
+    var after: u32 = 0;
+    while (true) {
+        let p = process_user_next(EVERYONE, after);
+        if (p.isNull()) {
+            break;
+        }
+        let q = Ptr.toBorrow(p as *process);
+        after = q.pid;
+        if (p != cur && process_number_in(mine, p as *process) > 1) {
+            any = true;
+            if (process_may_signal(cur as *process, p as *process, sig)) {
+                let _ = sendToProcess(p, sig, SIGSRC_USER);
+            }
+        }
+        process_put(p);
+    }
+    return if (any) 0 else -ESRCH as i64;
+}
+
 /// Safety: the dispatcher's.
 @export("lx_kill")
 unsafe fn kill(a: *mut syscall_args) -> i64 {
@@ -670,7 +702,7 @@ unsafe fn kill(a: *mut syscall_args) -> i64 {
         return -EINVAL as i64;
     }
     if (pid == -1) {
-        return -EINVAL as i64; // every process: nothing here wants it
+        return killAll(sig);
     }
     if (pid <= 0) {
         // 0 is the caller's own group, a negative pid names one.

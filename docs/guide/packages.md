@@ -13,7 +13,7 @@ sshd on port 22 in dropbear's place. `ceessh`, an ssh server written in
 CeeSafe, takes the port the same way (`pkg install ceessh`, then `svc
 start ceesshd`); it has had no outside review.
 
-The release after v1.1.3 adds six more:
+The release after v1.1.3 adds more:
 
 - `tmux`: a session that outlives your ssh connection. `tmux new -s work`
   starts one, `^B d` leaves it, `tmux attach -t work` finds it again.
@@ -31,6 +31,15 @@ The release after v1.1.3 adds six more:
   `./configure --disable-shared && make`.
 - `ceesafec`: the CeeSafe compiler. `ceesafec build hello.cee` makes the
   program `hello` with the system's `cc`, and `ceesafec new` a package.
+
+- `ports`: recipes that `pkg build` makes packages of on your own system.
+  `pkg keygen` makes the key they are signed with, once. Then, for example,
+  `pkg install make ports`, `pkg build zlib` and
+  `pkg install /var/lib/pkg/built/zlib-1.4.cpk` give programs that you build
+  the zlib library. `pkg build DIR` takes a recipe of your own; its format is
+  in `docs/pkg/design.md`, "Built on the system". The build runs as a user of
+  its own without privileges, but a package can install anything: build only
+  recipes that you would install.
 
 `pkg` checks every index and every package against the public
 keys in `/etc/pkg/keys`, and refuses anything signed by another key or

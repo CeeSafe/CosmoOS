@@ -1,0 +1,324 @@
+// ed25519sign.cee - Ed25519 signatures made (RFC 8032, section 5.1.6), for `pkg pack`, which signs what was built on this
+// machine with a key of its own (docs/pkg/design.md, "Built on the system"). The kernel's ed25519.c only checks them.
+//
+// Numbers are eight words of 32 bits, the least first. Nothing branches on, or indexes memory by, the key: a sum or a
+// difference is corrected by masks, and the scalar multiplication adds at every bit and keeps the sum or not. It is not
+// fast (some milliseconds), and one signature a package needs no more. tests/host/test_pkgpack.py holds it to
+// scripts/modsign.py's.
+
+@header("kernel/crypto.h")
+extern "C" {
+    fn sha512(data: *void, len: usize, out: *mut u8);
+}
+
+struct Num {
+    w: [u32; 8];
+}
+
+/// A point in extended coordinates: x = X/Z, y = Y/Z, T = XY/Z.
+struct Point {
+    x: Num;
+    y: Num;
+    z: Num;
+    t: Num;
+}
+
+fn zero() -> Num => Num { w: [0; 8] };
+
+fn one() -> Num => Num { w: [1, 0, 0, 0, 0, 0, 0, 0] };
+
+/// Twice the curve's constant d.
+fn twiceD() -> Num => Num {
+    w: [0x26b2f159, 0xebd69b94, 0x8283b156, 0x00e0149a, 0xeef3d130, 0x198e80f2, 0x56dffce7, 0x2406d9dc],
+};
+
+fn base() -> Point => Point {
+    x: Num { w: [0x8f25d51a, 0xc9562d60, 0x9525a7b2, 0x692cc760, 0xfdd6dc5c, 0xc0a4e231, 0xcd6e53fe, 0x216936d3] },
+    y: Num { w: [0x66666658, 0x66666666, 0x66666666, 0x66666666, 0x66666666, 0x66666666, 0x66666666, 0x66666666] },
+    z: one(),
+    t: Num { w: [0xa5b7dda3, 0x6dde8ab3, 0x775152f5, 0x20f09f80, 0x64abe37d, 0x66ea4e8e, 0xd78b7665, 0x67875f0f] },
+};
+
+/// The order of the base point.
+fn order() -> Num => Num {
+    w: [0x5cf5d3ed, 0x5812631a, 0xa2f79cd6, 0x14def9de, 0x00000000, 0x00000000, 0x00000000, 0x10000000],
+};
+
+/// The field's prime, 2^255 - 19.
+fn prime() -> Num => Num {
+    w: [0xffffffed, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x7fffffff],
+};
+
+const LOW: u64 = 0xffffffff;
+
+/// `a` + `v`, and what is carried out of the top word.
+fn addSmall(a: borrow mut Num, v: u64) -> u64 {
+    var carry = v;
+    for (i in 0..8usize) {
+        carry += a.w[i] as u64;
+        a.w[i] = truncate<u32>(carry & LOW);
+        carry = carry >> 32;
+    }
+    return carry;
+}
+
+/// `a` - `b` in 256 bits; 1 when it borrowed.
+fn subtract(a: borrow Num, b: borrow Num, out: borrow mut Num) -> u64 {
+    var borrowed: u64 = 0;
+    for (i in 0..8usize) {
+        let d = (a.w[i] as u64).wrappingSub(b.w[i] as u64).wrappingSub(borrowed);
+        out.w[i] = truncate<u32>(d & LOW);
+        borrowed = (d >> 32) & 1;
+    }
+    return borrowed;
+}
+
+/// `a` when `take` is 0, `b` when it is 1.
+fn choose(a: borrow Num, b: borrow Num, take: u64) -> Num {
+    let mask = truncate<u32>(0u64.wrappingSub(take) & LOW);
+    var out = zero();
+    for (i in 0..8usize) {
+        out.w[i] = (a.w[i] & (mask ^ 0xffffffff)) | (b.w[i] & mask);
+    }
+    return out;
+}
+
+// --- the field: values below 2^256, any of the two or three that stand for one element ---
+
+/// 2^256 is 38 here: what was carried out comes back in, twice at most.
+fn fold(a: borrow mut Num, carry: u64) {
+    let again = addSmall(a, carry * 38);
+    addSmall(a, again * 38);
+}
+
+fn add(a: borrow Num, b: borrow Num) -> Num {
+    var out = zero();
+    var carry: u64 = 0;
+    for (i in 0..8usize) {
+        carry += a.w[i] as u64 + b.w[i] as u64;
+        out.w[i] = truncate<u32>(carry & LOW);
+        carry = carry >> 32;
+    }
+    fold(mut out, carry);
+    return out;
+}
+
+fn sub(a: borrow Num, b: borrow Num) -> Num {
+    var out = zero();
+    var borrowed = subtract(a, b, mut out);
+    for (_n in 0..2u8) {
+        // A borrow added 2^256, which is 38 too many.
+        var less = zero();
+        less.w[0] = truncate<u32>(borrowed * 38);
+        var next = zero();
+        borrowed = subtract(borrow out, borrow less, mut next);
+        out = next;
+    }
+    return out;
+}
+
+fn mul(a: borrow Num, b: borrow Num) -> Num {
+    var t: [u32; 16] = [0; 16];
+    for (i in 0..8usize) {
+        var carry: u64 = 0;
+        for (j in 0..8usize) {
+            carry += a.w[i] as u64 * b.w[j] as u64 + t[i + j] as u64;
+            t[i + j] = truncate<u32>(carry & LOW);
+            carry = carry >> 32;
+        }
+        t[i + 8] = truncate<u32>(carry);
+    }
+    var out = zero();
+    var carry: u64 = 0;
+    for (i in 0..8usize) {
+        carry += t[i] as u64 + t[i + 8] as u64 * 38;
+        out.w[i] = truncate<u32>(carry & LOW);
+        carry = carry >> 32;
+    }
+    fold(mut out, carry);
+    return out;
+}
+
+/// The least number that stands for `a`.
+fn reduce(a: borrow Num) -> Num {
+    var v = choose(a, a, 0);
+    for (_n in 0..2u8) {
+        var less = zero();
+        let borrowed = subtract(borrow v, borrow prime(), mut less);
+        v = choose(borrow less, borrow v, borrowed);
+    }
+    return v;
+}
+
+/// 1/a, as a^(p-2): p-2 is public.
+fn invert(a: borrow Num) -> Num {
+    var out = one();
+    var i: usize = 255;
+    while (i > 0) {
+        i -= 1;
+        out = mul(borrow out, borrow out);
+        // p-2 is 2^255 - 21: every bit but 2 and 4.
+        if (i != 2 && i != 4) {
+            out = mul(borrow out, a);
+        }
+    }
+    return out;
+}
+
+// --- points ---
+
+/// The sum, for any two points, the same one included.
+fn sum(p: borrow Point, q: borrow Point) -> Point {
+    let a = mul(borrow sub(borrow p.y, borrow p.x), borrow sub(borrow q.y, borrow q.x));
+    let b = mul(borrow add(borrow p.y, borrow p.x), borrow add(borrow q.y, borrow q.x));
+    let c = mul(borrow mul(borrow p.t, borrow q.t), borrow twiceD());
+    let zz = mul(borrow p.z, borrow q.z);
+    let d = add(borrow zz, borrow zz);
+    let e = sub(borrow b, borrow a);
+    let f = sub(borrow d, borrow c);
+    let g = add(borrow d, borrow c);
+    let h = add(borrow b, borrow a);
+    return Point {
+        x: mul(borrow e, borrow f),
+        y: mul(borrow g, borrow h),
+        z: mul(borrow f, borrow g),
+        t: mul(borrow e, borrow h),
+    };
+}
+
+fn pick(p: borrow Point, q: borrow Point, take: u64) -> Point => Point {
+    x: choose(borrow p.x, borrow q.x, take),
+    y: choose(borrow p.y, borrow q.y, take),
+    z: choose(borrow p.z, borrow q.z, take),
+    t: choose(borrow p.t, borrow q.t, take),
+};
+
+/// `s` times the base point, as its 32 bytes.
+fn times(s: borrow Num, out: SliceMut<u8>) {
+    var r = Point { x: zero(), y: one(), z: one(), t: zero() };
+    let g = base();
+    var i: u32 = 256;
+    while (i > 0) {
+        i -= 1;
+        r = sum(borrow r, borrow r);
+        let more = sum(borrow r, borrow g);
+        r = pick(borrow r, borrow more, ((s.w[(i / 32) as usize] >> (i % 32)) & 1) as u64);
+    }
+    let zi = invert(borrow r.z);
+    let x = reduce(borrow mul(borrow r.x, borrow zi));
+    let y = reduce(borrow mul(borrow r.y, borrow zi));
+    store(borrow y, mut out);
+    out[31] = out[31] | truncate<u8>((x.w[0] & 1) << 7);
+}
+
+// --- numbers below the order ---
+
+fn load(s: Slice<u8>) -> Num {
+    var out = zero();
+    for (i in 0..8usize) {
+        out.w[i] =
+            s[i * 4] as u32 | (s[i * 4 + 1] as u32 << 8) | (s[i * 4 + 2] as u32 << 16) | (s[i * 4 + 3] as u32 << 24);
+    }
+    return out;
+}
+
+fn store(a: borrow Num, out: SliceMut<u8>) {
+    for (i in 0..8usize) {
+        for (j in 0..4usize) {
+            out[i * 4 + j] = truncate<u8>(a.w[i] >> (8 * truncate<u32>(j as u64)));
+        }
+    }
+}
+
+/// `a`*2 + `bit`, less the order when it is there: `a` is below it, so once is enough.
+fn shiftIn(a: borrow Num, bit: u32) -> Num {
+    var v = zero();
+    var carry = bit;
+    for (i in 0..8usize) {
+        v.w[i] = (a.w[i] << 1) | carry;
+        carry = a.w[i] >> 31;
+    }
+    var less = zero();
+    let borrowed = subtract(borrow v, borrow order(), mut less);
+    return choose(borrow less, borrow v, borrowed);
+}
+
+/// The 64 bytes of a digest as a number, less the order as often as it goes.
+fn below(digest: Slice<u8>) -> Num {
+    var v = zero();
+    var i: usize = 64;
+    while (i > 0) {
+        i -= 1;
+        var bit: u32 = 8;
+        while (bit > 0) {
+            bit -= 1;
+            v = shiftIn(borrow v, (digest[i] as u32 >> bit) & 1);
+        }
+    }
+    return v;
+}
+
+/// k*a + r, below the order; `r` and `k` are, and `a` is the key, any 256 bits.
+fn blend(k: borrow Num, a: borrow Num, r: borrow Num) -> Num {
+    var t: [u32; 17] = [0; 17];
+    for (i in 0..8usize) {
+        t[i] = r.w[i];
+    }
+    for (i in 0..8usize) {
+        var carry: u64 = 0;
+        for (j in 0..8usize) {
+            carry += k.w[i] as u64 * a.w[j] as u64 + t[i + j] as u64;
+            t[i + j] = truncate<u32>(carry & LOW);
+            carry = carry >> 32;
+        }
+        t[i + 8] = truncate<u32>(carry);
+    }
+    var wide: [u8; 64] = [0; 64];
+    for (i in 0..64usize) {
+        wide[i] = truncate<u8>(t[i / 4] >> (8 * truncate<u32>((i % 4) as u64)));
+    }
+    return below(wide[..]);
+}
+
+/// The secret number and the prefix of the key whose seed is `seed`: the digest's halves, the first one made fit.
+/// Safety: calls the digest on arrays of its own.
+unsafe fn expand(seed: Slice<u8>, digest: SliceMut<u8>) -> Num {
+    sha512(borrow seed[0] as *u8 as *void, 32, borrow mut digest[0] as *mut u8);
+    digest[0] = digest[0] & 0xf8;
+    digest[31] = (digest[31] & 0x7f) | 0x40;
+    return load(digest[..32]);
+}
+
+/// The public key of a seed.
+/// Safety: `seed` has 32 readable bytes and `pub` 32 writable ones.
+@export("ed25519_public")
+unsafe fn publicKey(seed: *u8, pub_: *mut u8) {
+    var digest: [u8; 64] = [0; 64];
+    let a = expand(Slice.fromRaw(seed, 32), mut digest[..]);
+    times(borrow a, SliceMut.fromRaw(pub_, 32));
+}
+
+/// Signs the `len` bytes at `message` with `seed`. The 64 bytes before `message` are the caller's to give: they are
+/// written, so that what is hashed lies in one piece.
+/// Safety: `seed` has 32 readable bytes, `sig` 64 writable ones, and `message` `len` readable ones with 64 writable
+/// ones before them.
+@export("ed25519_sign")
+unsafe fn sign(seed: *u8, message: *mut u8, len: usize, sig: *mut u8) {
+    var digest: [u8; 64] = [0; 64];
+    let a = expand(Slice.fromRaw(seed, 32), mut digest[..]);
+    let before = SliceMut.fromRaw(message.sub(64), 64);
+    let out = SliceMut.fromRaw(sig, 64);
+    before[32..].copyFrom(digest[32..]);
+    var h: [u8; 64] = [0; 64];
+    sha512(message.sub(32) as *void, len + 32, borrow mut h[0] as *mut u8);
+    let r = below(h[..]);
+    times(borrow r, mut out[..32]);
+    before[..32].copyFrom(out[..32]);
+    times(borrow a, mut before[32..]);
+    sha512(message.sub(64) as *void, len + 64, borrow mut h[0] as *mut u8);
+    let k = below(h[..]);
+    store(borrow blend(borrow k, borrow a, borrow r), mut out[32..]);
+    for (i in 0..64usize) {
+        digest[i] = 0;
+    }
+}

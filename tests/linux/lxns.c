@@ -25,7 +25,7 @@ enum { SIGTIMEDWAIT = 137, EXECVE = 221, INOTIFY = 26, WATCH = 27 };
 #endif
 
 enum { AT = -100, RDONLY = 0, RDWR = 2, CREAT = 0100, CHLD = 17, NOHANG = 1 };
-enum { E_PERM = 1, E_NOENT = 2, E_SRCH = 3, E_XDEV = 18, E_BUSY = 16, E_INVAL = 22, E_ROFS = 30, E_ACCES = 13, E_NOTEMPTY = 39 };
+enum { E_PERM = 1, E_NOENT = 2, E_SRCH = 3, E_CHILD = 10, E_XDEV = 18, E_BUSY = 16, E_INVAL = 22, E_ROFS = 30, E_ACCES = 13, E_NOTEMPTY = 39 };
 enum { MS_RDONLY = 1, MS_NOEXEC = 8, MS_REMOUNT = 32, MS_BIND = 4096, MS_MOVE = 8192, DETACH = 2 };
 enum { NEWNS = 0x20000, NEWUTS = 0x4000000, NEWIPC = 0x8000000, NEWUSER = 0x10000000, NEWPID = 0x20000000 };
 
@@ -454,7 +454,14 @@ static int first(long outside)
         lx_exit(branch(0));
     CHECK(three > two && sc4(LX_wait4, three, &status, 0, 0) == three && status == 3 << 8);
     CHECK(sc4(LX_wait4, -1, &status, NOHANG, 0) == 0); /* the leaf and the orphan */
-    return 0;                                          /* and they end with it */
+    /* A signal to every process there is stays inside, ends those of a namespace further in, and spares the sender. */
+    long in = start(NEWPID, leaf, 0);
+    CHECK(in > three && sc2(LX_kill, -1, 9) == 0);
+    for (int i = 0; i < 3; i++)
+        CHECK(sc4(LX_wait4, -1, &status, 0, 0) > 0 && status == 9);
+    CHECK(sc4(LX_wait4, -1, &status, 0, 0) == -E_CHILD && sc2(LX_kill, -1, 0) == -E_SRCH);
+    start(0, leaf, 1);
+    return 0; /* and what is there ends with it */
 }
 
 static void processes(void)
