@@ -1,0 +1,6 @@
+[package]
+name = "cosmo_wire"
+version = "0.1.0"
+kind = "library"
+ceesafec = ">=0.95.132"
+out-of-memory = "panic" # an allocation that fails stops the program; `?` still passes it on

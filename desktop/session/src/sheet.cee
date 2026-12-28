@@ -1,0 +1,293 @@
+// sheet.cee - Runs the shell's views (shell.cee): gives them the pointer and the keys, has them drawn, and hands the
+// picture to paint.cee. The title bars and the pointer's pictures are drawn here too, on a small board of their own.
+
+import ceeui;
+import cosmo_keys;
+import cosmo_look;
+
+/// The side of a pointer's picture.
+const ARROW: i32 = 28;
+
+struct Shell<region r> {
+    state: ShellState;
+    sheet: Board<r>;
+    strip: Board<r>;
+    hand: Feed;  // what the sheet hears
+    still: Feed; // what the strip does: nothing
+    asks: Vector<Ask>;
+    stale: bool;
+    held: bool; // a button went down here
+    due: u64;   // when the next picture is due though nothing happens
+    x: i32;
+    y: i32;
+    dock: Rect;
+    menu: Rect;
+    arrows: Vector<Arrow>;
+    shapes: Vector<u32>;
+    width: i32;
+    height: i32;
+
+    fn over(state: ShellState, sheet: Board<r>, strip: Board<r>, width: i32, height: i32) -> Shell<r> {
+        var s = Shell {
+            state: state,
+            sheet: sheet,
+            strip: strip,
+            hand: Feed.create(),
+            still: Feed.create(),
+            asks: Vector<Ask>.create(),
+            stale: true,
+            held: false,
+            due: 0,
+            x: 0,
+            y: 0,
+            dock: noRect(),
+            menu: noRect(),
+            arrows: Vector<Arrow>.create(),
+            shapes: Vector<u32>.create(),
+            width: width,
+            height: height,
+        };
+        s.hand.resize(width, height);
+        let _ = s.sheet.resize(width, height);
+        return s;
+    }
+
+    fn resize(borrow mut this, width: i32, height: i32) -> bool {
+        if (!this.sheet.resize(width, height)) {
+            return false;
+        }
+        this.width = width;
+        this.height = height;
+        this.hand.resize(width, height);
+        this.stale = true;
+        return true;
+    }
+
+    // ---- The pointer and the keys ----
+
+    /// Whether the pointer at a place is the shell's: on a bar, on the dock, or anywhere while a menu is open.
+    fn covers(borrow this, x: i32, y: i32) -> bool => this.held || this.state.menu != Menu.None ||
+        (!this.state.quiet && (y < MENU || this.dock.has(x, y)));
+
+    fn point(borrow mut this, x: i32, y: i32, here: bool) {
+        if (here || this.covers(this.x, this.y)) {
+            this.stale = true; // it came, moves or leaves
+        }
+        this.x = x;
+        this.y = y;
+        if (here) {
+            this.hand.moveTo(round<f32>(x), round<f32>(y));
+        } else {
+            this.hand.moveTo(-1.0, -1.0);
+        }
+    }
+
+    fn button(borrow mut this, number: u32, down: bool) {
+        this.stale = true;
+        if (down && this.state.menu != Menu.None && this.y >= MENU && !this.menu.has(this.x, this.y)) {
+            this.open(Menu.None);
+            return;
+        }
+        this.held = down;
+        this.hand.button(number != BUTTON_LEFT, down);
+    }
+
+    fn wheel(borrow mut this, notches: i32) {
+        this.stale = true;
+        this.hand.wheel(0.0, -40.0 * round<f32>(notches));
+    }
+
+    fn open(borrow mut this, menu: Menu) {
+        this.stale = true;
+        this.state.menu = menu;
+        if (menu == Menu.Launcher) {
+            this.state.query.clear();
+            this.sheet.ui.setFocus(hashId("query"));
+        }
+    }
+
+    /// A key while a menu is open. True: it was for the menu.
+    fn key(borrow mut this, number: u32, held: u32, layout: usize) -> bool {
+        if (this.state.menu == Menu.None) {
+            return false;
+        }
+        this.stale = true;
+        if (number == 1) {
+            this.open(Menu.None);
+            return true;
+        }
+        if (this.state.menu == Menu.Launcher) {
+            if (number == 28) {
+                for (i in 0..this.state.apps.length) {
+                    if (this.state.found(i)) {
+                        this.asks.push(Ask.Run(i));
+                        break;
+                    }
+                }
+                this.open(Menu.None);
+                return true;
+            }
+            let character = Layout.of(layout).typed(number, held);
+            this.hand.key(number, character, (held & (CONTROL | ALT)) == 0, held, true, false);
+        }
+        return modifierOf(number) == 0;
+    }
+
+    // ---- What it shows ----
+
+    fn told(borrow mut this, windows: Vector<Shown>, quiet: bool, layout: usize) {
+        var same = windows.length == this.state.windows.length && quiet == this.state.quiet && layout == this.state.layout;
+        for (i in 0..windows.length) {
+            if (!same) {
+                break;
+            }
+            let a = borrow windows[i];
+            let b = borrow this.state.windows[i];
+            same = a.window == b.window && a.hidden == b.hidden && a.front == b.front && a.title.view() == b.title.view() &&
+                a.app.view() == b.app.view();
+        }
+        if (!same) {
+            this.state.windows = windows;
+            this.state.quiet = quiet;
+            this.state.layout = layout;
+            this.stale = true;
+        }
+    }
+
+    /// Draws the sheet where it changed, into `paint`, and collects what was chosen.
+    fn draw(borrow mut this, paint: borrow mut Paint) {
+        let now = Timer.now();
+        if (!this.stale && now < this.due) {
+            return;
+        }
+        this.stale = false;
+        this.sheet.ui.setDarkMode(this.state.dark);
+        var parts = Vector<Part>.create();
+        let out = Outbox<Ask>.create();
+        let state = borrow mut this.state;
+        let wait = this.sheet.frame(mut this.hand, 0x00000000, mut parts, 60000, (ui) => shellView(mut ui, mut state, borrow out));
+        this.due = now + wait as u64;
+        while (out.take() is Some(a)) {
+            this.asks.push(a);
+        }
+        let all = Rect.of(0, 0, this.width, this.height);
+        for (p in parts.view()) {
+            let r = Rect.of(p.x, p.y, p.w, p.h).with(all);
+            if (!r.isEmpty()) {
+                this.sheet.copy(Part { x: r.x, y: r.y, w: r.w, h: r.h }, mut paint.sheet.viewMut(), truncate<usize>(this.width));
+                paint.news.add(r);
+            }
+        }
+        this.dock = this.boxOf("dock", !this.state.quiet);
+        this.menu = this.boxOf("menu", this.state.menu != Menu.None);
+        var panes = Vector<Pane>.create();
+        if (!this.state.quiet) {
+            panes.push(Pane { at: Rect.of(0, 0, this.width, MENU), round: 0 });
+            panes.push(Pane { at: this.dock, round: 20 });
+        }
+        if (!this.menu.isEmpty()) {
+            panes.push(Pane { at: this.menu, round: if (this.state.menu == Menu.Launcher || this.state.menu == Menu.About) 16 else 11 });
+        }
+        paint.setGlass(borrow panes);
+    }
+
+    fn boxOf(borrow this, name: StringView, there: bool) -> Rect {
+        if (!there) {
+            return noRect();
+        }
+        let b = this.sheet.boxOf(name) ?? { return noRect(); };
+        return Rect.of(b.x, b.y, b.w, b.h);
+    }
+
+    /// Draws the wallpaper, over the whole screen, into `into`.
+    fn wall(borrow mut this, into: borrow mut Vector<u32>) {
+        var parts = Vector<Part>.create();
+        let w = round<f32>(this.width);
+        let h = round<f32>(this.height);
+        let _ = this.sheet.frame(mut this.still, 0x0B2A4AFF, mut parts, 0, (ui) => wallpaper(mut ui, w, h));
+        this.sheet.copy(Part { x: 0, y: 0, w: this.width, h: this.height }, mut into.viewMut(), truncate<usize>(this.width));
+        this.sheet.redraw();
+    }
+
+    /// Draws a title bar into `into`, no wider than the screen: a window may say that it is, and has no more of a bar.
+    fn bar(borrow mut this, title: StringView, width: i32, front: bool, lit: bool, into: borrow mut Vector<u32>) {
+        let t = Theme.of(this.state.dark, this.state.accent);
+        let w = width.min(this.width);
+        var parts = Vector<Part>.create();
+        this.still.resize(w, BAR);
+        let _ = this.strip.resize(w, BAR);
+        let _ = this.strip.frame(mut this.still, 0x00000000, mut parts, 0, (ui) => titleBar(mut ui, t, title, round<f32>(w), front, lit));
+        into.clear();
+        into.resize(truncate<usize>(w) * truncate<usize>(BAR), 0);
+        this.strip.copy(Part { x: 0, y: 0, w: w, h: BAR }, mut into.viewMut(), truncate<usize>(w));
+    }
+
+    /// The place in `arrows` of the picture for a shape, as wp_cursor_shape_device_v1 numbers them, drawn the first time.
+    fn arrow(borrow mut this, shape: u32) -> usize {
+        for (i in 0..this.shapes.length) {
+            if (this.shapes[i] == shape) {
+                return i;
+            }
+        }
+        var parts = Vector<Part>.create();
+        this.still.resize(ARROW, ARROW);
+        let _ = this.strip.resize(ARROW, ARROW);
+        let _ = this.strip.frame(mut this.still, 0x00000000, mut parts, 0, (ui) => pointerView(mut ui, shape));
+        var dots = Vector<u32>.create();
+        dots.resize(truncate<usize>(ARROW * ARROW), 0);
+        this.strip.copy(Part { x: 0, y: 0, w: ARROW, h: ARROW }, mut dots.viewMut(), truncate<usize>(ARROW));
+        let middle = shape == 9 || shape == 10 || shape == 8 || shape == 13 || (shape >= 18 && shape <= 32);
+        this.shapes.push(shape);
+        this.arrows.push(Arrow {
+            dots: dots, w: ARROW, h: ARROW, hx: if (middle) 14 else if (shape == 4) 10 else 5, hy: if (middle) 14 else 3,
+        });
+        return this.arrows.length - 1;
+    }
+}
+
+fn noRect() -> Rect => Rect.none();
+
+@builder fn wallpaper(ui: borrow mut Ui, w: f32, h: f32) {
+    ZStack {
+        LinearGradient(0x0B2A4AFF, 0xF7B88CFF, GradientDir.ToBottom).via(0x2F8796FF).frame(w, h);
+        Path("M0 640 C220 540 420 700 700 610 S1180 520 1440 620 L1440 900 L0 900 Z").viewBox(1440.0, 900.0).fill(0x14506E66).frame(w, h);
+        Path("M0 740 C300 640 560 800 860 700 S1260 660 1440 730 L1440 900 L0 900 Z").viewBox(1440.0, 900.0).fill(0x0D3B5699).frame(w, h);
+        Path("M0 820 C260 760 620 870 900 800 S1300 780 1440 830 L1440 900 L0 900 Z").viewBox(1440.0, 900.0).fill(0x082A41CC).frame(w, h);
+    }.frame(w, h);
+}
+
+/// The pointer's shapes: dark, with a light edge, so that they show on anything.
+@builder fn pointerView(ui: borrow mut Ui, shape: u32) {
+    let d = match (shape) {
+        4 => "M8 13 V5.2 A1.7 1.7 0 0 1 11.4 5.2 V11 L18.6 12.6 A2.4 2.4 0 0 1 20.5 15.3 L19.6 20 A4 4 0 0 1 15.7 23 H12.6 A4 4 0 0 1 9.4 21.4 L5 15.6 A1.6 1.6 0 0 1 7.4 13.6 Z",
+        9 | 10 => "M10.5 4.5 H12.8 L14 5.3 L15.2 4.5 H17.5 V6 H15.6 L14.8 6.6 V21.4 L15.6 22 H17.5 V23.5 H15.2 L14 22.7 L12.8 23.5 H10.5 V22 H12.4 L13.2 21.4 V6.6 L12.4 6 H10.5 Z",
+        18 | 25 | 26 => "M3.5 14 L8.5 9 V12.6 H19.5 V9 L24.5 14 L19.5 19 V15.4 H8.5 V19 Z",
+        19 | 22 | 27 => "M14 3.5 L19 8.5 H15.4 V19.5 H19 L14 24.5 L9 19.5 H12.6 V8.5 H9 Z",
+        20 | 24 | 28 => "M21.5 6.5 V13.5 L19 11 L11 19 L13.5 21.5 H6.5 V14.5 L9 17 L17 9 L14.5 6.5 Z",
+        21 | 23 | 29 => "M6.5 6.5 V13.5 L9 11 L17 19 L14.5 21.5 H21.5 V14.5 L19 17 L11 9 L13.5 6.5 Z",
+        8 => "M13.2 4 H14.8 V13.2 H24 V14.8 H14.8 V24 H13.2 V14.8 H4 V13.2 H13.2 Z",
+        13 | 32 | 16 | 17 => "M14 3 L18 7 H15 V13 H21 V10 L25 14 L21 18 V15 H15 V21 H18 L14 25 L10 21 H13 V15 H7 V18 L3 14 L7 10 V13 H13 V7 H10 Z",
+        _ => "M5 3 L5 20.5 L9.4 16.6 L12.3 23.4 L15.4 22.1 L12.5 15.4 L18.4 15.2 Z",
+    };
+    ZStack {
+        Path(d).viewBox(28.0, 28.0).fill(0x10181FFF).stroke(0xFFFFFFFF, 1.4).frame(28.0, 28.0);
+    }.frame(28.0, 28.0);
+}
+
+const DAYS: [StringView; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const MONTHS: [StringView; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// "Mon 28 Dec  10:24".
+fn clockText(now: OffsetDateTime) -> String {
+    let date = now.date();
+    let time = now.time();
+    // 1970-01-01 was a Thursday.
+    let day = DAYS[truncate<usize>((date.daysSinceEpoch() + 3).max(0) % 7)];
+    let month = MONTHS[(date.month() - 1) as usize];
+    let number = date.day();
+    let hour = time.hour();
+    let minute = time.minute();
+    var text = String.create();
+    let _ = text.format($"{day} {number} {month}  {hour:02}:{minute:02}");
+    return text;
+}

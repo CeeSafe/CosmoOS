@@ -5647,6 +5647,11 @@ See the [history index](README.md).
   - `make test-display`, check h; `tests/host/test_screen.c`; `screentest`.
   - Backlog DRV-16, its first part, and DRV-37 narrowed. Report:
     `docs/audit/2026-12-28-screen-any-report.md`.
+- **A desktop** (2026-12-28, `desktop`):
+  - `desktop/`, the package `desktop`: `cosmo-desktop`, a Wayland server in CeeSafe that draws
+    a menu bar, a dock and windows with CeeUI, by the processor; a Terminal.
+  - `make test-desktop` (in CosmoOS, by what the screen shows), `make test-desktop-host`.
+  - Backlog DRV-16 narrowed. Report: `docs/audit/2026-12-28-desktop-report.md`.
 - **A seek in `/dev/null`** (2026-12-26, `null-seek`):
   - `lseek` on `/dev/null`, `/dev/zero`, `/dev/full` and the random devices answers 0, as on
     Linux, where it refused: `chrdev_ops.rewinds`.

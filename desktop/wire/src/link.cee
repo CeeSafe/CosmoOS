@@ -1,0 +1,375 @@
+// link.cee - A Wayland connection's bytes, for either end: a UNIX stream socket whose messages may carry files.
+//
+// A message is the object it is for (u32), then its size and its number (size << 16 | number, u32), then its arguments,
+// each a whole number of 32-bit words in the machine's byte order. A file goes beside the bytes, as SCM_RIGHTS, and the
+// argument that stands for it takes no word: the files come in their order, and a message takes as many as it names.
+//
+// Nothing here waits: a socket that has no more to read, or no more room, is left for the next turn of the program's
+// loop. What the other end sends is untrusted: every length is checked, and a connection that breaks the rules is
+// `broken` and says nothing more.
+
+/// The most of a message, and of its text.
+public const MESSAGE_MOST: usize = 4096;
+/// The files that one read may bring (the kernel's SCM_MAX_FD is 253; libwayland sends 28 at a time).
+const FILES_MOST: usize = 28;
+/// What may wait for a program that does not read, before it is let go.
+const WAITING_MOST: usize = 4 * 1024 * 1024;
+/// Files that may wait with it.
+const FILES_WAITING_MOST: usize = 256;
+/// Files that came and that no message has named: more than any message has.
+const UNNAMED_MOST: usize = 64;
+
+@header("sys/syscall.h", "sys/socket.h", "unistd.h", "errno.h", "fcntl.h", "string.h")
+extern "C" {
+    fn syscall(number: i64, ...) -> i64;
+    fn __errno_location() -> *mut i32;
+    @cname("close")
+    fn closeFile(fd: i32) -> i32;
+    @cvalue("SYS_sendmsg")
+    const SYS_SENDMSG: i64;
+    @cvalue("SYS_recvmsg")
+    const SYS_RECVMSG: i64;
+    @cvalue("MSG_DONTWAIT | MSG_NOSIGNAL")
+    const SEND_FLAGS: i32;
+    @cvalue("MSG_DONTWAIT | MSG_CMSG_CLOEXEC")
+    const RECEIVE_FLAGS: i32;
+    @cvalue("SOL_SOCKET")
+    const SOL_SOCKET: i32;
+    @cvalue("SCM_RIGHTS")
+    const SCM_RIGHTS: i32;
+    @cvalue("EAGAIN")
+    const EAGAIN: i32;
+    @cvalue("EINTR")
+    const EINTR: i32;
+}
+
+/// Safety: the C library's place for this thread's errno.
+fn errno() -> i32 => unsafe { __errno_location().read() };
+
+/// The kernel's struct iovec and struct user_msghdr on a 64-bit machine, which the system calls take: the C libraries'
+/// own differ in their padding.
+@repr(C)
+struct Piece {
+    base: *mut void;
+    length: usize;
+}
+
+@repr(C)
+struct Header {
+    name: *void;
+    nameLength: u32;
+    pad: u32;
+    pieces: *mut Piece;
+    count: usize;
+    control: *mut void;
+    controlLength: usize;
+    flags: i32;
+    pad2: u32;
+}
+
+/// A file of this process's, closed when it goes.
+public struct OwnedFile {
+    public fd: i32;
+
+    public fn of(fd: i32) -> OwnedFile => OwnedFile { fd: fd };
+
+    /// The number, which is the caller's to close from here on.
+    public fn release(this) -> i32 {
+        var own = this;
+        let fd = own.fd;
+        own.fd = -1;
+        return fd;
+    }
+
+    /// Safety: close of a number this value owns.
+    drop {
+        if (this.fd >= 0) {
+            unsafe { let _ = closeFile(this.fd); }
+        }
+    }
+}
+
+/// A message that has come: its arguments are read in their order.
+public struct Message {
+    public object: u32;
+    public number: u16;
+    /// Where its arguments are in the link's bytes.
+    start: usize;
+    end: usize;
+}
+
+/// Reads a message's arguments. One that is not there makes every later one 0 and `bad` true.
+public struct Arguments<region r> {
+    data: Slice<r, u8>;
+    at: usize;
+    public bad: bool;
+
+    public fn over(data: Slice<r, u8>) -> Arguments<r> => Arguments { data: data, at: 0, bad: false };
+
+    public fn uint(borrow mut this) -> u32 {
+        if (this.bad || this.at + 4 > this.data.length) {
+            this.bad = true;
+            return 0;
+        }
+        let v = this.data.readLE<u32>(this.at);
+        this.at += 4;
+        return v;
+    }
+
+    public fn int(borrow mut this) -> i32 => truncate<i32>(this.uint());
+
+    /// A number with eight bits after the point.
+    public fn fixed(borrow mut this) -> f32 => round<f32>(this.int()) / 256.0;
+
+    /// A text, or an array's bytes with `text` false. A text's length counts the zero that ends it, and 0 is no text.
+    fn bytes(borrow mut this, text: bool) -> Slice<r, u8> {
+        let n = this.uint() as usize;
+        let room = (n + 3) & ~3usize;
+        if (this.bad || room < n || this.at + room > this.data.length || (text && n > 0 && this.data[this.at + n - 1] != 0)) {
+            this.bad = true;
+            return this.data[0..0];
+        }
+        let from = this.at;
+        this.at += room;
+        return this.data[from..from + (if (text && n > 0) n - 1 else n)];
+    }
+
+    /// A text; empty when it is not UTF-8, which the protocol says it is.
+    public fn text(borrow mut this) -> StringView<r> => StringView.fromUtf8(this.bytes(true)) ?? "";
+
+    public fn array(borrow mut this) -> Slice<r, u8> => this.bytes(false);
+}
+
+/// One end of a connection.
+public struct Link {
+    file: OwnedFile;
+    came: Vector<u8>;       // read and not yet taken
+    taken: usize;           // of `came`, by messages
+    files: Vector<OwnedFile>; // that came and that no message has taken, in order
+    going: Vector<u8>;      // written and not yet sent
+    sent: usize;            // of `going`
+    goingFiles: Vector<OwnedFile>;
+    marks: Vector<usize>;   // for each of goingFiles, the place in `going` before which it must be sent
+    begun: usize;           // where the message being written starts
+    public broken: bool;
+
+    public fn over(file: OwnedFile) -> Link => Link {
+        file: file, came: Vector<u8>.create(), taken: 0, files: Vector<OwnedFile>.create(), going: Vector<u8>.create(),
+        sent: 0, goingFiles: Vector<OwnedFile>.create(), marks: Vector<usize>.create(), begun: 0, broken: false,
+    };
+
+    public fn fd(borrow this) -> i32 => this.file.fd;
+
+    // ---- What comes ----
+
+    /// Reads what there is, up to a few messages' worth. False when the other end is gone.
+    /// Safety: the pieces and the control bytes are locals that outlive the call, and their lengths are theirs.
+    public fn receive(borrow mut this) -> bool {
+        if (this.taken > 0) {
+            let rest = this.came.length - this.taken;
+            this.came.viewMut().copyWithin(this.taken, 0, rest);
+            this.came.truncate(rest);
+            this.taken = 0;
+        }
+        var buffer = [0u8; 16384];
+        var control = [0u64; 32]; // aligned: a header of 16 bytes and FILES_MOST numbers
+        var piece = Piece { base: borrow mut buffer as *mut [u8; 16384] as *mut void, length: buffer.length };
+        var header = Header {
+            name: 0 as *void, nameLength: 0, pad: 0, pieces: borrow mut piece as *mut Piece, count: 1,
+            control: borrow mut control as *mut [u64; 32] as *mut void, controlLength: 16 + FILES_MOST * 4, flags: 0, pad2: 0,
+        };
+        let n = unsafe {
+            syscall(SYS_RECVMSG, this.fd() as i64, borrow mut header as *mut Header as *mut void, RECEIVE_FLAGS as i64)
+        };
+        if (n < 0) {
+            let why = errno();
+            return why == EAGAIN || why == EINTR;
+        }
+        // The files first: a message whose bytes are here has its files here.
+        var at: usize = 0;
+        while (at + 16 <= header.controlLength) {
+            let length = truncate<usize>(control[at / 8]);
+            let word = control[at / 8 + 1];
+            if (length < 16 || at + length > header.controlLength) {
+                break;
+            }
+            if (truncate<u32>(word) == truncate<u32>(SOL_SOCKET) && truncate<u32>(word >> 32) == truncate<u32>(SCM_RIGHTS)) {
+                for (i in 0..(length - 16) / 4) {
+                    let both = control[(at + 16 + i * 4) / 8];
+                    let fd = truncate<u32>(both >> (if ((at + 16 + i * 4) % 8 == 0) 0u64 else 32));
+                    this.files.push(OwnedFile.of(truncate<i32>(fd)));
+                }
+            }
+            at += (length + 7) & ~7usize;
+        }
+        if (n == 0 || this.files.length > UNNAMED_MOST) {
+            return false;
+        }
+        this.came.extend(buffer[0..truncate<usize>(n)]);
+        return true;
+    }
+
+    /// The next whole message, or null when none has come. One that cannot be is the end of the connection.
+    public fn next(borrow mut this) -> Message? {
+        let have = this.came.length - this.taken;
+        if (this.broken || have < 8) {
+            return null;
+        }
+        let object = this.came.view().readLE<u32>(this.taken);
+        let word = this.came.view().readLE<u32>(this.taken + 4);
+        let size = (word >> 16) as usize;
+        if (size < 8 || size % 4 != 0 || size > MESSAGE_MOST) {
+            this.broken = true;
+            return null;
+        }
+        if (have < size) {
+            return null;
+        }
+        let start = this.taken + 8;
+        this.taken += size;
+        return Some(Message { object: object, number: truncate<u16>(word), start: start, end: start + size - 8 });
+    }
+
+    /// The bytes of the arguments of the message that `next` gave last (Arguments.over).
+    public fn body(borrow this, m: Message) -> Slice<u8> => this.came.view()[m.start..m.end];
+
+    /// The file that the message in hand names, or null when none came with it.
+    public fn takeFile(borrow mut this) -> OwnedFile? => if (this.files.length == 0) null else Some(this.files.remove(0));
+
+    // ---- What goes ----
+
+    /// Begins message `number` for `object`; its arguments follow, and `end`.
+    public fn begin(borrow mut this, object: u32, number: u16) {
+        this.begun = this.going.length;
+        this.uint(object);
+        this.uint(number as u32);
+    }
+
+    public fn uint(borrow mut this, v: u32) {
+        for (i in 0..4u32) {
+            this.going.push(truncate<u8>(v >> (i * 8)));
+        }
+    }
+
+    public fn int(borrow mut this, v: i32) {
+        this.uint(truncate<u32>(v));
+    }
+
+    public fn fixed(borrow mut this, v: f32) {
+        this.int(saturatingTruncate<i32>((v * 256.0).round()));
+    }
+
+    public fn array(borrow mut this, v: Slice<u8>) {
+        this.uint(truncate<u32>(v.length));
+        this.going.extend(v);
+        this.pad();
+    }
+
+    /// A text, or as much of it as its message has room for, in whole characters.
+    public fn text(borrow mut this, v: StringView) {
+        let room = MESSAGE_MOST - (this.going.length - this.begun).min(MESSAGE_MOST - 8) - 8;
+        let all = v.bytes();
+        var n = all.length;
+        if (n > room) {
+            n = room;
+            while (n > 0 && (all[n] & 0xc0) == 0x80) {
+                n -= 1;
+            }
+        }
+        this.uint(truncate<u32>(n + 1));
+        this.going.extend(all[0..n]);
+        this.going.push(0);
+        this.pad();
+    }
+
+    fn pad(borrow mut this) {
+        while ((this.going.length - this.begun) % 4 != 0) {
+            this.going.push(0);
+        }
+    }
+
+    /// A file for the message being written, which keeps it until it has gone.
+    public fn sendFile(borrow mut this, file: OwnedFile) {
+        this.goingFiles.push(file);
+        this.marks.push(this.begun);
+    }
+
+    /// How many files wait to be sent.
+    public fn filesWaiting(borrow this) -> usize => this.goingFiles.length;
+
+    /// Ends the message. What waits for a program that does not read has its limit here, and not only when it is sent: one
+    /// request may ask for many answers. Over it the connection is broken, and nothing more is kept for it.
+    public fn end(borrow mut this) {
+        if (this.broken || this.going.length - this.sent > WAITING_MOST || this.goingFiles.length > FILES_WAITING_MOST) {
+            this.broken = true;
+            this.going.truncate(this.begun);
+            while (this.marks.length > 0 && this.marks[this.marks.length - 1] >= this.begun) {
+                let _ = this.marks.pop();
+                let _ = this.goingFiles.pop();
+            }
+            return;
+        }
+        let size = truncate<u32>(this.going.length - this.begun);
+        let word = this.going.view().readLE<u32>(this.begun + 4);
+        this.going.viewMut().writeLE(this.begun + 4, size << 16 | (word & 0xffff));
+    }
+
+    /// Whether something still waits to be sent.
+    public fn waits(borrow this) -> bool => this.sent < this.going.length;
+
+    /// Whether a whole message has come that `next` has not given yet, so that there is no need to wait for more.
+    public fn holds(borrow this) -> bool {
+        let have = this.came.length - this.taken;
+        return !this.broken && have >= 8 && have >= (this.came.view().readLE<u32>(this.taken + 4) >> 16) as usize;
+    }
+
+    /// Sends what the socket takes. False when the other end is gone, or has not read for too long.
+    /// Safety: as receive.
+    public fn flush(borrow mut this) -> bool {
+        while (this.sent < this.going.length) {
+            var control = [0u64; 32];
+            // A file goes with the first byte of its message, or before it: never with a later one.
+            var count: usize = 0;
+            var until = this.going.length;
+            while (count < this.marks.length && count < FILES_MOST && this.marks[count] <= this.sent) {
+                count += 1;
+            }
+            if (count == 0 && this.marks.length > 0) {
+                until = this.marks[0];
+            } else if (count < this.marks.length) {
+                until = if (this.marks[count] > this.sent) this.marks[count] else this.sent + 1;
+            }
+            for (i in 0..count) {
+                let fd = truncate<u32>(this.goingFiles[i].fd) as u64;
+                control[2 + i / 2] |= if (i % 2 == 0) fd else fd << 32;
+            }
+            control[0] = (16 + count * 4) as u64;
+            control[1] = truncate<u32>(SOL_SOCKET) as u64 | (truncate<u32>(SCM_RIGHTS) as u64 << 32);
+            let bytes = this.going.view()[this.sent..until];
+            var piece = Piece { base: bytes.ptr as *mut void, length: bytes.length };
+            var header = Header {
+                name: 0 as *void, nameLength: 0, pad: 0, pieces: borrow mut piece as *mut Piece, count: 1,
+                control: if (count > 0) borrow mut control as *mut [u64; 32] as *mut void else 0 as *mut void,
+                controlLength: if (count > 0) (16 + count * 4 + 7) & ~7usize else 0, flags: 0, pad2: 0,
+            };
+            let n = unsafe {
+                syscall(SYS_SENDMSG, this.fd() as i64, borrow mut header as *mut Header as *mut void, SEND_FLAGS as i64)
+            };
+            if (n < 0) {
+                let why = errno();
+                if (why == EINTR) {
+                    continue;
+                }
+                return why == EAGAIN && this.going.length - this.sent <= WAITING_MOST;
+            }
+            this.sent += truncate<usize>(n);
+            for (_ in 0..count) {
+                let _ = this.goingFiles.remove(0); // closed here: the other end has its own
+                let _ = this.marks.remove(0);
+            }
+        }
+        this.going.clear();
+        this.sent = 0;
+        return true;
+    }
+}

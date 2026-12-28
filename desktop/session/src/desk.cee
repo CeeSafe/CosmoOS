@@ -1,0 +1,1911 @@
+// desk.cee - The desk: its windows in their order, what is under the pointer, who has the keys, and what is shown.
+//
+// Everything here is in the desktop's units, one of which is one dot of the screen. Nothing here draws: what changed is
+// said to `damage`, and paint.cee draws it.
+
+import cosmo_wire;
+import cosmo_keys;
+
+/// The farthest that anything is from anything, and the most a side of it measures.
+const SIDE_MOST: i32 = 16384;
+/// The height of a title bar and of the menu bar, and how round a window's corners are.
+const BAR: i32 = 38;
+const MENU: i32 = 30;
+const ROUND: i32 = 12;
+/// How far outside a window its shadow reaches, and how far outside its edge a hand can take it.
+const SHADOW: i32 = 44;
+const EDGE: i32 = 6;
+/// The most that the desktop keeps of one program's pictures, in screens full.
+const SCREENS_MOST: usize = 32;
+
+/// How many popups lie one on the other at most, and how deep a surface's children go.
+const DEEP: usize = 32;
+
+/// Buttons, as Linux numbers them.
+const BUTTON_LEFT: u32 = 0x110;
+
+/// What the hand on the pointer is doing.
+enum Hand {
+    Free,
+    /// A button is held on a surface, which hears of the pointer wherever it goes.
+    On(Handle<Surface>),
+    /// A window is being moved: where the pointer is in it.
+    Moves(Handle<Window>, i32, i32),
+    /// A window is being resized: its size and the pointer's place when that began.
+    Pulls(Handle<Window>, Size, i32, i32),
+    /// A button of a title bar is held.
+    Presses(Handle<Window>, Knob),
+}
+
+/// The buttons of a title bar.
+@derive(Equal)
+enum Knob {
+    None,
+    Close,
+    Minimize,
+    Maximize,
+}
+
+/// What is at a place.
+enum Spot {
+    Nothing,
+    Surface(Handle<Surface>, i32, i32), // and the place in it
+    Bar(Handle<Window>, Knob),
+    Edge(Handle<Window>, Pull),
+}
+
+/// The pointer's picture.
+enum Cursor {
+    Shape(u32), // as wp_cursor_shape_device_v1 numbers them
+    Picture(Handle<Surface>, i32, i32),
+    Hidden,
+}
+
+const SHAPE_DEFAULT: u32 = 1;
+
+struct Desk {
+    clients: SlotMap<Client>;
+    surfaces: SlotMap<Surface>;
+    windows: SlotMap<Window>;
+    popups: SlotMap<Popup>;
+    pools: SlotMap<Shared>;
+    buffers: SlotMap<Buffer>;
+    regions: SlotMap<Region>;
+    positioners: SlotMap<Positioner>;
+    sources: SlotMap<Source>;
+
+    everyone: Vector<Handle<Client>>;
+    order: Vector<Handle<Window>>; // from the lowest up
+    open: Vector<Handle<Popup>>;   // likewise
+    drawn: Vector<Handle<Surface>>; // whose callbacks wait for the next picture
+
+    width: i32;
+    height: i32;
+    foot: i32; // the room that the dock takes from a maximized window
+    damage: Damage;
+
+    x: i32;
+    y: i32;
+    hand: Hand;
+    held: u32; // how many buttons are
+    over: Handle<Surface>?; // the surface that has the pointer
+    overAt: Size;           // and where on it, as it was last told
+    cursor: Cursor;
+    covered: bool;          // the pointer is on the shell's, not on what is under it
+    lit: Handle<Window>?;   // the window whose title bar the pointer is on
+
+    focus: Handle<Window>?;
+    keys: Handle<Surface>?; // the surface that has the keys
+    down: Vector<u32>;
+    eaten: Vector<u32>; // those of them that went down for the desktop itself, of which no program hears
+    modifiers: u32;
+    locks: u32;
+    layout: usize;
+    repeatAfter: u32;  // thousandths of a second until a held key repeats
+    repeatEvery: u32;  // and between two of it
+
+    copied: Handle<Source>?;
+    serial: u32;
+    born: u64;
+    placed: i32; // how many windows have been, so that they do not lie on each other
+    tapAt: u32;  // when the last title bar was pressed, for a second press soon after
+    tapOn: Handle<Window>?;
+
+    fn create(width: i32, height: i32) -> Desk {
+        var d = Desk {
+            clients: SlotMap<Client>.create(),
+            surfaces: SlotMap<Surface>.create(),
+            windows: SlotMap<Window>.create(),
+            popups: SlotMap<Popup>.create(),
+            pools: SlotMap<Shared>.create(),
+            buffers: SlotMap<Buffer>.create(),
+            regions: SlotMap<Region>.create(),
+            positioners: SlotMap<Positioner>.create(),
+            sources: SlotMap<Source>.create(),
+            everyone: Vector<Handle<Client>>.create(),
+            order: Vector<Handle<Window>>.create(),
+            open: Vector<Handle<Popup>>.create(),
+            drawn: Vector<Handle<Surface>>.create(),
+            width: width,
+            height: height,
+            foot: 0,
+            damage: Damage.create(),
+            x: width / 2,
+            y: height / 2,
+            hand: Hand.Free,
+            held: 0,
+            over: null,
+            overAt: Size { w: 0, h: 0 },
+            cursor: Cursor.Shape(SHAPE_DEFAULT),
+            covered: false,
+            lit: null,
+            focus: null,
+            keys: null,
+            down: Vector<u32>.create(),
+            eaten: Vector<u32>.create(),
+            modifiers: 0,
+            locks: 0,
+            layout: 0,
+            repeatAfter: 400,
+            repeatEvery: 33,
+            copied: null,
+            serial: 0,
+            born: Timer.now(),
+            placed: 0,
+            tapAt: 0,
+            tapOn: null,
+        };
+        d.damage.add(d.screen());
+        return d;
+    }
+
+    /// The time that events carry: thousandths of a second since the desk was made.
+    fn now(borrow this) -> u32 => truncate<u32>(Timer.now() - this.born);
+
+    fn screen(borrow this) -> Rect => Rect.of(0, 0, this.width, this.height);
+
+    fn next(borrow mut this) -> u32 {
+        this.serial = this.serial.wrappingAdd(1);
+        return this.serial;
+    }
+
+    /// The part of the screen that a maximized window fills.
+    fn room(borrow this) -> Rect => Rect.of(0, MENU, this.width, this.height - MENU - this.foot);
+
+    // ---- Clients ----
+
+    fn welcome(borrow mut this, file: OwnedFile) {
+        if (this.everyone.length >= CLIENTS_MOST) {
+            return; // it closes
+        }
+        let none = Object { thing: Thing.None, version: 0 };
+        var objects = Vector<Object>.create();
+        objects.push(none);
+        objects.push(Object { thing: Thing.Display, version: 1 });
+        let c = this.clients.insert(Client {
+            link: Link.over(file), objects: objects, made: Vector<Object>.create(), gone: false, dots: 0, surfaces: 0, windows: 0,
+            regions: 0, sources: 0, files: 0,
+        });
+        this.everyone.push(c);
+    }
+
+    /// Lets go those clients that have left or were told to, and everything of theirs.
+    fn sweep(borrow mut this) {
+        var i: usize = 0;
+        while (i < this.everyone.length) {
+            let c = this.everyone[i];
+            if (this.clients.get(c) is Some(one) && !one.gone) {
+                i += 1;
+                continue;
+            }
+            let _ = this.everyone.remove(i);
+            this.bury(c);
+        }
+    }
+
+    fn bury(borrow mut this, c: Handle<Client>) {
+        let client = this.clients.remove(c) ?? { return; };
+        for (o in client.objects.view()) {
+            match (o.thing) {
+                Thing.Popup(p) => { this.dropPopup(p); }
+                Thing.Toplevel(w) => { this.dropWindow(w); }
+                _ => {}
+            }
+        }
+        for (o in client.objects.view()) {
+            match (o.thing) {
+                Thing.Surface(s) => { this.dropSurface(s); }
+                Thing.Pool(p) => { this.leavePool(p); }
+                Thing.Buffer(b) => { this.dropBuffer(b); }
+                Thing.Region(r) => { let _ = this.regions.remove(r); }
+                Thing.Positioner(p) => { let _ = this.positioners.remove(p); }
+                Thing.Source(s) => {
+                    let _ = this.sources.remove(s);
+                    if (this.copied == s) {
+                        this.copied = null;
+                        this.offerAll();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ---- Where things are ----
+
+    /// Where a surface's upper left corner is on the screen, or null where it is not on it.
+    fn placeOf(borrow this, s: Handle<Surface>) -> Size? {
+        var at = s;
+        var x: i32 = 0;
+        var y: i32 = 0;
+        for (_ in 0..DEEP * 2 + 1) { // popups on popups, and the children of one: a client may have made a ring of them
+            let one = this.surfaces.get(at) ?? { return null; };
+            match (one.role) {
+                Role.Child(p) => {
+                    x += one.x;
+                    y += one.y;
+                    at = p;
+                }
+                Role.Window(w) => {
+                    let window = this.windows.get(w) ?? { return null; };
+                    if (!window.shown || window.minimized) {
+                        return null;
+                    }
+                    return Size { w: x + window.x - one.geometry.x, h: y + window.y + barOf(window) - one.geometry.y };
+                }
+                Role.Popup(p) => {
+                    let popup = this.popups.get(p) ?? { return null; };
+                    let parent = this.surfaces.get(popup.parent) ?? { return null; };
+                    x += parent.geometry.x + popup.at.x - one.geometry.x;
+                    y += parent.geometry.y + popup.at.y - one.geometry.y;
+                    at = popup.parent;
+                }
+                _ => { return null; }
+            }
+        }
+        return null;
+    }
+
+    /// A window with its title bar, without its shadow.
+    fn frameOf(borrow this, w: Handle<Window>) -> Rect {
+        let window = this.windows.get(w) ?? { return Rect.none(); };
+        let size = this.sizeOf(window.surface);
+        return Rect.of(window.x, window.y, size.w, size.h + barOf(window));
+    }
+
+    /// The size of a surface's window: its geometry, or all of it.
+    fn sizeOf(borrow this, s: Handle<Surface>) -> Size {
+        let one = this.surfaces.get(s) ?? { return Size { w: 0, h: 0 }; };
+        return if (one.geometry.isEmpty()) Size { w: one.w, h: one.h } else Size { w: one.geometry.w, h: one.geometry.h };
+    }
+
+    /// A surface with all that is on it must be drawn again.
+    fn stain(borrow mut this, s: Handle<Surface>) {
+        let at = this.placeOf(s) ?? { return; };
+        this.stainAt(s, at.w, at.h, 0);
+    }
+
+    fn stainAt(borrow mut this, s: Handle<Surface>, x: i32, y: i32, deep: u32) {
+        let one = this.surfaces.get(s) ?? { return; };
+        this.damage.add(Rect.of(x, y, one.w, one.h).with(this.screen()));
+        if (deep > truncate<u32>(DEEP)) {
+            return;
+        }
+        for (i in 0..one.children.length) {
+            let kid = (this.surfaces.get(s) ?? { return; }).children[i];
+            let k = this.surfaces.get(kid) ?? { continue; };
+            this.stainAt(kid, x + k.x, y + k.y, deep + 1);
+        }
+    }
+
+    fn stainWindow(borrow mut this, w: Handle<Window>) {
+        let window = this.windows.get(w) ?? { return; };
+        if (window.shown && !window.minimized) {
+            let s = window.surface;
+            this.damage.add(this.frameOf(w).grown(SHADOW).with(this.screen()));
+            this.stain(s);
+        }
+    }
+
+    /// What is at a place of the screen.
+    fn spotAt(borrow this, x: i32, y: i32) -> Spot {
+        for (i in 0..this.open.length) {
+            let popup = this.popups.get(this.open[this.open.length - 1 - i]) ?? { continue; };
+            if (popup.shown && this.placeOf(popup.surface) is Some(at)) {
+                let found = this.within(popup.surface, x - at.w, y - at.h, 0);
+                if (!(found is Spot.Nothing)) {
+                    return found;
+                }
+            }
+        }
+        for (i in 0..this.order.length) {
+            let w = this.order[this.order.length - 1 - i];
+            let window = this.windows.get(w) ?? { continue; };
+            if (!window.shown || window.minimized) {
+                continue;
+            }
+            let frame = this.frameOf(w);
+            if (window.framed && !window.full && frame.has(x, y) && y < window.y + BAR) {
+                return Spot.Bar(w, knobAt(x - frame.x, y - frame.y));
+            }
+            if (this.placeOf(window.surface) is Some(at)) {
+                let found = this.within(window.surface, x - at.w, y - at.h, 0);
+                if (!(found is Spot.Nothing)) {
+                    return found;
+                }
+            }
+            if (window.framed && !window.full && !window.maximized && frame.grown(EDGE).has(x, y)) {
+                // A corner is a hand wide along both of its edges.
+                return Spot.Edge(w, Pull {
+                    left: x < frame.x + 12, top: y < frame.y + 12, right: x >= frame.right() - 12, bottom: y >= frame.bottom() - 12,
+                });
+            }
+        }
+        return Spot.Nothing;
+    }
+
+    /// The surface at a place in `s`: one of its children, or itself.
+    fn within(borrow this, s: Handle<Surface>, x: i32, y: i32, deep: u32) -> Spot {
+        let one = this.surfaces.get(s) ?? { return Spot.Nothing; };
+        if (deep > truncate<u32>(DEEP) || one.w == 0) {
+            return Spot.Nothing;
+        }
+        for (i in 0..one.children.length + 1) {
+            // From the top down: the children above, then the surface itself, then those below it.
+            let at = one.children.length - i;
+            if (at == one.under) {
+                var takes = Rect.of(0, 0, one.w, one.h).has(x, y);
+                if (borrow one.input is Some(parts)) {
+                    let inside = takes;
+                    takes = false;
+                    for (p in parts.view()) {
+                        takes = takes || (inside && p.has(x, y));
+                    }
+                }
+                if (takes) {
+                    return Spot.Surface(s, x, y);
+                }
+            }
+            if (at > 0) {
+                let kid = one.children[at - 1];
+                let k = this.surfaces.get(kid) ?? { continue; };
+                let found = this.within(kid, x - k.x, y - k.y, deep + 1);
+                if (!(found is Spot.Nothing)) {
+                    return found;
+                }
+            }
+        }
+        return Spot.Nothing;
+    }
+
+    // ---- Windows ----
+
+    fn newWindow(borrow mut this, c: Handle<Client>, id: u32, s: Handle<Surface>) -> Handle<Window> {
+        let w = this.windows.insert(Window {
+            client: c,
+            surface: s,
+            id: id,
+            title: String.from(""),
+            app: String.from(""),
+            x: 0,
+            y: 0,
+            framed: false,
+            shown: false,
+            placed: false,
+            maximized: false,
+            full: false,
+            minimized: false,
+            before: Rect.none(),
+            least: Size { w: 0, h: 0 },
+            most: Size { w: 0, h: 0 },
+            pull: Pull.none(),
+            asked: Size { w: 0, h: 0 },
+            parent: null,
+            bar: Vector<u32>.create(),
+            barFor: 0,
+        });
+        if (this.surfaces.getMut(s) is Some(one)) {
+            one.role = Role.Window(w);
+        }
+        this.order.push(w);
+        return w;
+    }
+
+    fn dropWindow(borrow mut this, w: Handle<Window>) {
+        this.hide(w);
+        if (this.windows.remove(w) is Some(window)) {
+            if (this.clients.getMut(window.client) is Some(client)) {
+                client.windows -= 1;
+            }
+            if (this.surfaces.getMut(window.surface) is Some(one)) {
+                one.role = if (one.xdg != 0) Role.Shell else Role.None;
+                one.acked = false;
+            }
+        }
+        for (i in 0..this.order.length) {
+            if (this.order[i] == w) {
+                let _ = this.order.remove(i);
+                break;
+            }
+        }
+    }
+
+    /// Takes a window off the screen, and gives the keys to the one below it.
+    fn hide(borrow mut this, w: Handle<Window>) {
+        this.stainWindow(w);
+        let window = this.windows.getMut(w) ?? { return; };
+        window.shown = false;
+        this.letGo(w);
+        if (this.focus == w) {
+            this.focusTop();
+        }
+        this.look();
+    }
+
+    /// The hand lets go of a window that is no longer there to hold.
+    fn letGo(borrow mut this, w: Handle<Window>) {
+        let had = match (this.hand) {
+            Hand.Moves(v, _, _) => v == w,
+            Hand.Pulls(v, _, _, _) => v == w,
+            Hand.Presses(v, _) => v == w,
+            _ => false,
+        };
+        if (had) {
+            this.hand = Hand.Free;
+        }
+    }
+
+    /// The keys go to the highest window that is shown, if any.
+    fn focusTop(borrow mut this) {
+        for (i in 0..this.order.length) {
+            let w = this.order[this.order.length - 1 - i];
+            if (this.windows.get(w) is Some(one) && one.shown && !one.minimized) {
+                this.focusOn(w);
+                return;
+            }
+        }
+        this.focusOn(null);
+    }
+
+    fn focusOn(borrow mut this, w: Handle<Window>?) {
+        if (this.focus == w) {
+            this.giveKeys();
+            return;
+        }
+        let old = this.focus;
+        this.focus = w;
+        // A menu has the keys as long as its own program is in front.
+        if (this.grabbing() is Some(p) && this.popups.get(p) is Some(menu)) {
+            if (!(w is Some(v) && this.windows.get(v) is Some(one) && one.client == menu.client)) {
+                this.dismiss();
+            }
+        }
+        if (old is Some(v)) {
+            this.configure(v);
+            this.stainWindow(v);
+        }
+        if (w is Some(v)) {
+            this.raise(v);
+            this.configure(v);
+            this.stainWindow(v);
+        }
+        this.giveKeys();
+    }
+
+    /// A window comes above the others, with the windows that belong to it on it.
+    fn raise(borrow mut this, w: Handle<Window>) {
+        for (i in 0..this.order.length) {
+            if (this.order[i] == w) {
+                if (i + 1 < this.order.length) {
+                    let _ = this.order.remove(i);
+                    this.order.push(w);
+                    this.stainWindow(w);
+                }
+                break;
+            }
+        }
+        for (i in 0..this.order.length) {
+            let v = this.order[i];
+            if (v != w && this.windows.get(v) is Some(one) && one.parent == w && one.shown) {
+                let _ = this.order.remove(i);
+                this.order.push(v);
+                this.stainWindow(v);
+                return;
+            }
+        }
+    }
+
+    /// Shows a window that was minimized, and gives it the keys.
+    fn bring(borrow mut this, w: Handle<Window>) {
+        let window = this.windows.getMut(w) ?? { return; };
+        if (!window.shown) {
+            return;
+        }
+        window.minimized = false;
+        this.raise(w);
+        this.stainWindow(w);
+        this.focusOn(w);
+        this.look();
+    }
+
+    fn minimize(borrow mut this, w: Handle<Window>) {
+        this.stainWindow(w);
+        let window = this.windows.getMut(w) ?? { return; };
+        window.minimized = true;
+        this.letGo(w);
+        if (this.focus == w) {
+            this.focusTop();
+        }
+        this.look();
+    }
+
+    fn maximize(borrow mut this, w: Handle<Window>, on: bool) {
+        let size = this.sizeOf((this.windows.get(w) ?? { return; }).surface);
+        let room = this.room();
+        let window = this.windows.getMut(w) ?? { return; };
+        if (window.maximized == on || window.full) {
+            this.configure(w);
+            return;
+        }
+        this.stainWindow(w);
+        if (on) {
+            this.letGo(w);
+        }
+        let one = this.windows.getMut(w) ?? { return; };
+        one.maximized = on;
+        one.pull = Pull.none();
+        if (on) {
+            one.before = Rect.of(one.x, one.y, size.w, size.h);
+            one.x = room.x;
+            one.y = room.y;
+            one.placed = true;
+            one.asked = Size { w: room.w, h: room.h - barOf(one) };
+        } else {
+            one.x = one.before.x;
+            one.y = one.before.y.max(MENU);
+            one.asked = Size { w: one.before.w, h: one.before.h };
+        }
+        this.configure(w);
+        this.stainWindow(w);
+    }
+
+    /// Fills the screen with a window, or gives it its place back.
+    fn fill(borrow mut this, w: Handle<Window>, on: bool) {
+        let size = this.sizeOf((this.windows.get(w) ?? { return; }).surface);
+        let room = this.room();
+        let all = this.screen();
+        let window = this.windows.getMut(w) ?? { return; };
+        if (window.full == on) {
+            this.configure(w);
+            return;
+        }
+        this.stainWindow(w);
+        this.letGo(w); // a hand that holds it holds what is no longer there
+        let one = this.windows.getMut(w) ?? { return; };
+        if (on && !one.maximized) {
+            one.before = Rect.of(one.x, one.y, size.w, size.h);
+        }
+        one.full = on;
+        one.pull = Pull.none();
+        if (on) {
+            one.x = 0;
+            one.y = 0;
+            one.placed = true;
+            one.asked = Size { w: all.w, h: all.h };
+        } else if (one.maximized) {
+            one.x = room.x;
+            one.y = room.y;
+            one.asked = Size { w: room.w, h: room.h - barOf(one) };
+        } else {
+            one.x = one.before.x;
+            one.y = one.before.y.max(MENU);
+            one.asked = Size { w: one.before.w, h: one.before.h };
+        }
+        this.configure(w);
+        this.stainWindow(w);
+        this.damage.add(all); // the bars go, or come back
+    }
+
+    /// Whether the desktop draws a window's title bar.
+    fn frame(borrow mut this, w: Handle<Window>, on: bool) {
+        this.stainWindow(w);
+        if (this.windows.getMut(w) is Some(one)) {
+            one.framed = on;
+        }
+        this.stainWindow(w);
+    }
+
+    fn retitled(borrow mut this, w: Handle<Window>) {
+        let window = this.windows.get(w) ?? { return; };
+        if (window.shown && window.framed) {
+            this.damage.add(Rect.of(window.x, window.y, this.sizeOf(window.surface).w, BAR).with(this.screen()));
+        }
+    }
+
+    fn closeWindow(borrow mut this, w: Handle<Window>) {
+        let window = this.windows.get(w) ?? { return; };
+        let id = window.id;
+        let c = window.client;
+        if (this.link(c) is Some(l)) {
+            l.begin(id, 1);
+            l.end();
+        }
+    }
+
+    /// Tells a window how large to be and what it is.
+    fn configure(borrow mut this, w: Handle<Window>) {
+        let window = this.windows.get(w) ?? { return; };
+        let xdg = (this.surfaces.get(window.surface) ?? { return; }).xdg;
+        let id = window.id;
+        let c = window.client;
+        let asked = window.asked;
+        var states = [0u8; 16];
+        var n: usize = 0;
+        let resizes = this.hand is Hand.Pulls(v, _, _, _) && v == w;
+        let are = [window.maximized && !window.full, window.full, resizes, this.focus == w];
+        for (i in 0..are.length) {
+            if (are[i]) {
+                states[n] = truncate<u8>(i) + 1;
+                n += 4;
+            }
+        }
+        if (xdg == 0) {
+            return;
+        }
+        let serial = this.next();
+        let l = this.link(c) ?? { return; };
+        l.begin(id, 0);
+        l.int(asked.w);
+        l.int(asked.h);
+        l.array(states[0..n]);
+        l.end();
+        l.begin(xdg, 0);
+        l.uint(serial);
+        l.end();
+    }
+
+    /// A new window's place: in the middle, each a little lower than the last, or over the window that it belongs to.
+    fn place(borrow mut this, w: Handle<Window>) {
+        let window = this.windows.get(w) ?? { return; };
+        let size = this.sizeOf(window.surface);
+        let h = size.h + barOf(window);
+        let room = this.room();
+        var x = room.x + (room.w - size.w) / 2;
+        var y = room.y + (room.h - h) / 3;
+        if (window.parent is Some(p) && this.windows.get(p) is Some(up) && up.shown) {
+            let under = this.frameOf(p);
+            x = under.x + (under.w - size.w) / 2;
+            y = under.y + BAR;
+        } else {
+            let step = (this.placed % 6) * 28;
+            this.placed += 1;
+            x += step;
+            y += step;
+        }
+        if (this.windows.getMut(w) is Some(one)) {
+            one.x = x.min(room.right() - size.w).max(room.x);
+            one.y = y.min(room.bottom() - h).max(room.y);
+            one.placed = true;
+        }
+    }
+
+    // ---- Popups ----
+
+    fn newPopup(
+        borrow mut this, c: Handle<Client>, id: u32, s: Handle<Surface>, parent: Handle<Surface>, place: Handle<Positioner>,
+    ) -> Handle<Popup> {
+        let at = this.solve(parent, place);
+        let p = this.popups.insert(Popup { client: c, surface: s, id: id, parent: parent, at: at, grabs: false, shown: false });
+        if (this.surfaces.getMut(s) is Some(one)) {
+            one.role = Role.Popup(p);
+        }
+        this.open.push(p);
+        return p;
+    }
+
+    /// Where a popup goes: where its positioner says, moved or cut as that allows so that it stays on the screen.
+    fn solve(borrow this, parent: Handle<Surface>, place: Handle<Positioner>) -> Rect {
+        let p = this.positioners.get(place) ?? { return Rect.none(); };
+        let up = this.surfaces.get(parent) ?? { return Rect.none(); };
+        let at = this.placeOf(parent) ?? { return near(popupAt(p, false, false)); };
+        // The screen, in the parent's geometry.
+        let room = this.screen().moved(-(at.w + up.geometry.x), -(at.h + up.geometry.y));
+        var r = popupAt(p, false, false);
+        if ((p.adjust & 4) != 0 && (r.x < room.x || r.right() > room.right())) {
+            let other = popupAt(p, true, false);
+            if (other.x >= room.x && other.right() <= room.right()) {
+                r = Rect.of(other.x, r.y, r.w, r.h);
+            }
+        }
+        if ((p.adjust & 8) != 0 && (r.y < room.y || r.bottom() > room.bottom())) {
+            let other = popupAt(p, false, true);
+            if (other.y >= room.y && other.bottom() <= room.bottom()) {
+                r = Rect.of(r.x, other.y, r.w, r.h);
+            }
+        }
+        if ((p.adjust & 1) != 0) {
+            r.x = r.x.min(room.right() - r.w).max(room.x);
+        }
+        if ((p.adjust & 2) != 0) {
+            r.y = r.y.min(room.bottom() - r.h).max(room.y);
+        }
+        if ((p.adjust & 16) != 0 && !r.with(room).isEmpty()) {
+            r = Rect.of(r.with(room).x, r.y, r.with(room).w, r.h);
+        }
+        if ((p.adjust & 32) != 0 && !r.with(room).isEmpty()) {
+            r = Rect.of(r.x, r.with(room).y, r.w, r.with(room).h);
+        }
+        return near(r);
+    }
+
+    fn configurePopup(borrow mut this, p: Handle<Popup>) {
+        let popup = this.popups.get(p) ?? { return; };
+        let xdg = (this.surfaces.get(popup.surface) ?? { return; }).xdg;
+        let id = popup.id;
+        let c = popup.client;
+        let at = popup.at;
+        let serial = this.next();
+        let l = this.link(c) ?? { return; };
+        l.begin(id, 0);
+        for (v in [at.x, at.y, at.w, at.h]) {
+            l.int(v);
+        }
+        l.end();
+        l.begin(xdg, 0);
+        l.uint(serial);
+        l.end();
+    }
+
+    fn reposition(borrow mut this, p: Handle<Popup>, place: Handle<Positioner>, token: u32) {
+        let popup = this.popups.get(p) ?? { return; };
+        let s = popup.surface;
+        let id = popup.id;
+        let c = popup.client;
+        let at = this.solve(popup.parent, place);
+        this.stain(s);
+        if (this.popups.getMut(p) is Some(one)) {
+            one.at = at;
+        }
+        this.stain(s);
+        if (this.link(c) is Some(l)) {
+            l.begin(id, 2);
+            l.uint(token);
+            l.end();
+        }
+        this.configurePopup(p);
+    }
+
+    /// A popup takes the keys, and goes when a press falls outside the client's windows. Only the program that has the
+    /// keys can: another's menu goes at once, or any program could take what is typed.
+    fn grab(borrow mut this, c: Handle<Client>, p: Handle<Popup>) {
+        if (this.keysClient() != c) {
+            this.stain((this.popups.get(p) ?? { return; }).surface);
+            let one = this.popups.getMut(p) ?? { return; };
+            one.shown = false;
+            let id = one.id;
+            if (this.link(c) is Some(l)) {
+                l.begin(id, 1);
+                l.end();
+            }
+            return;
+        }
+        if (this.popups.getMut(p) is Some(one)) {
+            one.grabs = true;
+        }
+        this.giveKeys();
+    }
+
+    fn dropPopup(borrow mut this, p: Handle<Popup>) {
+        let popup = this.popups.get(p) ?? { return; };
+        this.stain(popup.surface);
+        let gone = this.popups.remove(p) ?? { return; };
+        if (this.surfaces.getMut(gone.surface) is Some(one)) {
+            one.role = if (one.xdg != 0) Role.Shell else Role.None;
+            one.acked = false;
+        }
+        for (i in 0..this.open.length) {
+            if (this.open[i] == p) {
+                let _ = this.open.remove(i);
+                break;
+            }
+        }
+        this.giveKeys();
+        this.look();
+    }
+
+    /// Asks the popups that took a grab to go, from the highest down.
+    fn dismiss(borrow mut this) {
+        var i = this.open.length;
+        while (i > 0) {
+            i -= 1;
+            let popup = this.popups.get(this.open[i]) ?? { continue; };
+            if (!popup.grabs) {
+                continue;
+            }
+            let id = popup.id;
+            let c = popup.client;
+            this.stain(popup.surface);
+            if (this.popups.getMut(this.open[i]) is Some(one)) {
+                one.shown = false;
+                one.grabs = false;
+            }
+            if (this.link(c) is Some(l)) {
+                l.begin(id, 1);
+                l.end();
+            }
+        }
+        this.giveKeys();
+    }
+
+    fn grabbing(borrow this) -> Handle<Popup>? {
+        for (i in 0..this.open.length) {
+            let p = this.open[this.open.length - 1 - i];
+            if (this.popups.get(p) is Some(one) && one.grabs && one.shown) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    // ---- Surfaces ----
+
+    fn orphan(borrow mut this, s: Handle<Surface>) {
+        this.stain(s);
+        let one = this.surfaces.getMut(s) ?? { return; };
+        if (one.role is Role.Child(p)) {
+            one.role = Role.None;
+            if (this.surfaces.getMut(p) is Some(up)) {
+                for (i in 0..up.children.length) {
+                    if (up.children[i] == s) {
+                        let _ = up.children.remove(i);
+                        if (i < up.under) {
+                            up.under -= 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Puts a subsurface just above or below another of its parent's, or its parent.
+    fn restack(borrow mut this, s: Handle<Surface>, beside: Handle<Surface>, above: bool) {
+        let one = this.surfaces.get(s) ?? { return; };
+        let parent = one.role.parent() ?? { return; };
+        let up = this.surfaces.getMut(parent) ?? { return; };
+        for (i in 0..up.children.length) {
+            if (up.children[i] == s) {
+                let _ = up.children.remove(i);
+                if (i < up.under) {
+                    up.under -= 1;
+                }
+                break;
+            }
+        }
+        var at = up.under;
+        var below = beside == parent && !above;
+        for (i in 0..up.children.length) {
+            if (up.children[i] == beside) {
+                at = if (above) i + 1 else i;
+                below = i < up.under;
+            }
+        }
+        up.children.insert(at, s);
+        if (below) {
+            up.under += 1;
+        }
+        this.stain(parent);
+    }
+
+    fn dropSurface(borrow mut this, s: Handle<Surface>) {
+        this.orphan(s);
+        let one = this.surfaces.get(s) ?? { return; };
+        match (one.role) {
+            Role.Window(w) => { this.dropWindow(w); }
+            Role.Popup(p) => { this.dropPopup(p); }
+            _ => {}
+        }
+        if (this.over == s) {
+            this.over = null;
+        }
+        if (this.keys == s) {
+            this.keys = null;
+        }
+        if (this.hand is Hand.On(h) && h == s) {
+            this.hand = Hand.Free;
+        }
+        if (this.cursor is Cursor.Picture(h, _, _) && h == s) {
+            this.cursor = Cursor.Shape(SHAPE_DEFAULT);
+        }
+        this.forgetPicture(s);
+        if (this.surfaces.remove(s) is Some(gone) && this.clients.getMut(gone.client) is Some(client)) {
+            client.surfaces -= 1;
+        }
+        this.look();
+    }
+
+    /// Gives back the memory of a surface's picture.
+    fn forgetPicture(borrow mut this, s: Handle<Surface>) {
+        let one = this.surfaces.getMut(s) ?? { return; };
+        if (this.clients.getMut(one.client) is Some(client)) {
+            client.dots -= one.pixels.length;
+        }
+        one.pixels = Vector<u32>.create();
+        one.bw = 0;
+        one.bh = 0;
+    }
+
+    /// Makes what a client has said of a surface so.
+    fn commit(borrow mut this, s: Handle<Surface>) {
+        let one = this.surfaces.getMut(s) ?? { return; };
+        let had = Size { w: one.w, h: one.h };
+        let hadGeometry = one.geometry;
+        let attached = one.attached;
+        let role = one.role;
+        let changed = one.changed;
+        let all = one.changedAll;
+        one.attached = Attached.Same;
+        one.changed = Rect.none();
+        one.changedAll = false;
+        let looks = !(attached is Attached.Same) || one.scale != one.nextScale || one.size != one.nextSize || one.cropFor != one.nextCrop;
+        if (looks) {
+            this.stain(s); // where it was, if its size or place changes; taken back below where they do not
+        }
+        // A window or a popup may show nothing until it was told its size.
+        let first = match (role) {
+            Role.Window(_) | Role.Popup(_) => attached is Attached.Same && had.w == 0,
+            _ => false,
+        };
+        var fresh = Rect.none();
+        match (attached) {
+            Attached.Same => {}
+            Attached.Nothing => {
+                this.forgetPicture(s);
+            }
+            Attached.One(b) => { fresh = this.copy(s, b, changed, all); }
+        }
+        let two = this.surfaces.getMut(s) ?? { return; };
+        two.scale = two.nextScale;
+        two.size = two.nextSize;
+        two.cropFor = two.nextCrop;
+        // The part is given in the surface's units, before a viewport's size: so many dots of the buffer each.
+        let by = two.scale;
+        let part = two.nextCrop.with(Rect.of(0, 0, SIDE_MOST, SIDE_MOST));
+        two.crop = Rect.of(part.x * by, part.y * by, part.w * by, part.h * by).with(Rect.of(0, 0, two.bw, two.bh));
+        two.input = match (borrow two.nextInput) { Some(parts) => Some(parts.clone()), null => null, };
+        two.geometry = two.nextGeometry;
+        if (two.bw == 0) {
+            two.w = 0;
+            two.h = 0;
+        } else if (two.size is Some(size)) {
+            two.w = size.w;
+            two.h = size.h;
+        } else if (!two.crop.isEmpty()) {
+            two.w = (two.crop.w / by).max(1);
+            two.h = (two.crop.h / by).max(1);
+        } else {
+            two.w = (two.bw / two.scale).max(1);
+            two.h = (two.bh / two.scale).max(1);
+        }
+        two.geometry = two.geometry.with(Rect.of(0, 0, two.w, two.h));
+        let now = Size { w: two.w, h: two.h };
+        let geometry = two.geometry;
+        for (callback in two.asked.view()) {
+            two.waiting.push(callback);
+        }
+        two.asked.clear();
+        let waits = two.waiting.length > 0;
+        if (waits) {
+            this.drawn.push(s);
+        }
+        match (role) {
+            Role.Window(w) => { this.committed(w, first, had, now, hadGeometry, geometry); }
+            Role.Popup(p) => {
+                if (first) {
+                    this.configurePopup(p);
+                }
+                let shown = now.w != 0;
+                var news = false;
+                if (this.popups.getMut(p) is Some(popup)) {
+                    news = popup.shown != shown && had.w != now.w;
+                    if (news) {
+                        popup.shown = shown;
+                    }
+                }
+                if (news) {
+                    this.giveKeys();
+                    this.look();
+                }
+            }
+            _ => {}
+        }
+        if (looks) {
+            this.stain(s);
+        }
+    }
+
+    /// A window's surface has been committed: shows it, moves it or takes it away.
+    fn committed(borrow mut this, w: Handle<Window>, first: bool, had: Size, now: Size, hadGeometry: Rect, geometry: Rect) {
+        if (first) {
+            this.configure(w);
+            return;
+        }
+        let window = this.windows.get(w) ?? { return; };
+        if (now.w == 0) {
+            if (window.shown) {
+                this.hide(w);
+                if (this.windows.getMut(w) is Some(one)) {
+                    one.placed = false;
+                }
+            }
+            return;
+        }
+        if (!window.shown) {
+            if (!window.placed) {
+                this.place(w);
+            }
+            if (this.windows.getMut(w) is Some(one)) {
+                one.shown = true;
+            }
+            this.stainWindow(w);
+            this.focusOn(w);
+            this.look();
+            return;
+        }
+        if (had.w == now.w && had.h == now.h && hadGeometry == geometry) {
+            return;
+        }
+        // The edges that a hand does not pull stay where they were.
+        let old = if (hadGeometry.isEmpty()) had else Size { w: hadGeometry.w, h: hadGeometry.h };
+        let size = this.sizeOf(window.surface);
+        let frame = Rect.of(window.x, window.y, old.w, old.h + barOf(window));
+        this.damage.add(frame.grown(SHADOW).with(this.screen()));
+        if (this.windows.getMut(w) is Some(one)) {
+            if (one.pull.left) {
+                one.x += old.w - size.w;
+            }
+            if (one.pull.top) {
+                one.y += old.h - size.h;
+            }
+            if (!(this.hand is Hand.Pulls(_, _, _, _))) {
+                one.pull = Pull.none();
+                if (one.asked.w != 0 && !one.maximized && !one.full) {
+                    one.asked = size; // it has chosen this size itself, and is not asked for the last one again
+                }
+            }
+        }
+        this.stainWindow(w);
+        this.look();
+    }
+
+    /// Gives a surface the memory that a buffer's picture takes. False when its client has too much already, which ends it.
+    fn makeRoom(borrow mut this, s: Handle<Surface>, b: Handle<Buffer>) -> bool {
+        let buffer = this.buffers.get(b) ?? { return false; };
+        let c = buffer.client;
+        let w = buffer.w;
+        let h = buffer.h;
+        let had = this.surfaces.get(s) ?? { return false; };
+        if (had.bw == w && had.bh == h) {
+            return true;
+        }
+        this.forgetPicture(s);
+        let dots = truncate<usize>(w) * truncate<usize>(h);
+        let client = this.clients.getMut(c) ?? { return false; };
+        if (client.dots + dots > SCREENS_MOST * truncate<usize>(this.width) * truncate<usize>(this.height)) {
+            this.refuse(c, 1, 2, "more pictures than there is memory for");
+            return false;
+        }
+        client.dots += dots;
+        let one = this.surfaces.getMut(s) ?? { return false; };
+        one.pixels.resize(dots, 0);
+        one.bw = w;
+        one.bh = h;
+        one.fresh = true;
+        return true;
+    }
+
+    /// Copies what a client drew out of its file, which it may do with as it likes from then on, and gives the buffer
+    /// back. The file may be shorter than the client said: what is not there stays as it was.
+    fn copy(borrow mut this, s: Handle<Surface>, b: Handle<Buffer>, changed: Rect, all: bool) -> Rect {
+        if (!this.makeRoom(s, b)) {
+            return Rect.none();
+        }
+        let buffer = this.buffers.get(b) ?? { return Rect.none(); };
+        let pool = this.pools.get(buffer.pool) ?? { return Rect.none(); };
+        let one = this.surfaces.getMut(s) ?? { return Rect.none(); };
+        let whole = Rect.of(0, 0, buffer.w, buffer.h);
+        let part = if (one.fresh || all || one.opaque != buffer.opaque) whole else changed.with(whole);
+        one.fresh = false;
+        one.opaque = buffer.opaque;
+        if (!part.isEmpty()) {
+            let wide = truncate<usize>(buffer.w);
+            for (y in part.y..part.bottom()) {
+                let row = truncate<usize>(y) * wide + truncate<usize>(part.x);
+                let from = buffer.offset + truncate<usize>(y) * buffer.stride + truncate<usize>(part.x) * 4;
+                readPixels(pool.file.fd, from, mut one.pixels[row..row + truncate<usize>(part.w)], buffer.opaque);
+            }
+        }
+        let id = buffer.id;
+        let c = buffer.client;
+        if (this.link(c) is Some(l)) {
+            l.begin(id, 0);
+            l.end();
+        }
+        return part;
+    }
+
+    /// Calls back those that waited for their picture to be shown. It has been.
+    fn shown(borrow mut this) {
+        let waiting = replace(mut this.drawn, Vector<Handle<Surface>>.create());
+        for (s in waiting.view()) {
+            let one = this.surfaces.getMut(s) ?? { continue; };
+            let c = one.client;
+            let callbacks = replace(mut one.waiting, Vector<u32>.create());
+            for (callback in callbacks.view()) {
+                this.call(c, callback);
+            }
+        }
+    }
+
+    // ---- The pointer ----
+
+    /// The pointer is somewhere else.
+    fn moveTo(borrow mut this, x: i32, y: i32) {
+        let nx = x.max(0).min(this.width - 1);
+        let ny = y.max(0).min(this.height - 1);
+        this.x = nx;
+        this.y = ny;
+        match (this.hand) {
+            Hand.Moves(w, dx, dy) => {
+                let window = this.windows.get(w) ?? { return; };
+                if (window.maximized) {
+                    // It becomes small again under the pointer, once the hand has plainly moved.
+                    if ((nx - dx - window.x).abs() + (ny - dy - window.y).abs() < 8) {
+                        return;
+                    }
+                    let wide = this.frameOf(w).w.max(1);
+                    this.maximize(w, false);
+                    let small = this.windows.get(w) ?? { return; };
+                    if (small.maximized) {
+                        this.hand = Hand.Free; // it fills the screen, and is not moved
+                        return;
+                    }
+                    let before = small.before.w;
+                    this.hand = Hand.Moves(w, dx * before / wide, dy);
+                    this.moveTo(nx, ny);
+                    return;
+                }
+                this.stainWindow(w);
+                let foot = this.height - 8;
+                if (this.windows.getMut(w) is Some(one)) {
+                    one.x = nx - dx;
+                    one.y = (ny - dy).max(MENU).min(foot);
+                }
+                this.stainWindow(w);
+            }
+            Hand.Pulls(w, size, px, py) => {
+                if (this.windows.getMut(w) is Some(one)) {
+                    var to = size;
+                    if (one.pull.left || one.pull.right) {
+                        to.w += if (one.pull.left) px - nx else nx - px;
+                    }
+                    if (one.pull.top || one.pull.bottom) {
+                        to.h += if (one.pull.top) py - ny else ny - py;
+                    }
+                    to.w = limited(to.w, one.least.w, one.most.w);
+                    to.h = limited(to.h, one.least.h, one.most.h);
+                    if (to.w == one.asked.w && to.h == one.asked.h) {
+                        return;
+                    }
+                    one.asked = to;
+                }
+                this.configure(w);
+            }
+            _ => { this.look(); }
+        }
+    }
+
+    /// Finds what is under the pointer, and tells whom it concerns.
+    fn look(borrow mut this) {
+        if (this.hand is Hand.On(s)) {
+            let at = this.placeOf(s) ?? { return; };
+            this.pointAt(s, this.x - at.w, this.y - at.h);
+            return;
+        }
+        if (!(this.hand is Hand.Free)) {
+            return;
+        }
+        var lit: Handle<Window>? = null;
+        match (if (this.covered) Spot.Nothing else this.spotAt(this.x, this.y)) {
+            Spot.Surface(s, x, y) => { this.pointAt(s, x, y); }
+            Spot.Bar(w, knob) => {
+                this.pointAway();
+                this.cursor = Cursor.Shape(SHAPE_DEFAULT);
+                lit = if (knob == Knob.None) null else w;
+            }
+            Spot.Edge(_, pull) => {
+                this.pointAway();
+                this.cursor = Cursor.Shape(shapeOf(pull));
+            }
+            Spot.Nothing => {
+                this.pointAway();
+                this.cursor = Cursor.Shape(SHAPE_DEFAULT);
+            }
+        }
+        if (this.lit != lit) {
+            if (this.lit is Some(w)) {
+                this.retitled(w);
+            }
+            this.lit = lit;
+            if (lit is Some(w)) {
+                this.retitled(w);
+            }
+        }
+    }
+
+    fn pointAt(borrow mut this, s: Handle<Surface>, x: i32, y: i32) {
+        let fx = round<f32>(x);
+        let fy = round<f32>(y);
+        let moved = this.overAt.w != x || this.overAt.h != y;
+        this.overAt = Size { w: x, h: y };
+        if (this.over == s) {
+            if (!moved) {
+                return;
+            }
+            let when = this.now();
+            this.toPointers(s, 2, 0, when, fx, fy);
+            return;
+        }
+        this.pointAway();
+        this.over = s;
+        this.cursor = Cursor.Shape(SHAPE_DEFAULT); // until the client says
+        let serial = this.next();
+        this.toPointers(s, 0, serial, 0, fx, fy);
+    }
+
+    fn pointAway(borrow mut this) {
+        if (this.over is Some(s)) {
+            this.over = null;
+            let serial = this.next();
+            this.toPointers(s, 1, serial, 0, 0.0, 0.0);
+        }
+    }
+
+    /// One event of a pointer's to every pointer of the client whose surface it is: 0 it comes, 1 it leaves, 2 it moves.
+    fn toPointers(borrow mut this, s: Handle<Surface>, event: u16, serial: u32, when: u32, x: f32, y: f32) {
+        let one = this.surfaces.get(s) ?? { return; };
+        let c = one.client;
+        let surface = one.id;
+        var p: u32 = 0;
+        loop {
+            p = this.numberOf(c, p, (t) => t is Thing.Pointer);
+            if (p == 0) {
+                return;
+            }
+            let l = this.link(c) ?? { return; };
+            l.begin(p, event);
+            if (event == 2) {
+                l.uint(when);
+            } else {
+                l.uint(serial);
+                l.uint(surface);
+            }
+            if (event != 1) {
+                l.fixed(x);
+                l.fixed(y);
+            }
+            l.end();
+            this.framed(c, p);
+        }
+    }
+
+    /// Ends a group of a pointer's events, for those that know of groups.
+    fn framed(borrow mut this, c: Handle<Client>, p: u32) {
+        if (this.objectOf(c, p).version >= 5) {
+            if (this.link(c) is Some(l)) {
+                l.begin(p, 5);
+                l.end();
+            }
+        }
+    }
+
+    /// A button went down or up. The menus and the dock have been asked before.
+    fn button(borrow mut this, button: u32, down: bool) {
+        if (down) {
+            this.held += 1;
+            if (this.held == 1) {
+                this.press(button);
+            }
+        } else {
+            this.held = this.held.saturatingSub(1);
+        }
+        if (this.over is Some(s) && this.hand is Hand.On(_)) {
+            this.toButtons(s, button, down);
+        }
+        if (!down && this.held == 0) {
+            let was = this.hand;
+            this.hand = Hand.Free;
+            match (was) {
+                Hand.Presses(w, knob) => {
+                    if (this.spotAt(this.x, this.y) is Spot.Bar(v, at) && v == w && at == knob) {
+                        match (knob) {
+                            Knob.Close => { this.closeWindow(w); }
+                            Knob.Minimize => { this.minimize(w); }
+                            Knob.Maximize => {
+                                let on = if (this.windows.get(w) is Some(one)) !one.maximized else false;
+                                this.maximize(w, on);
+                            }
+                            Knob.None => {}
+                        }
+                    }
+                }
+                Hand.Pulls(w, _, _, _) => { this.configure(w); }
+                _ => {}
+            }
+            this.look();
+        }
+    }
+
+    /// The first button of a press.
+    fn press(borrow mut this, button: u32) {
+        let spot = this.spotAt(this.x, this.y);
+        if (this.grabbing() is Some(p)) {
+            // Inside the windows of the client whose menu it is, the client decides; outside them the menu goes.
+            let owner = (this.popups.get(p) ?? { return; }).client;
+            let own = spot is Spot.Surface(s, _, _) && this.surfaces.get(s) is Some(one) && one.client == owner;
+            if (!own) {
+                this.dismiss();
+            }
+        }
+        match (spot) {
+            Spot.Surface(s, _, _) => {
+                if (this.windowOf(s) is Some(w)) {
+                    this.focusOn(w);
+                    this.raise(w);
+                }
+                this.look();
+                this.hand = Hand.On(s);
+            }
+            Spot.Bar(w, knob) => {
+                this.focusOn(w);
+                this.raise(w);
+                if (button != BUTTON_LEFT) {
+                    return;
+                }
+                if (knob != Knob.None) {
+                    this.hand = Hand.Presses(w, knob);
+                    return;
+                }
+                let when = this.now();
+                if (this.tapOn == w && when.wrappingSub(this.tapAt) < 400) {
+                    this.tapOn = null;
+                    let on = if (this.windows.get(w) is Some(one)) !one.maximized else false;
+                    this.maximize(w, on);
+                    return;
+                }
+                this.tapOn = w;
+                this.tapAt = when;
+                this.beginMove(w);
+            }
+            Spot.Edge(w, pull) => {
+                this.focusOn(w);
+                this.raise(w);
+                if (button == BUTTON_LEFT) {
+                    this.beginResize(w, pull);
+                }
+            }
+            Spot.Nothing => {}
+        }
+    }
+
+    /// The window that a surface is of: its own, or that of the surface that it is on.
+    fn windowOf(borrow this, s: Handle<Surface>) -> Handle<Window>? {
+        var at = s;
+        for (_ in 0..64) {
+            let one = this.surfaces.get(at) ?? { return null; };
+            match (one.role) {
+                Role.Window(w) => { return w; }
+                Role.Child(p) => { at = p; }
+                Role.Popup(p) => { at = (this.popups.get(p) ?? { return null; }).parent; }
+                _ => { return null; }
+            }
+        }
+        return null;
+    }
+
+    /// Whether a client's surface is what the pointer holds with a button down, so that the client may move its window.
+    fn holds(borrow this, c: Handle<Client>) -> bool =>
+        this.hand is Hand.On(s) && this.surfaces.get(s) is Some(one) && one.client == c;
+
+    /// A window follows the pointer until the button is let go.
+    fn beginMove(borrow mut this, w: Handle<Window>) {
+        if (this.held == 0) {
+            return;
+        }
+        let window = this.windows.get(w) ?? { return; };
+        if (window.full) {
+            return;
+        }
+        let one = this.windows.get(w) ?? { return; };
+        this.hand = Hand.Moves(w, this.x - one.x, this.y - one.y);
+        this.pointAway();
+    }
+
+    fn beginResize(borrow mut this, w: Handle<Window>, pull: Pull) {
+        if (this.held == 0 || !pull.any()) {
+            return;
+        }
+        let window = this.windows.get(w) ?? { return; };
+        if (window.full || window.maximized) {
+            return;
+        }
+        let size = this.sizeOf(window.surface);
+        if (this.windows.getMut(w) is Some(one)) {
+            one.pull = pull;
+            one.asked = size;
+        }
+        this.hand = Hand.Pulls(w, size, this.x, this.y);
+        this.pointAway();
+        this.cursor = Cursor.Shape(shapeOf(pull));
+        this.configure(w);
+    }
+
+    fn toButtons(borrow mut this, s: Handle<Surface>, button: u32, down: bool) {
+        let c = (this.surfaces.get(s) ?? { return; }).client;
+        let serial = this.next();
+        let when = this.now();
+        var p: u32 = 0;
+        loop {
+            p = this.numberOf(c, p, (t) => t is Thing.Pointer);
+            if (p == 0) {
+                return;
+            }
+            let l = this.link(c) ?? { return; };
+            l.begin(p, 3);
+            l.uint(serial);
+            l.uint(when);
+            l.uint(button);
+            l.uint(if (down) 1 else 0);
+            l.end();
+            this.framed(c, p);
+        }
+    }
+
+    /// The wheel turned, by so many notches: down and to the right are more than none.
+    fn wheel(borrow mut this, across: i32, along: i32) {
+        let s = this.over ?? { return; };
+        let c = (this.surfaces.get(s) ?? { return; }).client;
+        let when = this.now();
+        var p: u32 = 0;
+        loop {
+            p = this.numberOf(c, p, (t) => t is Thing.Pointer);
+            if (p == 0) {
+                return;
+            }
+            let version = this.objectOf(c, p).version;
+            let l = this.link(c) ?? { return; };
+            if (version >= 5) {
+                l.begin(p, 6); // a wheel
+                l.uint(0);
+                l.end();
+            }
+            for (axis in 0u32..2) {
+                let notches = if (axis == 0) along else across;
+                if (notches == 0) {
+                    continue;
+                }
+                if (version >= 5) {
+                    l.begin(p, 8);
+                    l.uint(axis);
+                    l.int(notches);
+                    l.end();
+                }
+                l.begin(p, 4);
+                l.uint(when);
+                l.uint(axis);
+                l.fixed(round<f32>(notches) * 15.0);
+                l.end();
+            }
+            this.framed(c, p);
+        }
+    }
+
+    fn pointerMade(borrow mut this, c: Handle<Client>, id: u32, version: u32) {
+        let s = this.over ?? { return; };
+        let one = this.surfaces.get(s) ?? { return; };
+        if (one.client != c) {
+            return;
+        }
+        let at = this.placeOf(s) ?? { return; };
+        let surface = one.id;
+        let x = this.x - at.w;
+        let y = this.y - at.h;
+        let serial = this.next();
+        if (this.link(c) is Some(l)) {
+            l.begin(id, 0);
+            l.uint(serial);
+            l.uint(surface);
+            l.fixed(round<f32>(x));
+            l.fixed(round<f32>(y));
+            l.end();
+        }
+        this.framed(c, id);
+    }
+
+    /// The client that has the pointer gives it a picture of its own, or none.
+    fn clientCursor(borrow mut this, c: Handle<Client>, s: Handle<Surface>?, hx: i32, hy: i32) {
+        if (!this.pointsAt(c)) {
+            return;
+        }
+        let picture = s ?? {
+            this.cursor = Cursor.Hidden;
+            return;
+        };
+        if (this.surfaces.getMut(picture) is Some(one)) {
+            if (one.role is Role.None || one.role is Role.Cursor) {
+                one.role = Role.Cursor;
+                this.cursor = Cursor.Picture(picture, hx.max(-256).min(256), hy.max(-256).min(256));
+            }
+        }
+    }
+
+    fn shapeCursor(borrow mut this, c: Handle<Client>, shape: u32) {
+        if (this.pointsAt(c)) {
+            this.cursor = Cursor.Shape(shape);
+        }
+    }
+
+    fn pointsAt(borrow this, c: Handle<Client>) -> bool {
+        let s = this.over ?? { return false; };
+        return this.surfaces.get(s) is Some(one) && one.client == c;
+    }
+
+    // ---- The keys ----
+
+    fn keysClient(borrow this) -> Handle<Client>? {
+        let s = this.keys ?? { return null; };
+        let one = this.surfaces.get(s) ?? { return null; };
+        return one.client;
+    }
+
+    /// Gives the keys to whom they are due: the highest menu that took a grab, else the window in front.
+    fn giveKeys(borrow mut this) {
+        var due: Handle<Surface>? = null;
+        if (this.focus is Some(w) && this.windows.get(w) is Some(one)) {
+            due = one.surface;
+        }
+        if (this.grabbing() is Some(p) && this.popups.get(p) is Some(one)) {
+            due = one.surface;
+        }
+        if (this.keys == due) {
+            return;
+        }
+        let from = this.keysClient();
+        if (this.keys is Some(s)) {
+            if (this.surfaces.get(s) is Some(one)) {
+                let c = one.client;
+                let id = one.id;
+                let serial = this.next();
+                var k: u32 = 0;
+                loop {
+                    k = this.numberOf(c, k, (t) => t is Thing.Keyboard);
+                    if (k == 0) {
+                        break;
+                    }
+                    let l = this.link(c) ?? { break; };
+                    l.begin(k, 2);
+                    l.uint(serial);
+                    l.uint(id);
+                    l.end();
+                }
+            }
+        }
+        this.keys = due;
+        let to = this.keysClient() ?? { return; };
+        if (from != to) {
+            this.offerAll(); // what is copied is known before the keys that may ask for it
+        }
+        var k: u32 = 0;
+        loop {
+            k = this.numberOf(to, k, (t) => t is Thing.Keyboard);
+            if (k == 0) {
+                return;
+            }
+            this.keysTo(to, k);
+        }
+    }
+
+    /// Tells one keyboard object that its client has the keys, with those that are down and the modifiers.
+    fn keysTo(borrow mut this, c: Handle<Client>, k: u32) {
+        let s = this.keys ?? { return; };
+        let id = (this.surfaces.get(s) ?? { return; }).id;
+        var held = Vector<u8>.create();
+        for (n in this.down.view()) {
+            var own = false;
+            for (e in this.eaten.view()) {
+                own = own || e == n;
+            }
+            if (!own) {
+                let _ = held.pushLE(n);
+            }
+        }
+        let serial = this.next();
+        if (this.link(c) is Some(l)) {
+            l.begin(k, 1);
+            l.uint(serial);
+            l.uint(id);
+            l.array(held.view());
+            l.end();
+        }
+        this.sayModifiers(c, k);
+    }
+
+    fn sayModifiers(borrow mut this, c: Handle<Client>, k: u32) {
+        let serial = this.next();
+        let held = this.modifiers;
+        let locks = this.locks;
+        if (this.link(c) is Some(l)) {
+            l.begin(k, 4);
+            for (v in [serial, held, 0, locks, 0]) {
+                l.uint(v);
+            }
+            l.end();
+        }
+    }
+
+    fn keyboardMade(borrow mut this, c: Handle<Client>, id: u32) {
+        this.sayKeymap(c, id);
+        this.sayRepeat(c, id);
+        if (this.keysClient() == c) {
+            this.keysTo(c, id);
+        }
+    }
+
+    fn sayRepeat(borrow mut this, c: Handle<Client>, id: u32) {
+        if (this.objectOf(c, id).version < 4) {
+            return;
+        }
+        let often = 1000 / this.repeatEvery.max(1);
+        let after = this.repeatAfter;
+        if (this.link(c) is Some(l)) {
+            l.begin(id, 5);
+            l.int(truncate<i32>(often)); // a second
+            l.int(truncate<i32>(after));
+            l.end();
+        }
+    }
+
+    fn sayKeymap(borrow mut this, c: Handle<Client>, id: u32) {
+        let text = keymapText(this.layout);
+        let file = sealed(text.view()) ?? { return; };
+        if (this.link(c) is Some(l)) {
+            l.begin(id, 0);
+            l.uint(1); // as libxkbcommon reads it
+            l.sendFile(file);
+            l.uint(truncate<u32>(text.length) + 1);
+            l.end();
+        }
+    }
+
+    /// How soon a held key repeats and how often, for every keyboard.
+    fn setRepeat(borrow mut this, first: u32, every: u32) {
+        if (first == this.repeatAfter && every == this.repeatEvery) {
+            return;
+        }
+        this.repeatAfter = first;
+        this.repeatEvery = every;
+        for (i in 0..this.everyone.length) {
+            let c = this.everyone[i];
+            var k: u32 = 0;
+            loop {
+                k = this.numberOf(c, k, (t) => t is Thing.Keyboard);
+                if (k == 0) {
+                    break;
+                }
+                this.sayRepeat(c, k);
+            }
+        }
+    }
+
+    /// Another layout: every keyboard hears of it.
+    fn setLayout(borrow mut this, which: usize) {
+        if (which == this.layout) {
+            return;
+        }
+        this.layout = which;
+        for (i in 0..this.everyone.length) {
+            let c = this.everyone[i];
+            var k: u32 = 0;
+            loop {
+                k = this.numberOf(c, k, (t) => t is Thing.Keyboard);
+                if (k == 0) {
+                    break;
+                }
+                this.sayKeymap(c, k);
+                if (this.keysClient() == c) {
+                    this.sayModifiers(c, k);
+                }
+            }
+        }
+    }
+
+    /// Keeps what a key does to the modifiers. True when they changed.
+    fn track(borrow mut this, number: u32, down: bool) -> bool {
+        var at: usize? = null;
+        for (i in 0..this.down.length) {
+            if (this.down[i] == number) {
+                at = i;
+            }
+        }
+        if (down && at == null) {
+            this.down.push(number);
+        }
+        if (!down && at is Some(i)) {
+            let _ = this.down.swapRemove(i);
+        }
+        let had = this.modifiers;
+        let locked = this.locks;
+        this.modifiers = 0;
+        for (n in this.down.view()) {
+            this.modifiers |= modifierOf(n);
+        }
+        if (down && at == null) {
+            this.locks ^= lockOf(number);
+        }
+        return had != this.modifiers || locked != this.locks;
+    }
+
+    /// Hands a key to the client that has them.
+    fn key(borrow mut this, number: u32, down: bool, modifiers: bool) {
+        let c = this.keysClient() ?? { return; };
+        let serial = this.next();
+        let when = this.now();
+        var k: u32 = 0;
+        loop {
+            k = this.numberOf(c, k, (t) => t is Thing.Keyboard);
+            if (k == 0) {
+                return;
+            }
+            let l = this.link(c) ?? { return; };
+            l.begin(k, 3);
+            l.uint(serial);
+            l.uint(when);
+            l.uint(number);
+            l.uint(if (down) 1 else 0);
+            l.end();
+            if (modifiers) {
+                this.sayModifiers(c, k);
+            }
+        }
+    }
+
+    // ---- The screen ----
+
+    /// The screen has another size: everything is drawn again, and what fills it is told.
+    fn resized(borrow mut this, width: i32, height: i32) {
+        this.width = width;
+        this.height = height;
+        this.x = this.x.min(width - 1);
+        this.y = this.y.min(height - 1);
+        let room = this.room();
+        for (i in 0..this.order.length) {
+            let w = this.order[i];
+            let one = this.windows.getMut(w) ?? { continue; };
+            if (one.full) {
+                one.asked = Size { w: width, h: height };
+                this.configure(w);
+            } else if (one.maximized) {
+                one.asked = Size { w: room.w, h: room.h - barOf(one) };
+                this.configure(w);
+            } else {
+                one.x = one.x.min(width - 60);
+                one.y = one.y.min(room.bottom() - BAR).max(MENU);
+            }
+        }
+        for (i in 0..this.everyone.length) {
+            let c = this.everyone[i];
+            var o: u32 = 0;
+            loop {
+                o = this.numberOf(c, o, (t) => t is Thing.Output);
+                if (o == 0) {
+                    break;
+                }
+                let version = this.objectOf(c, o).version;
+                this.sayOutput(c, o, version);
+            }
+        }
+        this.damage.add(this.screen());
+        this.look();
+    }
+}
+
+fn barOf(window: borrow Window) -> i32 => if (window.framed && !window.full) BAR else 0;
+
+/// The title bar's button at a place in it. They stand 20 apart, the first at 14, each 12 across, taken a little wider.
+fn knobAt(x: i32, y: i32) -> Knob {
+    if (y < 8 || y >= 30 || x < 10 || x >= 70) {
+        return Knob.None;
+    }
+    return match ((x - 10) / 20) {
+        0 => Knob.Close,
+        1 => Knob.Minimize,
+        _ => Knob.Maximize,
+    };
+}
+
+/// The pointer's shape on an edge.
+fn shapeOf(pull: Pull) -> u32 {
+    if ((pull.left && pull.top) || (pull.right && pull.bottom)) {
+        return 29; // nwse
+    }
+    if ((pull.right && pull.top) || (pull.left && pull.bottom)) {
+        return 28; // nesw
+    }
+    return if (pull.left || pull.right) 26 else 27;
+}
+
+fn limited(v: i32, least: i32, most: i32) -> i32 {
+    let low = v.max(least).max(120);
+    return if (most > 0) low.min(most.max(least)) else low.min(SIDE_MOST);
+}
+
+/// A popup's rectangle by its positioner, with either way turned over.
+fn popupAt(p: borrow Positioner, overX: bool, overY: bool) -> Rect {
+    // The anchors and gravities: 1 top, 2 bottom, 3 left, 4 right, 5 top left, 6 bottom left, 7 top right, 8 bottom right.
+    let ex = turned(acrossOf(p.edge), overX);
+    let ey = turned(alongOf(p.edge), overY);
+    let gx = turned(acrossOf(p.gravity), overX);
+    let gy = turned(alongOf(p.gravity), overY);
+    let x = p.anchor.x + (p.anchor.w * (ex + 1)) / 2 + (if (overX) -p.offset.w else p.offset.w);
+    let y = p.anchor.y + (p.anchor.h * (ey + 1)) / 2 + (if (overY) -p.offset.h else p.offset.h);
+    return Rect.of(x + p.size.w * (gx - 1) / 2, y + p.size.h * (gy - 1) / 2, p.size.w, p.size.h);
+}
+
+fn turned(v: i32, over: bool) -> i32 => if (over) -v else v;
+
+fn acrossOf(edge: u32) -> i32 => match (edge) {
+    3 | 5 | 6 => -1,
+    4 | 7 | 8 => 1,
+    _ => 0,
+};
+
+fn alongOf(edge: u32) -> i32 => match (edge) {
+    1 | 5 | 7 => -1,
+    2 | 6 | 8 => 1,
+    _ => 0,
+};
+
+fn newSurface(c: Handle<Client>, id: u32) -> Surface => Surface {
+    client: c,
+    id: id,
+    role: Role.None,
+    xdg: 0,
+    acked: false,
+    attached: Attached.Same,
+    changed: Rect.none(),
+    changedAll: false,
+    asked: Vector<u32>.create(),
+    nextScale: 1,
+    nextSize: null,
+    nextCrop: Rect.none(),
+    nextInput: null,
+    nextGeometry: Rect.none(),
+    pixels: Vector<u32>.create(),
+    fresh: false,
+    bw: 0,
+    bh: 0,
+    opaque: false,
+    scale: 1,
+    size: null,
+    crop: Rect.none(),
+    cropFor: Rect.none(),
+    w: 0,
+    h: 0,
+    input: null,
+    geometry: Rect.none(),
+    waiting: Vector<u32>.create(),
+    children: Vector<Handle<Surface>>.create(),
+    under: 0,
+    x: 0,
+    y: 0,
+};

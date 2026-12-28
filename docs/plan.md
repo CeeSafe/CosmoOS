@@ -746,7 +746,7 @@ their deferred status here; this section does not schedule them for implementati
 
 | Deferred item or decision | Condition or rationale for revisiting |
 |---|---|
-| Advanced graphics, desktop environment and Wayland | Require a display/input architecture and a concrete product scope beyond the existing console; GPU work is in §13. *2026-10-20: open; [backlog](backlog.md) DRV-16.* |
+| Advanced graphics, desktop environment and Wayland | Require a display/input architecture and a concrete product scope beyond the existing console; GPU work is in §13. *2026-10-20: open; [backlog](backlog.md) DRV-16.* *2026-12-28: the owner gave it that scope; built ([report](audit/2026-12-28-desktop-report.md)), Linux's own programs still open.* |
 | Distributed filesystem | A separate consistency, failure and network-storage project; local storage follow-ups are in §6. *2026-10-20: open; [backlog](backlog.md) CFS-16.* |
 | ~~Full Linux compatibility~~ | Pursue specific applications and semantics incrementally through §8; do not promise arbitrary distribution compatibility from syscall counts. *2026-10-20: obsolete: policy statement, not a deliverable; incremental Linux compatibility is §8's Linux-environment item (backlog LX-11).* |
 | Docker/Kubernetes compatibility | Requires much broader Linux and container semantics than current primitives/tooling; §14 is a smaller prerequisite. *2026-10-20: open; [backlog](backlog.md) SEC-11.* |
