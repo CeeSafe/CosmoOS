@@ -819,6 +819,8 @@ PORTS = [
      "polltest: SYS_poll as an event loop uses it, a whole user program (rc.test; POLLTEST: PASS)", None, False),
     ("userland/system/trunctest.cee", "userland/system/trunctest.c",
      "trunctest: SYS_ftruncate from a program: grown, cut, refused (rc.test; TRUNCTEST: PASS)", None, False),
+    ("userland/tests/tptest.cee", "userland/tests/tptest.c",
+     "tptest: the thread pointer SYS_thread_create is given (rc.test; TPTEST: PASS)", None, False),
     ("userland/tests/mathtest.cee", "userland/tests/mathtest.c",
      "mathtest: <math.h>, printf's and strtod's doubles on the machine itself (rc.test; MATHTEST: PASS)", None, False),
     ("userland/system/locktest.cee", "userland/system/locktest.c",

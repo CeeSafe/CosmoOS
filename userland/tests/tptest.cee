@@ -1,0 +1,78 @@
+// tptest.cee - The thread pointer SYS_thread_create is given: one that is no address of the program's is refused, and
+// one that is makes a thread. x86-64 loads it into MSR_FS_BASE as the thread first runs, where an address that is not
+// canonical stopped the kernel (backlog SEC-29; tools/thread-pointer-probe.py). Run by rc.test; prints "TPTEST: PASS"
+// (tests/boot/run_boot_test.py requires it) or "TPTEST: FAIL" and the check that failed.
+
+@header("cosmo/syscall.h", "unistd.h", "errno.h", "stdio.h")
+extern "C" {
+    fn cosmo_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
+    fn puts(s: *CChar) -> i32;
+    @cvalue("SYS_thread_create")
+    const SYS_THREAD_CREATE: i64 = 85;
+    @cvalue("SYS_thread_exit")
+    const SYS_THREAD_EXIT: i64 = 86;
+    @cvalue("SYS_futex_wait")
+    const SYS_FUTEX_WAIT: i64 = 83;
+    @cvalue("EFAULT")
+    const EFAULT: i64 = 14;
+}
+
+/// struct cosmo_thread: entry, arg, stack_top, tls, clear_tid, and flags with the reserved word.
+const WORDS: usize = 6;
+const STACK_WORDS: usize = 1024;
+
+/// The thread: it ends. It calls no libc, whose block its thread pointer is not.
+/// Safety: the kernel enters it with a stack of its own; the call takes a number.
+@callback
+fn ends(arg: *mut void) {
+    let _ = arg;
+    while (true) {
+        let _ = unsafe { cosmo_syscall6(SYS_THREAD_EXIT, 0, 0, 0, 0, 0, 0) };
+    }
+}
+
+/// Safety: `why` ends with a NUL.
+unsafe fn fail(why: StringView) -> i32 {
+    let _ = puts("TPTEST: FAIL\0".ptr as *CChar);
+    let _ = puts(why.ptr as *CChar);
+    return 1;
+}
+
+/// Safety: crt0's call; the arguments are not used.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, prog_ldflags)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    let _ = argc;
+    let _ = argv;
+    var stack = [0u64; STACK_WORDS];
+    var block = [0u64; 2];
+    var alive = [1u32; 1];
+    let top = borrow mut stack as *mut [u64; STACK_WORDS] as usize + STACK_WORDS * 8;
+    var request = [0u64; WORDS];
+    var entry: extern "C" fn(*mut void) = ends;
+    request[0] = (borrow entry as *extern "C" fn(*mut void) as *u64).read();
+    request[2] = (top - top % 16) as u64;
+    request[4] = borrow mut alive as *mut [u32; 1] as usize as u64;
+    let at = truncate<i64>(borrow mut request as *mut [u64; WORDS] as usize);
+
+    // Not canonical; the kernel's half; the first page.
+    let bad = [1u64 << 63, 0xffff_8000_0000_0000, 8];
+    for (i in 0..bad.length) {
+        request[3] = bad[i];
+        if (cosmo_syscall6(SYS_THREAD_CREATE, at, 0, 0, 0, 0, 0) != -EFAULT) {
+            return fail("a thread pointer that is no address\0");
+        }
+    }
+    request[3] = borrow mut block as *mut [u64; 2] as usize as u64;
+    if (cosmo_syscall6(SYS_THREAD_CREATE, at, 0, 0, 0, 0, 0) <= 0) {
+        return fail("a thread pointer of ours\0");
+    }
+    // The word holds the thread's id until it is gone, when the kernel clears it and wakes who waits: the stack is ours.
+    let word = borrow mut alive as *mut [u32; 1] as *mut u32;
+    var id = word.readVolatile();
+    while (id != 0) {
+        let _ = cosmo_syscall6(SYS_FUTEX_WAIT, truncate<i64>(word as usize), id as i64, 10000000, 0, 0, 0);
+        id = word.readVolatile();
+    }
+    let _ = puts("TPTEST: PASS\0".ptr as *CChar);
+    return 0;
+}

@@ -35,6 +35,7 @@ extern "C" {
     fn process_list_visible(out: *mut u32, max: u32) -> u32;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
     fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn user_range_ok(addr: u64, len: usize) -> bool;
     fn arch_user_fpu_image_size() -> usize;
 }
 
@@ -136,12 +137,18 @@ unsafe fn load(tid: u32, out: borrow mut Regs) -> i32 =>
         borrow mut out.nr as *mut u64, false,
     );
 
+/// -EIO for an FS base that is no address of a program's, as on Linux: the thread loads it into the CPU as it goes on,
+/// where one that is not canonical is a #GP in the kernel (SEC-29).
 /// Safety: in a system call.
-unsafe fn store(tid: u32, from: borrow mut Regs) -> i32 =>
-    trace_registers(
+unsafe fn store(tid: u32, from: borrow mut Regs) -> i32 {
+    if (isX86() && from.tls != 0 && !user_range_ok(from.tls, 8)) {
+        return -EIO;
+    }
+    return trace_registers(
         tid, borrow mut from.r as *mut [u64; 34] as *mut u64, borrow mut from.tls as *mut u64,
         borrow mut from.nr as *mut u64, true,
     );
+}
 
 // --- the general registers as Linux lays them out ---
 

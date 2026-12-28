@@ -80,7 +80,7 @@ static void nap(long ms)
 /* The general registers: x86-64's user_regs_struct, AArch64's user_pt_regs. */
 struct regs { uint64_t r[34]; };
 #if defined(__x86_64__)
-enum { R_RESULT = 10, R_ARG0 = 14, R_NR = 15, R_PC = 16, R_SP = 19, R_BYTES = 27 * 8 };
+enum { R_RESULT = 10, R_ARG0 = 14, R_NR = 15, R_PC = 16, R_SP = 19, R_FS_BASE = 21, R_BYTES = 27 * 8 };
 #else
 enum { R_RESULT = 0, R_ARG0 = 0, R_NR = 8, R_PC = 32, R_SP = 31, R_BYTES = 34 * 8 };
 #endif
@@ -226,6 +226,15 @@ static void memory(void)
     CHECK(pt(GETSIGINFO, c, 0, (unsigned long)info) == 0 && ((int *)(void *)info)[2] == 2);   /* TRAP_TRACE */
     CHECK(pt(STEP, c, 0, 0) == 0 && next(c) == STOPPED(TRAPSIG) && regs(c, &r, 0) == 0 && r.r[R_PC] != at);
     CHECK(pt(CONT, c, 0, 0) == 0 && ends(c, 8));
+#if defined(__x86_64__)
+    /* An FS base that is no address is refused, by either call, and the program goes on with its own: the kernel stopped
+     * as it went on with such a one. */
+    c = traced(uses_word);
+    CHECK(regs(c, &r, 0) == 0);
+    r.r[R_FS_BASE] = 1ul << 63;
+    CHECK(regs(c, &r, 1) == -E_IO && pt(POKEUSER, c, R_FS_BASE * 8, 1ul << 63) == -E_IO);
+    CHECK(pt(CONT, c, 0, 0) == 0 && ends(c, 1));   /* its word is not 5 */
+#endif
     /* A stop at a fault is a place like any other to write from. */
     c = traced(stray);
     CHECK(pt(CONT, c, 0, 0) == 0 && next(c) == STOPPED(11));
