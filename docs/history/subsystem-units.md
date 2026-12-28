@@ -5658,3 +5658,8 @@ See the [history index](README.md).
   - `tools/hyperv-vmbus-test.sh` passed on a real Hyper-V, the network adapter's first.
   - Backlog DRV-26 and DRV-43 closed; DRV-44 and TEST-51 opened.
   - Report: `docs/audit/2026-12-28-vmbus-signals-report.md`.
+- **Perl as a package** (2026-12-24, `perl-package`):
+  - `ports/perl` (5.40.2, with perl-cross 1.6.2): a static perl with every extension linked
+    in, its scripts and its library.
+  - `make test-ports`, step l (`tests/perlport/check.pl`).
+  - Report: `docs/audit/2026-12-24-perl-package-report.md`.

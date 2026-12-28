@@ -26,6 +26,9 @@ The release after v1.1.3 adds more:
 - `python`: Python 3.14 (`python3`) and its standard library, with SQLite and
   TLS. Packages from PyPI work if they are pure Python; it cannot load
   compiled ones, and comes without pip.
+- `perl`: Perl 5.40, its scripts (`prove`, `perldoc`, `cpan` and the rest)
+  and its standard library. Modules from CPAN work if they are pure Perl; it
+  cannot load compiled ones, and comes without the manual.
 - `make`: GNU make, for the compiler that every system has (`cc`, which is
   TinyCC: C, no C++). Source with a `configure` script often builds with
   `./configure --disable-shared && make`.
