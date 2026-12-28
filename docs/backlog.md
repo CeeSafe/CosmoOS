@@ -435,6 +435,7 @@ Open lines (struck lines are not counted):
 - ~~**SEC-26** security, S. Where the firmware had left CR4.PGE set, the kernel's global translations outlived the way to a program's own page tables on a processor with Meltdown.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-kernel-report.md).
 - ~~**SEC-27** security, S. `recvmsg` on a unix socket, with room for descriptors, stopped the kernel when the receive brought none: with `MSG_OOB` or `MSG_ERRQUEUE`, or on a socket with no connection. Any program could.~~ Found by random calls and fixed 2026-12-27 ([report](audit/2026-12-27-call-fuzz-report.md)).
 - ~~**SEC-28** security, S. Two processors that made a record in the audit log at the same moment could stop the kernel: a time taken before the log was locked was earlier than the one in it, and their difference went below zero. Any program could. Seen 2026-12-27 in CI's `test-chaos`.~~ Fixed 2026-12-27: the time is read with the log locked ([report](audit/2026-12-27-audit-clock-report.md)).
+- ~~**SEC-29** security, S. On x86-64 a thread pointer that is no address stopped the kernel: `SYS_thread_create`, Linux's `clone` with `CLONE_SETTLS` and a `ptrace` that sets registers took any value, and the CPU refuses one that is not canonical as the kernel loads it. Any program could.~~ Found by reading and fixed 2026-12-28 ([report](audit/2026-12-28-thread-pointer-report.md)).
 
 ## Testing and CI
 

@@ -226,6 +226,11 @@ unsafe fn threadCreate(a: *mut syscall_args) -> i64 {
     if (req.clearTid != 0 && !user_range_ok(req.clearTid, 4)) {
         return -EFAULT as i64;
     }
+    // As SYS_set_tls has it. x86-64's switch to the thread loads this into FS_BASE, where an address that is not
+    // canonical is a #GP in the kernel (SEC-29).
+    if (req.tls != 0 && !user_range_ok(req.tls, 8)) {
+        return -EFAULT as i64;
+    }
 
     // The top of the stack: x86-64's return slot, and on every architecture the write that proves the stack is really
     // there. Done before anything is linked, because an aligned stack_top can still be unmapped or read-only and a

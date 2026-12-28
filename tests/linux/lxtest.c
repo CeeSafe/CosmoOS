@@ -3716,6 +3716,14 @@ int main(int argc, char **argv)
     CHECKV(lx_clone(t_basic, g_stacks[0] + sizeof(g_stacks[0]), 0, LX_CLONE_VM | LX_CLONE_THREAD, 0, 0, 0) == -22, 0);   /* no SIGHAND: EINVAL */
     CHECKV(lx_clone(t_basic, g_stacks[0] + sizeof(g_stacks[0]), 0, THREAD_FLAGS, 0, &g_tidword[0], g_tcb) == -14, 0);   /* PARENT_SETTID to NULL */
     CHECKV(sc6(LX_clone, THREAD_FLAGS | 0x2000, 0, 0, 0, 0, 0) == -22, 0); /* CLONE_PTRACE: EINVAL */
+#if defined(__x86_64__)
+    /* A thread pointer that is no address: the kernel loads it into the CPU, which stopped it (EPERM, as arch_prctl). */
+    CHECKV(lx_clone(t_basic, g_stacks[0] + sizeof(g_stacks[0]), 0, THREAD_FLAGS, &ptid, &g_tidword[0], (void *)(1ul << 63)) == -1, 0);
+    long no_tp = sc6(LX_clone, LX_CLONE_EXIT_SIGCHLD | LX_CLONE_SETTLS, 0, 0, 0, 1ul << 63, 0);
+    if (no_tp == 0)
+        lx_exit(0);
+    CHECK(no_tp == -1);
+#endif
     /* A signal to one thread interrupts its read (EINTR); with SA_RESTART
      * the read restarts and completes with the data written afterwards. */
     CHECKV(sc2(LX_pipe2, g_pipe, 0) == 0, 0);
