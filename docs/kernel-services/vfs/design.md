@@ -1208,10 +1208,18 @@ bounds-checked (block numbers below `nblocks`, extent counts, inode
 numbers below `next_ino`, directory entry lengths) before use, and
 metadata is checksummed; corrupt or hostile images yield `-EIO`, not a
 wild pointer. `mount`/`umount` need `PRIV_MOUNT` (roadmap M5). ramfs limits a
-file to `RAMFS_MAX_FILE` (64 MiB) and a mount to `RAMFS_MAX_PAGES` (16 K
-pages, enforced by the page cache's per-mount budget since audit
-milestone 6; before it the constant was declared and unused) so a user
-program cannot exhaust RAM through `/tmp`; the cache as a whole is
+mount to `RAMFS_MAX_PAGES` (16 K pages, enforced by the page cache's
+per-mount budget since audit milestone 6) so a user program cannot
+exhaust RAM through `/tmp`. The mount that no path leads to, whose files
+are every program's shared memory (memfd, System V segments, shared
+anonymous mappings), has half of the machine's memory instead, as a
+tmpfs on Linux may take: a desktop's windows are there. What counts is
+the pages that were written, not how long a file is (at most
+`RAMFS_MAX_FILE`, 2^47 bytes, all that a program can map): a hole is read
+without a page made for it, and `vfs_punch` makes one again in a file's
+middle and frees its frames, taken out of every mapping first as a
+truncation does, though a private mapping's own copies stay
+(docs/audit/2026-12-28-memory-files-report.md). The cache as a whole is
 bounded by `pagecache_limit()` with reclaim of clean pages
 (`docs/kernel/security/design.md` §3).
 

@@ -38,10 +38,10 @@ extern "C" {
     fn arch_hv_vcpu_msr(v: *mut arch_hv_vcpu, index: u32, write: bool, value: *mut u64) -> i32;
     fn arch_hv_vcpu_inject_exception(v: *mut arch_hv_vcpu, vector: u8, hasError: bool, error: u32);
     fn arch_hv_vcpu_advance_rip(v: *mut arch_hv_vcpu, bytes: u32);
-    fn arch_hv_host_tsc() -> u64;
+    fn hv_vm_tsc(vm: *mut vm) -> u64;
+    fn hv_vm_tsc_hz(vm: *mut vm) -> u64;
     fn arch_hv_host_xstate() -> u64;
     fn arch_hv_host_cpuid(leaf: u32, sub: u32, eax: *mut u32, ebx: *mut u32, ecx: *mut u32, edx: *mut u32);
-    fn arch_clock_hz() -> u64;
     fn vm_mem_write(vm: *mut vm, gpa: u64, buf: *void, len: usize) -> i32;
     fn vlapic_msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32;
     fn vlapic_cr8(v: *mut vcpu, write: bool, value: *mut u64);
@@ -120,9 +120,7 @@ fn mulHigh(a: u64, b: u64) -> u64 {
 }
 
 /// The reference TSC page's scale: 2^64 × 10^7 / the TSC's frequency, so that (TSC × scale) >> 64 counts 100 ns.
-/// Safety: none.
-unsafe fn tscScale() -> u64 {
-    let hz = arch_clock_hz();
+fn tscScale(hz: u64) -> u64 {
     if (hz <= 10000000) {
         return 0;
     }
@@ -132,9 +130,9 @@ unsafe fn tscScale() -> u64 {
 }
 
 /// The partition's reference time, 100 ns units of the TSC (the TSC page's formula); vlapic.cee's synthetic timers'.
-/// Safety: none.
+/// Safety: `vm` is a live VM.
 @export("hv_reference_time")
-unsafe fn referenceTime() -> u64 => mulHigh(arch_hv_host_tsc(), tscScale());
+unsafe fn referenceTime(vm: *mut vm) -> u64 => mulHigh(hv_vm_tsc(vm), tscScale(hv_vm_tsc_hz(vm)));
 
 /// Hyper-V's partition MSRs (TLFS 3.13, 12.4, 12.7): the guest OS id; the hypercall page, filled with VMCALL (VMMCALL
 /// on AMD) and RET, so every hypercall exits to the owner; the reference counter, the TSC in 100 ns; its TSC page, the
@@ -179,7 +177,7 @@ unsafe fn hypervMsr(p: borrow mut vcpu, index: u32, write: bool, value: borrow m
         }
         if ((value & 1) != 0) {
             // TscSequence 1, reserved, TscScale, TscOffset 0.
-            let tsc = [1u64, tscScale(), 0u64];
+            let tsc = [1u64, tscScale(hv_vm_tsc_hz(vm)), 0u64];
             if (vm_mem_write(vm, value & ~0xFFFu64, borrow tsc as *[u64; 3] as *void, 24) != 0) {
                 return -EINVAL;
             }
@@ -190,8 +188,8 @@ unsafe fn hypervMsr(p: borrow mut vcpu, index: u32, write: bool, value: borrow m
         if (write) {
             return -EINVAL;
         }
-        value = if (index == HV_MSR_TIME_REF_COUNT) referenceTime()
-            else if (index == HV_MSR_TSC_FREQUENCY) arch_clock_hz()
+        value = if (index == HV_MSR_TIME_REF_COUNT) referenceTime(vm)
+            else if (index == HV_MSR_TSC_FREQUENCY) hv_vm_tsc_hz(vm)
             else if (index == HV_MSR_VP_INDEX) p.index as u64 else APIC_HZ;
     } else {
         return -ENODEV;
@@ -240,6 +238,11 @@ fn mtrrSlot(index: u32) -> usize? {
 
 /// A memory type an MTRR may hold: UC, WC, WT, WP or WB.
 fn mtrrType(t: u64) -> bool => t == 0 || t == 1 || t == 4 || t == 5 || t == 6;
+
+/// Whether `value` is one the CPU takes for the MTRR in slot `slot` of `vcpu.mtrr` (mtrrValid, for vcpustate.cee).
+/// Safety: none.
+@export("hv_mtrr_valid")
+unsafe fn mtrrSlotValid(slot: usize, value: u64) -> bool => mtrrValid(slot, value);
 
 /// `value` is one the CPU takes for MTRR `index` (slot `slot`): valid types, no reserved bits set (those above the
 /// physical address width are not checked: the guest's width is the host's).
@@ -351,7 +354,7 @@ unsafe fn emulateMsr(v: *mut vcpu, index: u32, write: bool) -> i32 {
         if (write) {
             rc = -EINVAL;
         } else {
-            value = arch_hv_host_tsc();
+            value = hv_vm_tsc(p.vm);
         }
     } else if (index == MSR_APIC_BASE) {
         if (!write) {

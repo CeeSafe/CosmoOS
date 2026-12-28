@@ -5695,6 +5695,11 @@ See the [history index](README.md).
   - Self-test `hv-guest-msr` (`guest_msr.S`); `tools/guest-msr-probe.py`.
   - Backlog VIRT-16 closed; VIRT-17 and VIRT-18 opened. Report:
     `docs/audit/2026-12-28-guest-msr-report.md`.
+- **Long files in memory** (2026-12-28, `memory-files`):
+  - VFS-24: a Wayland terminal's 512 MiB file, of which it writes a small part, was refused at 64 MiB.
+  - Shared memory may take half of the computer's; holes of a file in memory take none, and one can be punched.
+  - `lxtest`'s `memory_file_tests`, `test_pagecache`'s `holes`, `tools/memory-files-probe.py`.
+  - docs/audit/2026-12-28-memory-files-report.md
 - **STAR too** (2026-12-28, `guest-star`):
   - A guest's STAR that an Intel CPU refuses is the guest's #GP; it stopped the host, which
     `guest-msr-check` had missed. A guest's MSR that the rules miss now fails the vCPU's
@@ -5707,3 +5712,21 @@ See the [history index](README.md).
     `arch_prctl` did: loading one that is not canonical stopped the kernel.
   - `tptest` (CeeSafe, rc.test), `lxtest`, `lxtrace`; `tools/thread-pointer-probe.py`.
   - Backlog SEC-29 closed. Report: `docs/audit/2026-12-28-thread-pointer-report.md`.
+- **A vCPU's whole state** (2026-12-28, `vcpu-state`):
+  - `SYS_vcpu_state` (124) and `SYS_vm_state` (125): what an engine needs to suspend an x86
+    guest and resume it, here or on another host of its kind; the guest's TSC goes on from
+    where it was (TSC offsetting under VMX too).
+  - The register check of both backends is one, in CeeSafe; `sys_vcpu_irq` too.
+  - Under SVM a guest's privilege level is read from where the CPU keeps it.
+  - Self-tests `hv-guest-state` (`guest_state.S`) and `hv-state-refused`.
+  - Backlog VIRT-5 closed for x86; VIRT-19 and VIRT-20 opened. Report:
+    `docs/audit/2026-12-28-vcpu-state-report.md`.
+- **Exceptions that a host must see** (2026-12-28, `fault-loop`):
+  - A guest's #DB and #AC exit and are given back: their delivery can go on with no end, and
+    kept a host CPU for good.
+  - Under VMX: DR6 says what a #DB was; ring 3's MOV to or from a debug register is #GP; a
+    single step in an interrupt shadow no longer fails the entry. An INIT drops an event that
+    waits, and an NMI waits for one and for the IRET of the one before it. An interrupt window that
+    is no longer wanted is given up.
+  - Self-tests `hv-guest-fault` (`guest_fault.S`) and `hv-guest-nmi` (`guest_nmi.S`); `tools/guest-fault-probe.py`.
+  - Backlog VIRT-22 closed; VIRT-23 opened. Report: `docs/audit/2026-12-28-guest-fault-report.md`.

@@ -190,7 +190,9 @@
 #define SYS_setsockopt 121 /* (int h, int level, int opt, const void *val, size_t len) -> 0: an option below (NT1) */
 #define SYS_ftruncate 122 /* (int handle, uint64_t length) -> 0: the file's length; what it grew by reads as zeros */
 #define SYS_file_lock 123 /* (int handle, unsigned op, uint64_t start, uint64_t length, 0: to the end) -> 0, or for a test the kind of lock in the way; op 0 unlocks, 1 shared, 2 exclusive, |4 waits, |8 tests: bytes of a file, the open file's own */
-#define SYS_COUNT     124
+#define SYS_vcpu_state 124 /* (int vcpu, void *buf, size_t len, int set) -> the size of a vCPU's whole state, in buf if it fits; set: 0, the state is buf's (VIRT-5) */
+#define SYS_vm_state  125 /* (int vm, void *buf, size_t len, int set) -> the same of a VM's own state: before its first run and its vCPUs' (VIRT-5) */
+#define SYS_COUNT     126
 #define COSMO_VM_PROT_READ  1u
 #define COSMO_VM_PROT_WRITE 2u
 #define COSMO_VM_PROT_EXEC  4u

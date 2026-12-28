@@ -238,17 +238,6 @@ int64_t sys_vcpu_stop(struct syscall_args *a)
     return rc;
 }
 
-int64_t sys_vcpu_irq(struct syscall_args *a)
-{
-    int herr = 0;
-    struct vcpu *v = vcpu_of_err((int)a->a[0], HANDLE_RIGHT_VCPU_IRQ, &herr);
-    if (v == NULL)
-        return herr;
-    int rc = vcpu_inject(v, (unsigned)a->a[1]);
-    kobject_put(&v->obj);
-    return rc;
-}
-
 /*
  * A device in the owner (a virtio-blk, the serial line) asserts a shared
  * interrupt into the guest's distributor -- which routes it by the guest's

@@ -1,0 +1,700 @@
+// vcpustate.cee - A vCPU's and a VM's whole state, out to the owner and back in (docs/kernel-services/virtualization/
+// design.md, "A vCPU's whole state"; backlog VIRT-5). What an engine needs to suspend a guest and resume it, on this
+// host or on another one of its kind: SYS_vcpu_regs alone gives the registers an owner works with, not the FPU's, the
+// MSRs, the local APIC and its timers, or an exit that is half answered.
+//
+// Two records of 64-bit words, versioned by their first. Their owner keeps them and does not look inside. A record is
+// refused, whole, when any part of it is not one this host can run, and nothing is changed then: a guest that lost a
+// register quietly would fail later, and far from the cause. No value of a record may fault in the kernel, which loads
+// some of them into the CPU itself (XRSTOR, WRMSR, XSETBV): the owner is not trusted with that.
+//
+// The VM's record is saved last, once no vCPU runs, and restored first. It has the guest's TSC, which goes on from there:
+// the guest's time stands still between the save and the restore. Saved last, it is later than any timer that a vCPU's
+// record has as fired. A timer's due time is saved as the guest's TSC at it, so the vCPUs, saved one after the
+// other, agree about it.
+
+@header("kernel/errno.h", "kernel/handle.h", "kernel/hv.h", "kernel/kmalloc.h", "kernel/object.h", "kernel/process.h",
+    "kernel/syscall.h", "kernel/uaccess.h", "arch/hv.h", "arch/timer.h", "hv_internal.h")
+extern "C" {
+    struct handle_table;
+    struct process {
+        handles: handle_table;
+    }
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct cosmo_vcpu_regs;
+    struct arch_hv_vcpu {}
+    @cvalue("HV_VCPUS_MAX")
+    const VCPUS_MAX: usize = 4;
+    @cvalue("VINTR_WORDS")
+    const VINTR_WORDS: usize = 16;
+    struct vm {
+        lock: mutex;
+        vcpus: [*mut vcpu; VCPUS_MAX];
+        started: bool;
+        irqchip: bool;
+        hyperv: [u64; 3];
+        tsc_offset: u64;
+        tsc_hz: u64;
+    }
+    struct vcpu_ins {
+        pending: bool;
+        rep: bool;
+        down: bool;
+        size: u8;
+        addr_bytes: u8;
+        lin: u64;
+        next_rip: u64;
+    }
+    struct vcpu_mmio {
+        pending: bool;
+        size: u8;
+        reg: u8;
+        insn_len: u8;
+        dst: u8;
+        sse: bool;
+        sf: bool;
+    }
+    struct vcpu {
+        vm: *mut vm;
+        index: u32;
+        run_lock: mutex;
+        arch: *mut arch_hv_vcpu;
+        irq_lock: spinlock_t;
+        pending: [u64; VINTR_WORDS];
+        in_completion: bool;
+        in_size: u8;
+        ins: vcpu_ins;
+        mmio_completion: vcpu_mmio;
+        dead: bool;
+        mtrr: [u64; 28];
+        lapic: *mut void;
+    }
+    /// Where the backend keeps the rest (arch/hv.h); null for what it has no place for.
+    struct hv_vcpu_parts {
+        dr: *mut u64;
+        xcr0: *mut u64;
+        fpu: *mut void;
+        fpu_size: u32;
+        event: *mut u32;
+        event_error: *mut u32;
+        event_len: *mut u32;
+        shadow: *mut u64;
+        nmi_shadow: u64;
+        pdpte: *mut u64;
+        tsc_offset: *mut u64;
+    }
+    struct hv_caps {
+        present: bool;
+        name: *CChar;
+    }
+    @cname("hv_caps")
+    fn hvCaps() -> *hv_caps;
+    fn arch_hv_vcpu_parts(v: *mut arch_hv_vcpu, out: *mut hv_vcpu_parts) -> bool;
+    fn arch_hv_vcpu_get_state(v: *mut arch_hv_vcpu, out: *mut cosmo_vcpu_regs);
+    fn arch_hv_vcpu_set_state(v: *mut arch_hv_vcpu, regs: *cosmo_vcpu_regs) -> i32;
+    fn arch_hv_vcpu_msr(v: *mut arch_hv_vcpu, index: u32, write: bool, value: *mut u64) -> i32;
+    fn arch_hv_vcpu_vapic(v: *mut arch_hv_vcpu) -> *mut u32;
+    fn arch_hv_host_tsc() -> u64;
+    fn arch_hv_host_xstate() -> u64;
+    fn arch_hv_host_cpuid(leaf: u32, sub: u32, eax: *mut u32, ebx: *mut u32, ecx: *mut u32, edx: *mut u32);
+    fn arch_clock_hz() -> u64;
+    fn hv_msr_valid(index: u32, value: u64) -> bool;
+    fn hv_xcr0_valid(value: u64) -> bool;
+    fn hv_mtrr_valid(slot: usize, value: u64) -> bool;
+    fn vlapic_save(v: *mut vcpu, out: *mut u64);
+    fn vlapic_valid(saved: *u64, index: u32) -> bool;
+    fn vlapic_restore(v: *mut vcpu, saved: *u64);
+    fn kzalloc(size: usize) -> *mut void;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn process_current() -> *mut process;
+    fn handle_lookup_rights(t: *mut handle_table, h: i32, rightsNeeded: u32, missingRights: *mut bool) -> *mut kobject;
+    fn vm_from_kobject(obj: *mut kobject) -> *mut vm;
+    fn vcpu_from_kobject(obj: *mut kobject) -> *mut vcpu;
+    @cvalue("HANDLE_RIGHT_READ")
+    const HANDLE_RIGHT_READ: u32 = 1;
+    @cvalue("HANDLE_RIGHT_VCPU_REGS")
+    const HANDLE_RIGHT_VCPU_REGS: u32 = 131072;
+    @cvalue("HANDLE_RIGHT_VM_VCPU")
+    const HANDLE_RIGHT_VM_VCPU: u32 = 131072;
+    @cvalue("ENOTSUP")
+    const ENOTSUP: i32 = 95;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+}
+
+const EPERM: i32 = 1;
+const EBADF: i32 = 9;
+const EFAULT: i32 = 14;
+const EBUSY: i32 = 16;
+const EINVAL: i32 = 22;
+
+/// The records' first words, "VCPUSTA1" and "VMSTATE1" as big-endian numbers: their last letter is the version.
+const VCPU_MAGIC: u64 = 0x5643505553544131;
+const VM_MAGIC: u64 = 0x564D535441544531;
+
+// A vCPU's record, in words. The FPU's area follows the last.
+const C_MAGIC: usize = 0;
+const C_WORDS: usize = 1;
+const C_BACKEND: usize = 2; // the first letter of the backend's name
+const C_INDEX: usize = 3;
+const C_REGS: usize = 4; // struct cosmo_vcpu_regs, 56 words
+const REGS_WORDS: usize = 56;
+const REG_DR7: usize = 45;
+const REG_PENDING: usize = 46;
+const C_DR: usize = 60; // DR0-DR3
+const C_XCR0: usize = 64;
+const C_EVENT: usize = 65; // the event to inject, and its error code in the upper half
+const C_EVENT_LEN: usize = 66;
+const C_SHADOW: usize = 67;
+const C_PDPTE: usize = 68;
+const C_FLAGS: usize = 72;
+const C_SIZES: usize = 73; // a byte each: in_size, the INS's size and addr_bytes, the MMIO's size, reg, insn_len, dst
+const C_INS_LIN: usize = 74;
+const C_INS_NEXT: usize = 75;
+const C_PENDING: usize = 76; // 4 words, the vectors made pending on a vCPU without an APIC
+const C_MSRS: usize = 80;    // MSRS, in its order
+const MSR_COUNT: usize = 10;
+const C_TPR: usize = 90; // of a vCPU without an APIC, where the backend shadows it
+const C_MTRR: usize = 92;
+const MTRR_COUNT: usize = 28;
+const C_LAPIC: usize = 120; // vlapic.cee's 72 words
+const C_FPU: usize = 192;
+
+const F_DEAD: u64 = 1;
+const F_IN: u64 = 2;
+const F_INS: u64 = 4;
+const F_INS_REP: u64 = 8;
+const F_INS_DOWN: u64 = 16;
+const F_MMIO: u64 = 32;
+const F_MMIO_SSE: u64 = 64;
+const F_MMIO_SF: u64 = 128;
+const F_LAPIC: u64 = 256;
+const F_ALL: u64 = 511;
+
+/// The backend's MSRs beyond the segment bases, which the registers have: STAR, LSTAR, CSTAR, SFMASK, KERNEL_GS_BASE,
+/// TSC_AUX, PAT, SYSENTER_CS, _ESP and _EIP.
+fn msrAt(i: usize) -> u32 {
+    let all: [u32; MSR_COUNT] = [
+        0xC0000081, 0xC0000082, 0xC0000083, 0xC0000084, 0xC0000102, 0xC0000103, 0x277, 0x174, 0x175, 0x176,
+    ];
+    return all[i];
+}
+
+// The FPU's area (SDM 13.4): MXCSR at byte 24; with XSAVE a header at 512, XSTATE_BV and then 56 bytes that XRSTOR of
+// the standard form wants zero.
+const FPU_MXCSR_WORD: usize = 3;
+const FPU_HEADER_WORD: usize = 64;
+const FPU_LEGACY: u32 = 512;
+
+// A VM's record, in words.
+const V_MAGIC: usize = 0;
+const V_WORDS: usize = 1;
+const V_BACKEND: usize = 2;
+const V_IRQCHIP: usize = 3;
+const V_TSC: usize = 4;
+const V_HZ: usize = 5;
+const V_HYPERV: usize = 6;
+const V_VENDOR: usize = 9;
+const V_FEATURES: usize = 10; // FEATURE_WORDS
+/// The last of them, which must be the same and not only had: the area's size and the widths of addresses.
+const SAME_WORDS: usize = 2;
+const FEATURE_WORDS: usize = 9;
+const VM_WORDS: usize = 20;
+
+/// The virtual-APIC page's TPR, in 32-bit words.
+const VAPIC_TPR: usize = 32;
+
+/// The guest's TSC now.
+/// Safety: `vm` is a live VM.
+@export("hv_vm_tsc")
+unsafe fn vmTsc(vm: *mut vm) -> u64 => arch_hv_host_tsc().wrappingAdd(Ptr.toBorrow(vm).tsc_offset);
+
+/// The rate the guest was told its TSC runs at: the host's, unless it came from another whose rate measured otherwise.
+/// Safety: `vm` is a live VM.
+@export("hv_vm_tsc_hz")
+unsafe fn vmTscHz(vm: *mut vm) -> u64 {
+    let hz = Ptr.toBorrow(vm).tsc_hz;
+    return if (hz != 0) hz else arch_clock_hz();
+}
+
+/// A new vCPU's TSC is its VM's. False when the backend cannot do that.
+/// Safety: `v` is a live vCPU that does not run, `vm` its VM, whose lock is held.
+@export("vcpu_give_tsc")
+unsafe fn giveTsc(vm: *mut vm, v: *mut vcpu) -> bool {
+    let offset = Ptr.toBorrow(vm).tsc_offset;
+    var room = [0u64; PARTS_WORDS];
+    let at = borrow mut room as *mut [u64; PARTS_WORDS] as *mut hv_vcpu_parts;
+    if (offset == 0 || !arch_hv_vcpu_parts(Ptr.toBorrow(v).arch, at)) {
+        return offset == 0;
+    }
+    let to = Ptr.toBorrow(at as *hv_vcpu_parts).tsc_offset;
+    if (to.isNull()) {
+        return false;
+    }
+    to.write(offset);
+    return true;
+}
+
+/// A struct hv_vcpu_parts' room: eleven words, zeroed.
+const PARTS_WORDS: usize = 11;
+
+/// Safety: none.
+unsafe fn backend() -> u64 => Ptr.toBorrow(Ptr.toBorrow(hvCaps()).name as *u8) as u64;
+
+fn bit(on: bool, flag: u64) -> u64 => if (on) flag else 0;
+
+/// Byte `n` of `w`.
+fn byteOf(w: u64, n: u64) -> u8 => truncate<u8>(w >> (8 * n));
+
+// --- a vCPU ---
+
+/// The words of a vCPU's record on this host.
+fn vcpuWords(parts: borrow hv_vcpu_parts) -> usize => C_FPU + (parts.fpu_size / 8) as usize;
+
+/// The state of `v` into `w`, zeroed. -ENOTSUP for a vCPU whose state the backend cannot give whole: one that has
+/// breakpoints set, where the backend does not keep their addresses.
+/// Safety: `v` is a live vCPU, its run lock held, `parts` its parts, `w` vcpuWords(parts) words.
+unsafe fn save(v: *mut vcpu, parts: borrow hv_vcpu_parts, w: *mut u64) -> i32 {
+    let p = Ptr.toBorrowMut(v);
+    arch_hv_vcpu_get_state(p.arch, w.add(C_REGS) as *mut cosmo_vcpu_regs);
+    w.add(C_REGS + REG_PENDING).write(0xFFFFFFFFFFFFFFFF); // what the last entry offered: not state, a set ignores it
+    if (parts.dr.isNull() && (w.add(C_REGS + REG_DR7).read() & 0xFF) != 0) {
+        return -ENOTSUP;
+    }
+    w.add(C_MAGIC).write(VCPU_MAGIC);
+    w.add(C_WORDS).write(vcpuWords(parts) as u64);
+    w.add(C_BACKEND).write(backend());
+    w.add(C_INDEX).write(p.index as u64);
+    for (i in 0..4usize) {
+        if (!parts.dr.isNull()) {
+            w.add(C_DR + i).write(parts.dr.add(i).read());
+        }
+        if (!parts.pdpte.isNull()) {
+            w.add(C_PDPTE + i).write(parts.pdpte.add(i).read());
+        }
+    }
+    w.add(C_XCR0).write(parts.xcr0.read());
+    if ((parts.event.read() >> 31) != 0) { // what a CPU leaves of one that it delivered is nothing
+        w.add(C_EVENT).write(parts.event.read() as u64 | (parts.event_error.read() as u64 << 32));
+        if (!parts.event_len.isNull()) {
+            w.add(C_EVENT_LEN).write(parts.event_len.read() as u64);
+        }
+    }
+    w.add(C_SHADOW).write(parts.shadow.read());
+    let ins = borrow p.ins;
+    let mmio = borrow p.mmio_completion;
+    w.add(C_FLAGS).write(
+        bit(p.dead, F_DEAD) | bit(p.in_completion, F_IN) | bit(ins.pending, F_INS) | bit(ins.rep, F_INS_REP) |
+            bit(ins.down, F_INS_DOWN) | bit(mmio.pending, F_MMIO) | bit(mmio.sse, F_MMIO_SSE) |
+            bit(mmio.sf, F_MMIO_SF) | bit(!p.lapic.isNull(), F_LAPIC),
+    );
+    w.add(C_SIZES).write(
+        p.in_size as u64 | (ins.size as u64 << 8) | (ins.addr_bytes as u64 << 16) | (mmio.size as u64 << 24) |
+            (mmio.reg as u64 << 32) | (mmio.insn_len as u64 << 40) | (mmio.dst as u64 << 48),
+    );
+    w.add(C_INS_LIN).write(ins.lin);
+    w.add(C_INS_NEXT).write(ins.next_rip);
+    for (i in 0..MSR_COUNT) {
+        var value: u64 = 0;
+        if (arch_hv_vcpu_msr(p.arch, msrAt(i), false, borrow mut value as *mut u64) == 0) {
+            w.add(C_MSRS + i).write(value);
+        }
+    }
+    for (i in 0..MTRR_COUNT) {
+        w.add(C_MTRR + i).write(p.mtrr[i]);
+    }
+    if (!p.lapic.isNull()) {
+        vlapic_save(v, w.add(C_LAPIC));
+    } else {
+        let lock = borrow mut p.irq_lock as *mut spinlock_t;
+        let s = spin_lock_irqsave(lock);
+        for (i in 0..4usize) {
+            w.add(C_PENDING + i).write(p.pending[i]);
+        }
+        spin_unlock_irqrestore(lock, s);
+        let vapic = arch_hv_vcpu_vapic(p.arch);
+        if (!vapic.isNull()) {
+            w.add(C_TPR).write((vapic.add(VAPIC_TPR).read() & 0xFF) as u64);
+        }
+    }
+    for (i in 0..(parts.fpu_size / 8) as usize) {
+        w.add(C_FPU + i).write((parts.fpu as *u64).add(i).read());
+    }
+    return 0;
+}
+
+/// Whether the FPU's area is one that XRSTOR (or FXRSTOR) loads: a set bit where it wants none is a #GP, in the kernel.
+/// Safety: `area` holds `size` bytes.
+unsafe fn fpuValid(area: *u64, size: u32) -> bool {
+    var a: u32 = 0;
+    var b: u32 = 0;
+    var c: u32 = 0;
+    var d: u32 = 0;
+    arch_hv_host_cpuid(0x80000001, 0, borrow mut a as *mut u32, borrow mut b as *mut u32, borrow mut c as *mut u32,
+        borrow mut d as *mut u32);
+    let misaligned: u64 = if ((c & (1 << 7)) != 0) 1 << 17 else 0; // MXCSR.MM, where the CPU has AMD's MisAlignSse
+    if ((area.add(FPU_MXCSR_WORD).read() & 0xFFFF0000 & ~misaligned) != 0) {
+        return false; // MXCSR's reserved bits; the upper half is its mask, which is not loaded
+    }
+    if (size <= FPU_LEGACY) {
+        return true;
+    }
+    var i: usize = 1;
+    while (i < 8) { // XCOMP_BV, whose set top bit is the compacted form, and the reserved bytes
+        if (area.add(FPU_HEADER_WORD + i).read() != 0) {
+            return false;
+        }
+        i += 1;
+    }
+    return (area.add(FPU_HEADER_WORD).read() & ~arch_hv_host_xstate()) == 0;
+}
+
+fn accessSize(n: u8) -> bool => n == 1 || n == 2 || n == 4 || n == 8;
+
+/// Whether `w` is a state this vCPU can have, but for its registers, which arch_hv_vcpu_set_state judges.
+/// Safety: as save.
+unsafe fn valid(v: *mut vcpu, parts: borrow hv_vcpu_parts, w: *u64) -> bool {
+    let p = Ptr.toBorrow(v as *vcpu);
+    let flags = w.add(C_FLAGS).read();
+    if (w.add(C_MAGIC).read() != VCPU_MAGIC || w.add(C_WORDS).read() != vcpuWords(parts) as u64 ||
+        w.add(C_BACKEND).read() != backend() || w.add(C_INDEX).read() != p.index as u64 || (flags & ~F_ALL) != 0 ||
+        ((flags & F_LAPIC) != 0) != !p.lapic.isNull()) {
+        return false;
+    }
+    let xcr0 = w.add(C_XCR0).read();
+    if (if (arch_hv_host_xstate() != 0) !hv_xcr0_valid(xcr0) else xcr0 != 3) {
+        return false; // without XSAVE XCR0 is what the reset gave it, and is not loaded
+    }
+    let event = w.add(C_EVENT).read() & 0xFFFFFFFF;
+    if ((event & 0x7FFFF000) != 0 || (event != 0 && (event >> 31) == 0) || w.add(C_EVENT_LEN).read() > 15) {
+        return false;
+    }
+    // VMX: STI, MOV SS, SMI (never here) and NMI; SVM: the shadow, and the guest's interrupt flag, which is read-only.
+    if ((w.add(C_SHADOW).read() & ~0xBu64) != 0) {
+        return false;
+    }
+    let sizes = w.add(C_SIZES).read();
+    if ((flags & F_IN) != 0 && (!accessSize(byteOf(sizes, 0)) || byteOf(sizes, 0) == 8)) {
+        return false;
+    }
+    if ((flags & F_INS) != 0 && (!accessSize(byteOf(sizes, 1)) || byteOf(sizes, 1) == 8 ||
+        !accessSize(byteOf(sizes, 2)) || byteOf(sizes, 2) == 1)) {
+        return false;
+    }
+    if ((flags & F_MMIO) != 0 && (!accessSize(byteOf(sizes, 3)) || byteOf(sizes, 4) > 31 || byteOf(sizes, 5) > 15 ||
+        (byteOf(sizes, 6) != 0 && !accessSize(byteOf(sizes, 6))))) {
+        return false;
+    }
+    for (i in 0..MSR_COUNT) {
+        let value = w.add(C_MSRS + i).read();
+        var had: u64 = 0;
+        let has = arch_hv_vcpu_msr(p.arch, msrAt(i), false, borrow mut had as *mut u64) == 0;
+        if (if (has) !hv_msr_valid(msrAt(i), value) else value != 0) {
+            return false;
+        }
+    }
+    for (i in 0..MTRR_COUNT) {
+        if (!hv_mtrr_valid(i, w.add(C_MTRR + i).read())) {
+            return false;
+        }
+    }
+    if ((flags & F_LAPIC) != 0 && !vlapic_valid(w.add(C_LAPIC), p.index)) {
+        return false;
+    }
+    if ((w.add(C_PENDING).read() & 0xFFFFFFFF) != 0 || w.add(C_TPR).read() > 0xFF) {
+        return false; // vectors 0 to 31 are exceptions, never pending
+    }
+    return fpuValid(w.add(C_FPU), parts.fpu_size);
+}
+
+/// The state of `v` from `w`: 0, or -EINVAL and nothing changed.
+/// Safety: as save.
+unsafe fn restore(v: *mut vcpu, parts: borrow hv_vcpu_parts, w: *u64) -> i32 {
+    if (!valid(v, parts, w)) {
+        return -EINVAL;
+    }
+    let p = Ptr.toBorrowMut(v);
+    if (arch_hv_vcpu_set_state(p.arch, w.add(C_REGS) as *cosmo_vcpu_regs) != 0) {
+        return -EINVAL; // it changes nothing it refuses
+    }
+    for (i in 0..4usize) {
+        if (!parts.dr.isNull()) {
+            parts.dr.add(i).write(w.add(C_DR + i).read());
+        }
+        if (!parts.pdpte.isNull()) {
+            parts.pdpte.add(i).write(w.add(C_PDPTE + i).read());
+        }
+    }
+    parts.xcr0.write(w.add(C_XCR0).read());
+    let event = w.add(C_EVENT).read();
+    parts.event.write(truncate<u32>(event));
+    parts.event_error.write(truncate<u32>(event >> 32));
+    if (!parts.event_len.isNull()) {
+        parts.event_len.write(truncate<u32>(w.add(C_EVENT_LEN).read()));
+    }
+    parts.shadow.write(w.add(C_SHADOW).read());
+    let flags = w.add(C_FLAGS).read();
+    let sizes = w.add(C_SIZES).read();
+    p.dead = (flags & F_DEAD) != 0;
+    p.in_completion = (flags & F_IN) != 0;
+    p.in_size = byteOf(sizes, 0);
+    p.ins.pending = (flags & F_INS) != 0;
+    p.ins.rep = (flags & F_INS_REP) != 0;
+    p.ins.down = (flags & F_INS_DOWN) != 0;
+    p.ins.size = byteOf(sizes, 1);
+    p.ins.addr_bytes = byteOf(sizes, 2);
+    p.ins.lin = w.add(C_INS_LIN).read();
+    p.ins.next_rip = w.add(C_INS_NEXT).read();
+    p.mmio_completion.pending = (flags & F_MMIO) != 0;
+    p.mmio_completion.sse = (flags & F_MMIO_SSE) != 0;
+    p.mmio_completion.sf = (flags & F_MMIO_SF) != 0;
+    p.mmio_completion.size = byteOf(sizes, 3);
+    p.mmio_completion.reg = byteOf(sizes, 4);
+    p.mmio_completion.insn_len = byteOf(sizes, 5);
+    p.mmio_completion.dst = byteOf(sizes, 6);
+    for (i in 0..MSR_COUNT) {
+        var value = w.add(C_MSRS + i).read();
+        let _ = arch_hv_vcpu_msr(p.arch, msrAt(i), true, borrow mut value as *mut u64);
+    }
+    for (i in 0..MTRR_COUNT) {
+        p.mtrr[i] = w.add(C_MTRR + i).read();
+    }
+    for (i in 0..(parts.fpu_size / 8) as usize) {
+        (parts.fpu as *mut u64).add(i).write(w.add(C_FPU + i).read());
+    }
+    if ((flags & F_LAPIC) != 0) {
+        vlapic_restore(v, w.add(C_LAPIC));
+        return 0;
+    }
+    let lock = borrow mut p.irq_lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    for (i in 0..4usize) {
+        p.pending[i] = w.add(C_PENDING + i).read();
+    }
+    spin_unlock_irqrestore(lock, s);
+    let vapic = arch_hv_vcpu_vapic(p.arch);
+    if (!vapic.isNull()) {
+        vapic.add(VAPIC_TPR).write(truncate<u32>(w.add(C_TPR).read()));
+    }
+    return 0;
+}
+
+/// The state of `v` into `buf`, or from it. A read answers the record's size in bytes, and fills `buf` only if it is
+/// that large; a write answers 0. -ENOTSUP where the backend has no such state (AArch64).
+/// Safety: `v` is a live vCPU; `buf` holds `len` bytes, 8-aligned.
+@export("vcpu_state")
+unsafe fn vcpuState(v: *mut vcpu, buf: *mut void, len: usize, set: bool) -> i64 {
+    let p = Ptr.toBorrowMut(v);
+    var room = [0u64; PARTS_WORDS];
+    let at = borrow mut room as *mut [u64; PARTS_WORDS] as *mut hv_vcpu_parts;
+    let lock = borrow mut p.run_lock as *mut mutex;
+    mutex_lock(lock);
+    var rc: i64 = -ENOTSUP as i64;
+    if (arch_hv_vcpu_parts(p.arch, at)) {
+        let parts = Ptr.toBorrow(at as *hv_vcpu_parts);
+        let size = vcpuWords(parts) * 8;
+        if (set) {
+            rc = (if (len != size) -EINVAL else restore(v, parts, buf as *u64)) as i64;
+        } else {
+            rc = truncate<i64>(size);
+            if (len >= size) {
+                let saved = save(v, parts, buf as *mut u64);
+                rc = if (saved != 0) saved as i64 else rc;
+            }
+        }
+    }
+    mutex_unlock(lock);
+    return rc;
+}
+
+// --- a VM ---
+
+/// What the CPU has that a guest may have found and use, two feature registers a word: leaf 1's ECX and EDX, leaf 7's
+/// EBX and ECX, and EDX, the extended leaf 1's ECX and EDX, XCR0's components, leaf 7.1's EAX and EDX, the extended leaf
+/// 8's EBX with XSAVEOPT (leaf 0xD.1, what cpuid.cee tells of it); then the area's size, and the addresses' widths.
+/// Safety: `out` holds FEATURE_WORDS words.
+unsafe fn features(out: *mut u64) {
+    var a: u32 = 0;
+    var b: u32 = 0;
+    var c: u32 = 0;
+    var d: u32 = 0;
+    arch_hv_host_cpuid(1, 0, borrow mut a as *mut u32, borrow mut b as *mut u32, borrow mut c as *mut u32,
+        borrow mut d as *mut u32);
+    out.write((c & ~(1u32 << 27)) as u64 | (d as u64 << 32)); // OSXSAVE is the system's, not the CPU's
+    arch_hv_host_cpuid(7, 0, borrow mut a as *mut u32, borrow mut b as *mut u32, borrow mut c as *mut u32,
+        borrow mut d as *mut u32);
+    out.add(1).write(b as u64 | (c as u64 << 32));
+    out.add(2).write(d as u64);
+    arch_hv_host_cpuid(0x80000001, 0, borrow mut a as *mut u32, borrow mut b as *mut u32, borrow mut c as *mut u32,
+        borrow mut d as *mut u32);
+    out.add(3).write(c as u64 | (d as u64 << 32));
+    out.add(4).write(arch_hv_host_xstate());
+    arch_hv_host_cpuid(7, 1, borrow mut a as *mut u32, borrow mut b as *mut u32, borrow mut c as *mut u32,
+        borrow mut d as *mut u32);
+    out.add(5).write(a as u64 | (d as u64 << 32));
+    arch_hv_host_cpuid(0x80000008, 0, borrow mut a as *mut u32, borrow mut b as *mut u32, borrow mut c as *mut u32,
+        borrow mut d as *mut u32);
+    let widths = (a & 0xFFFF) as u64;
+    let more = b as u64;
+    arch_hv_host_cpuid(0xD, 1, borrow mut a as *mut u32, borrow mut b as *mut u32, borrow mut c as *mut u32,
+        borrow mut d as *mut u32);
+    let xsave = arch_hv_host_xstate() != 0;
+    out.add(6).write(more | (if (xsave) (a & 1) as u64 << 32 else 0));
+    arch_hv_host_cpuid(0xD, 0, borrow mut a as *mut u32, borrow mut b as *mut u32, borrow mut c as *mut u32,
+        borrow mut d as *mut u32);
+    out.add(7).write(if (xsave) b as u64 else 0);
+    out.add(8).write(widths);
+}
+
+/// Safety: none.
+unsafe fn vendor() -> u64 {
+    var a: u32 = 0;
+    var b: u32 = 0;
+    var c: u32 = 0;
+    var d: u32 = 0;
+    arch_hv_host_cpuid(0, 0, borrow mut a as *mut u32, borrow mut b as *mut u32, borrow mut c as *mut u32,
+        borrow mut d as *mut u32);
+    return b as u64 | (d as u64 << 32);
+}
+
+/// Whether two rates of a TSC are the same but for how well each was measured: within 250 parts in a million.
+fn sameRate(a: u64, b: u64) -> bool {
+    let apart = if (a > b) a - b else b - a;
+    return a != 0 && b != 0 && apart <= b / 4000;
+}
+
+/// Whether a VM saved as `w` can go on here: the same backend and maker of CPU, every feature its guest may have found,
+/// and a TSC of the same rate.
+/// Safety: `w` holds VM_WORDS words.
+unsafe fn vmValid(irqchip: bool, w: *u64) -> bool {
+    if (w.add(V_MAGIC).read() != VM_MAGIC || w.add(V_WORDS).read() != VM_WORDS as u64 ||
+        w.add(V_BACKEND).read() != backend() || w.add(V_IRQCHIP).read() != bit(irqchip, 1) ||
+        w.add(V_VENDOR).read() != vendor() || (w.add(V_TSC).read() >> 62) != 0 ||
+        !sameRate(w.add(V_HZ).read(), arch_clock_hz())) {
+        return false;
+    }
+    var here = [0u64; FEATURE_WORDS];
+    features(borrow mut here[0] as *mut u64);
+    for (i in 0..FEATURE_WORDS) {
+        let had = w.add(V_FEATURES + i).read();
+        if ((had & ~here[i]) != 0 || (i >= FEATURE_WORDS - SAME_WORDS && had != here[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The state of `vm` into `buf`, or from it, as vcpuState. It is given before the VM first runs (-EBUSY after), and
+/// before its vCPUs' states; those it already has get its TSC, and so does each made later.
+/// Safety: `vm` is a live VM; `buf` holds `len` bytes, 8-aligned.
+@export("vm_state")
+unsafe fn vmState(vm: *mut vm, buf: *mut void, len: usize, set: bool) -> i64 {
+    if (backend() == 'e' as u64) {
+        return -ENOTSUP as i64; // AArch64's EL2
+    }
+    let size = VM_WORDS * 8;
+    if (set && len != size) {
+        return -EINVAL as i64;
+    }
+    if (!set && len < size) {
+        return truncate<i64>(size);
+    }
+    let p = Ptr.toBorrowMut(vm);
+    let w = buf as *mut u64;
+    let lock = borrow mut p.lock as *mut mutex;
+    mutex_lock(lock);
+    if (!set) {
+        w.add(V_MAGIC).write(VM_MAGIC);
+        w.add(V_WORDS).write(VM_WORDS as u64);
+        w.add(V_BACKEND).write(backend());
+        w.add(V_IRQCHIP).write(bit(p.irqchip, 1));
+        w.add(V_TSC).write(vmTsc(vm));
+        w.add(V_HZ).write(vmTscHz(vm));
+        for (i in 0..3usize) {
+            w.add(V_HYPERV + i).write(p.hyperv[i]);
+        }
+        w.add(V_VENDOR).write(vendor());
+        features(w.add(V_FEATURES));
+        mutex_unlock(lock);
+        return truncate<i64>(size);
+    }
+    var rc: i32 = 0;
+    if (p.started) {
+        rc = -EBUSY;
+    } else if (!vmValid(p.irqchip, w as *u64)) {
+        rc = -EINVAL;
+    } else {
+        let before = p.tsc_offset;
+        p.tsc_offset = w.add(V_TSC).read().wrappingSub(arch_hv_host_tsc());
+        for (i in 0..VCPUS_MAX) {
+            if (!p.vcpus[i].isNull() && !giveTsc(vm, p.vcpus[i])) {
+                rc = -ENOTSUP; // the CPU cannot give a guest a TSC of its own: no vCPU has got one
+            }
+        }
+        if (rc != 0) {
+            p.tsc_offset = before;
+        } else {
+            p.tsc_hz = w.add(V_HZ).read();
+            for (i in 0..3usize) {
+                p.hyperv[i] = w.add(V_HYPERV + i).read();
+            }
+        }
+    }
+    mutex_unlock(lock);
+    return rc as i64;
+}
+
+// --- the calls ---
+
+/// The longest record: a vCPU's, with the largest area the FPU's state may take (x86/fpu.h).
+const LONGEST: usize = 192 * 8 + 4096;
+
+/// SYS_vcpu_state and SYS_vm_state: (handle, buf, len, set), the record through a buffer of the kernel's.
+/// Safety: the syscall layer's arguments.
+unsafe fn stateCall(a: *mut syscall_args, ofVcpu: bool) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    let user = args.a[1];
+    let set = args.a[3] != 0;
+    if (set && args.a[2] > LONGEST as u64) {
+        return -EINVAL as i64;
+    }
+    let len = if (args.a[2] > LONGEST as u64) LONGEST else args.a[2] as usize;
+    let p = Ptr.toBorrowMut(process_current());
+    let right = if (!set) HANDLE_RIGHT_READ else if (ofVcpu) HANDLE_RIGHT_VCPU_REGS else HANDLE_RIGHT_VM_VCPU;
+    var noRights = false;
+    let obj = handle_lookup_rights(borrow mut p.handles as *mut handle_table, truncate<i32>(args.a[0]), right,
+        borrow mut noRights as *mut bool);
+    if (obj.isNull()) {
+        return (if (noRights) -EPERM else -EBADF) as i64;
+    }
+    let vm = if (ofVcpu) 0 as *mut vm else vm_from_kobject(obj);
+    let v = if (ofVcpu) vcpu_from_kobject(obj) else 0 as *mut vcpu;
+    var rc: i64 = -EBADF as i64;
+    if (!vm.isNull() || !v.isNull()) {
+        let buf = kzalloc(LONGEST);
+        if (buf.isNull()) {
+            rc = -ENOMEM as i64;
+        } else if (set && copy_from_user(buf, user, len) != 0) {
+            rc = -EFAULT as i64;
+        } else {
+            rc = if (ofVcpu) vcpuState(v, buf, len, set) else vmState(vm, buf, len, set);
+            if (!set && rc > 0 && rc <= truncate<i64>(len) && copy_to_user(user, buf as *void, truncate<usize>(rc)) != 0) {
+                rc = -EFAULT as i64;
+            }
+        }
+        kfree(buf);
+    }
+    kobject_put(obj);
+    return rc;
+}
+
+/// Safety: the syscall layer's arguments.
+@export("sys_vcpu_state")
+unsafe fn sysVcpuState(a: *mut syscall_args) -> i64 => stateCall(a, true);
+
+/// Safety: the syscall layer's arguments.
+@export("sys_vm_state")
+unsafe fn sysVmState(a: *mut syscall_args) -> i64 => stateCall(a, false);

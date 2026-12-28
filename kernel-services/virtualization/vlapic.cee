@@ -40,6 +40,11 @@ extern "C" {
     }
     struct waitqueue;
     struct cosmo_vcpu_regs;
+    struct hv_vcpu_parts {
+        event: *mut u32;
+        shadow: *mut u64;
+        nmi_shadow: u64;
+    }
     struct hv_kick {
         stop: u32;
         in_guest: u32;
@@ -81,6 +86,7 @@ extern "C" {
     fn arch_hv_vcpu_vapic(v: *mut arch_hv_vcpu) -> *mut u32;
     fn arch_hv_vcpu_get_state(v: *mut arch_hv_vcpu, out: *mut cosmo_vcpu_regs);
     fn arch_hv_vcpu_set_state(v: *mut arch_hv_vcpu, regs: *cosmo_vcpu_regs) -> i32;
+    fn arch_hv_vcpu_parts(v: *mut arch_hv_vcpu, out: *mut hv_vcpu_parts) -> bool;
     fn arch_hv_vcpu_inject_exception(v: *mut arch_hv_vcpu, vector: u8, hasError: bool, error: u32);
     fn timer_setup(t: *mut timer, run: extern "C" fn(*mut timer, *mut void), arg: *mut void);
     fn timer_start(t: *mut timer, delayNs: u64);
@@ -88,8 +94,8 @@ extern "C" {
     fn timer_cancel_sync(t: *mut timer) -> bool;
     fn clock_now_ns() -> u64;
     fn arch_clock_hz() -> u64;
-    fn arch_hv_host_tsc() -> u64;
-    fn hv_reference_time() -> u64;
+    fn hv_vm_tsc(vm: *mut vm) -> u64;
+    fn hv_reference_time(vm: *mut vm) -> u64;
     fn vm_mem_read(vm: *mut vm, gpa: u64, buf: *mut void, len: usize) -> i32;
     fn vm_mem_write(vm: *mut vm, gpa: u64, buf: *void, len: usize) -> i32;
     fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
@@ -188,8 +194,7 @@ struct Lapic {
     lvt: [u32; LVT_COUNT];
     initial: u32;
     divide: u32;
-    /// When the count started (one-shot, periodic), and when the armed timer is due; `armed` false: not armed.
-    startNs: u64;
+    /// When the armed timer is due; `armed` false: not armed.
     dueNs: u64;
     armed: bool;
     tscDeadline: u64;
@@ -332,24 +337,33 @@ fn divisor(divide: u32) -> u64 {
 
 fn timerMode(l: borrow Lapic) -> u32 => (l.lvt[LVT_TIMER] >> 17) & 3;
 
-/// The current count: what the initial count has come down to at one count a nanosecond over the divisor.
+/// The current count: what is left until the timer is due, at one count a nanosecond over the divisor.
 fn currentCount(l: borrow Lapic, now: u64) -> u32 {
     if (!l.armed || timerMode(l) == TIMER_TSC_DEADLINE || l.initial == 0) {
         return 0;
     }
-    let elapsed = if (now > l.startNs) (now - l.startNs) / divisor(l.divide) else 0;
-    return if (elapsed >= l.initial as u64) 0 else l.initial - truncate<u32>(elapsed);
+    let by = divisor(l.divide);
+    let left = if (l.dueNs > now) (l.dueNs - now + by - 1) / by else 0;
+    return if (left >= l.initial as u64) l.initial else truncate<u32>(left);
 }
 
-/// Nanoseconds to a TSC deadline (at least 1), from the host's TSC and its rate (the guest's TSC is the host's).
+/// Nanoseconds to a TSC deadline (at least 1), from the guest's TSC and the host's rate, which the guest's runs at; at
+/// most about 146 years, so that a time can be added.
 fn tscToNs(deadline: u64, now: u64, hz: u64) -> u64 {
     if (deadline <= now || hz == 0) {
         return 1;
     }
     let delta = deadline - now;
+    if (delta / hz >= 4600000000) {
+        return 4600000000000000000;
+    }
     let ns = (delta / hz) * 1000000000 + (delta % hz) * 1000000000 / hz;
     return if (ns == 0) 1 else ns;
 }
+
+/// The TSC that is `ns` nanoseconds after `tsc`: tscToNs's inverse.
+fn nsToTsc(ns: u64, tsc: u64, hz: u64) -> u64 =>
+    tsc.saturatingAdd((ns / 1000000000).saturatingMul(hz).saturatingAdd((ns % 1000000000) * hz / 1000000000));
 
 // --- the record, the lock and the vCPU ---
 
@@ -433,7 +447,7 @@ unsafe fn stimerSet(v: *mut vcpu, l: borrow mut Lapic, i: usize, now: u64) {
     if (l.stArmed[i]) {
         var wait = count;
         if ((config & ST_PERIODIC) == 0) {
-            let ref = hv_reference_time();
+            let ref = hv_reference_time(Ptr.toBorrow(v).vm);
             wait = if (count > ref) count - ref else 0;
         }
         l.stDueNs[i] = now + (if (wait > ST_LONGEST) ST_LONGEST else wait) * 100;
@@ -499,7 +513,6 @@ unsafe fn expire(t: *mut timer, arg: *mut void) {
         let mode = timerMode(l);
         if (mode == TIMER_PERIODIC && l.initial != 0) {
             let period = l.initial as u64 * divisor(l.divide);
-            l.startNs = l.dueNs;
             l.dueNs += period;
         } else {
             l.armed = false;
@@ -519,7 +532,7 @@ unsafe fn expire(t: *mut timer, arg: *mut void) {
             } else {
                 // Its message is written before the next entry, in thread context (post).
                 l.stPending |= 1u32 << truncate<u32>(i);
-                l.stExpiry[i] = if ((l.stConfig[i] & ST_PERIODIC) == 0) l.stCount[i] else hv_reference_time();
+                l.stExpiry[i] = if ((l.stConfig[i] & ST_PERIODIC) == 0) l.stCount[i] else hv_reference_time(Ptr.toBorrow(v).vm);
             }
             fired = true;
             if ((l.stConfig[i] & ST_PERIODIC) != 0) {
@@ -582,7 +595,7 @@ unsafe fn post(v: *mut vcpu) {
             continue;
         }
         // The payload first, the header (its type, which makes the slot full) last.
-        let body = [0u64, i as u64, expiry[i], hv_reference_time()];
+        let body = [0u64, i as u64, expiry[i], hv_reference_time(Ptr.toBorrow(v).vm)];
         let header = HV_MESSAGE_TIMER_EXPIRED | (HV_TIMER_PAYLOAD << 32);
         if (vm_mem_write(vm, slot + 8, borrow body as *[u64; 4] as *void, 32) == 0 &&
             vm_mem_write(vm, slot, borrow header as *u64 as *void, 8) == 0) {
@@ -775,7 +788,6 @@ unsafe fn writeReg(
     } else if (off == 0x380) {
         if (timerMode(l) != TIMER_TSC_DEADLINE) {
             l.initial = value;
-            l.startNs = now;
             if (value == 0) {
                 disarm(v, l);
             } else {
@@ -943,7 +955,7 @@ unsafe fn msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32 {
             if (w == 0) {
                 disarm(v, l);
             } else {
-                arm(v, l, now, tscToNs(w, arch_hv_host_tsc(), arch_clock_hz()));
+                arm(v, l, now, tscToNs(w, hv_vm_tsc(Ptr.toBorrow(v).vm), arch_clock_hz()));
             }
         }
     } else if (!x2(l)) {
@@ -1084,11 +1096,12 @@ unsafe fn startupIpi(v: *mut vcpu, ipi: borrow Ipi) {
     kick(v);
 }
 
-/// Whether `v` is in wait-for-SIPI, or has an NMI to take: either takes it out of a halt.
-/// Safety: `v` is a live vCPU with an APIC.
+/// Whether `v` is in wait-for-SIPI, or has an NMI to take: either takes it out of a halt. One that a halt
+/// in the handler of another keeps waiting does not.
+/// Safety: `v` is the running vCPU, under its run lock, with an APIC.
 unsafe fn parked(v: *mut vcpu) -> bool {
     let s = spin_lock_irqsave(lockOf(v));
-    let r = Ptr.toBorrow(apic(v)).waitSipi || Ptr.toBorrow(apic(v)).nmi;
+    let r = Ptr.toBorrow(apic(v)).waitSipi || (Ptr.toBorrow(apic(v)).nmi && nmiWaits(Ptr.toBorrow(v).arch) != 2);
     spin_unlock_irqrestore(lockOf(v), s);
     return r;
 }
@@ -1174,7 +1187,35 @@ unsafe fn startAt(v: *mut vcpu, vector: u64) {
         r[REG_CR0 + 6] = 0xFFFF0FF0;               // DR6
         r[REG_CR0 + 7] = 0x400;                    // DR7
         let _ = arch_hv_vcpu_set_state(arch, (borrow r[0] as *u64) as *cosmo_vcpu_regs);
+        // An INIT leaves neither an event to deliver nor an interrupt shadow.
+        var parts = [0u64; PARTS_WORDS];
+        let p = borrow mut parts as *mut [u64; PARTS_WORDS] as *mut hv_vcpu_parts;
+        if (arch_hv_vcpu_parts(arch, p)) {
+            Ptr.toBorrow(p as *hv_vcpu_parts).event.write(0);
+            Ptr.toBorrow(p as *hv_vcpu_parts).shadow.write(0);
+        }
     }
+}
+
+/// The words of struct hv_vcpu_parts, and the bit that says there is an event, the same in both backends.
+const PARTS_WORDS: usize = 11;
+const EVENT_VALID: u32 = 1 << 31;
+
+/// What an NMI has to wait for: 2, the end of an interrupt shadow or the IRET of the NMI before it, where the backend
+/// tracks them; 1, an event that goes in with the next entry (a #DB that exited, VIRT-22, or a delivery that was cut
+/// short); 0, nothing.
+/// Safety: `arch` is the running vCPU's, under its run lock.
+unsafe fn nmiWaits(arch: *mut arch_hv_vcpu) -> i32 {
+    var parts = [0u64; PARTS_WORDS];
+    let p = borrow mut parts as *mut [u64; PARTS_WORDS] as *mut hv_vcpu_parts;
+    if (!arch_hv_vcpu_parts(arch, p)) {
+        return 0;
+    }
+    let at = Ptr.toBorrow(p as *hv_vcpu_parts);
+    if ((at.shadow.read() & at.nmi_shadow) != 0) {
+        return 2;
+    }
+    return if ((at.event.read() & EVENT_VALID) != 0) 1 else 0;
 }
 
 /// Wait-for-SIPI, at the top of the run loop: 0 to enter the guest; 1 to look again (the loop takes a stop or a kill
@@ -1188,8 +1229,9 @@ unsafe fn startup(v: *mut vcpu) -> i32 {
     let s = spin_lock_irqsave(lockOf(v));
     let l = Ptr.toBorrowMut(apic(v));
     if (!l.waitSipi) {
-        let nmi = l.nmi;
-        l.nmi = false;
+        // There is room for one event: an NMI that has to wait is looked at again at the next exit.
+        let nmi = l.nmi && nmiWaits(Ptr.toBorrow(v).arch) == 0;
+        l.nmi = l.nmi && !nmi;
         spin_unlock_irqrestore(lockOf(v), s);
         if (nmi) {
             // Vector 2 is the NMI: the backend injects it as one, once the guest does not block NMIs.
@@ -1213,6 +1255,174 @@ unsafe fn startup(v: *mut vcpu) -> i32 {
     }
     let _ = wait_floor_until_killable_timeout(haltQueue(v), sipiWakes, v as *mut void, HALT_SLICE_NS);
     return 1;
+}
+
+// --- saved and restored (vcpustate.cee) ---
+
+// The APIC in a vCPU's saved state, as 64-bit words: two registers a word where they are 32 bits wide, the first in the
+// low half. A time is the guest's TSC at it, which goes on where the VM does.
+const S_BASE: usize = 0;
+const S_TPR_SVR: usize = 1;
+const S_LDR_DFR: usize = 2;
+const S_ESR_ICR: usize = 3;
+const S_DEST_INITIAL: usize = 4;
+const S_DIVIDE_SIPI: usize = 5; // the start-up vector plus one, 0 for none
+const S_LVT: usize = 6;         // 3 words
+const S_DEADLINE: usize = 9;
+const S_DUE: usize = 10;
+/// Bit 0 the timer armed, 1 waiting for a SIPI, 2 an INIT pending, 3 an NMI pending, 4-7 the synthetic timers armed,
+/// 8-11 their messages pending.
+const S_FLAGS: usize = 11;
+const S_IRR: usize = 12; // 4 words each
+const S_ISR: usize = 16;
+const S_TMR: usize = 20;
+const S_SYNIC: usize = 24; // 32 words
+const S_ST_CONFIG: usize = 56;
+const S_ST_COUNT: usize = 60;
+const S_ST_DUE: usize = 64;
+const S_ST_EXPIRY: usize = 68;
+const S_WORDS: usize = 72;
+
+fn pair(low: u32, high: u32) -> u64 => low as u64 | (high as u64 << 32);
+
+fn low(w: u64) -> u32 => truncate<u32>(w);
+
+fn high(w: u64) -> u32 => truncate<u32>(w >> 32);
+
+/// Bit `n` of the flags word, set if `on`.
+fn flag(n: usize, on: bool) -> u64 => if (on) 1u64 << n as u64 else 0;
+
+/// The APIC of `v` into `out` (S_WORDS words, zeroed).
+/// Safety: `v` is a live vCPU with an APIC, its run lock held; `out` holds S_WORDS words.
+@export("vlapic_save")
+unsafe fn save(v: *mut vcpu, out: *mut u64) {
+    let o = Ptr.toBorrowMut(out as *mut [u64; S_WORDS]);
+    let hz = arch_clock_hz();
+    let s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrowMut(apic(v));
+    pullTpr(v, l);
+    let now = clock_now_ns();
+    let tsc = hv_vm_tsc(Ptr.toBorrow(v).vm);
+    o[S_BASE] = l.base;
+    o[S_TPR_SVR] = pair(l.tpr, l.svr);
+    o[S_LDR_DFR] = pair(l.ldr, l.dfr);
+    o[S_ESR_ICR] = pair(l.esr, l.icrLow);
+    o[S_DEST_INITIAL] = pair(l.icrHigh, l.initial);
+    o[S_DIVIDE_SIPI] = pair(l.divide, if (l.sipi < 0) 0 else truncate<u32>(l.sipi) + 1);
+    for (i in 0..LVT_COUNT / 2) {
+        o[S_LVT + i] = pair(l.lvt[2 * i], l.lvt[2 * i + 1]);
+    }
+    o[S_DEADLINE] = l.tscDeadline;
+    o[S_DUE] = if (l.armed) nsToTsc(l.dueNs.saturatingSub(now), tsc, hz) else 0;
+    var flags = flag(0, l.armed) | flag(1, l.waitSipi) | flag(2, l.initPending) | flag(3, l.nmi) |
+        ((l.stPending & 0xF) as u64 << 8);
+    for (i in 0..4usize) {
+        o[S_IRR + i] = pair(l.irr[2 * i], l.irr[2 * i + 1]);
+        o[S_ISR + i] = pair(l.isr[2 * i], l.isr[2 * i + 1]);
+        o[S_TMR + i] = pair(l.tmr[2 * i], l.tmr[2 * i + 1]);
+    }
+    for (i in 0..32usize) {
+        o[S_SYNIC + i] = l.synic[i];
+    }
+    for (i in 0..STIMERS) {
+        o[S_ST_CONFIG + i] = l.stConfig[i];
+        o[S_ST_COUNT + i] = l.stCount[i];
+        o[S_ST_DUE + i] = if (l.stArmed[i]) nsToTsc(l.stDueNs[i].saturatingSub(now), tsc, hz) else 0;
+        o[S_ST_EXPIRY + i] = l.stExpiry[i];
+        flags |= flag(4 + i, l.stArmed[i]);
+    }
+    o[S_FLAGS] = flags;
+    spin_unlock_irqrestore(lockOf(v), s);
+}
+
+/// Whether the words are an APIC that the vCPU `index` could have: every register one that a guest can make.
+/// Safety: `saved` holds S_WORDS words.
+@export("vlapic_valid")
+unsafe fn valid(saved: *u64, index: u32) -> bool {
+    let w = Ptr.toBorrow(saved as *[u64; S_WORDS]);
+    let base = w[S_BASE];
+    if ((base & ~(BASE_EN | BASE_EXTD)) != (APIC_PAGE | (if (index == 0) BASE_BSP else 0u64)) ||
+        ((base & BASE_EXTD) != 0 && (base & BASE_EN) == 0)) {
+        return false;
+    }
+    let svr = high(w[S_TPR_SVR]);
+    if (low(w[S_TPR_SVR]) > 0xFF || (svr & ~0x13FFu32) != 0 || (low(w[S_LDR_DFR]) & 0x00FFFFFF) != 0 ||
+        (high(w[S_LDR_DFR]) & 0x0FFFFFFF) != 0x0FFFFFFF || (low(w[S_ESR_ICR]) & ~0xFFu32) != 0 ||
+        (high(w[S_ESR_ICR]) & ~0x000CDFFFu32) != 0 || (low(w[S_DEST_INITIAL]) & 0x00FFFFFF) != 0 ||
+        (low(w[S_DIVIDE_SIPI]) & ~0xBu32) != 0 || high(w[S_DIVIDE_SIPI]) > 256 || (w[S_FLAGS] & ~0xFFFu64) != 0) {
+        return false;
+    }
+    for (i in 0..LVT_COUNT / 2) {
+        // Every bit writeReg keeps in some entry; in the timer's only its own.
+        let keep: u64 = if (i == 0) 0x000117FF_000710FF else 0x0001F7FF_0001F7FF;
+        if ((w[S_LVT + i] & ~keep) != 0) {
+            return false;
+        }
+    }
+    for (i in 0..STIMERS) {
+        // A periodic timer without a period would be due for ever.
+        if ((w[S_FLAGS] & flag(4 + i, true)) != 0 && (w[S_ST_COUNT + i] == 0 || (w[S_ST_CONFIG + i] & ST_ENABLE) == 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The APIC of `v` as the words say, its timer started for what is due. The VM's TSC is set before.
+/// Safety: as save; vlapic_valid has said yes to `saved` for this vCPU.
+@export("vlapic_restore")
+unsafe fn restore(v: *mut vcpu, saved: *u64) {
+    let w = Ptr.toBorrow(saved as *[u64; S_WORDS]);
+    let hz = arch_clock_hz();
+    let s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrowMut(apic(v));
+    let now = clock_now_ns();
+    let tsc = hv_vm_tsc(Ptr.toBorrow(v).vm);
+    let flags = w[S_FLAGS];
+    l.base = w[S_BASE];
+    l.tpr = low(w[S_TPR_SVR]);
+    l.svr = high(w[S_TPR_SVR]);
+    l.ldr = low(w[S_LDR_DFR]);
+    l.dfr = high(w[S_LDR_DFR]);
+    l.esr = low(w[S_ESR_ICR]);
+    l.icrLow = high(w[S_ESR_ICR]);
+    l.icrHigh = low(w[S_DEST_INITIAL]);
+    l.initial = high(w[S_DEST_INITIAL]);
+    l.divide = low(w[S_DIVIDE_SIPI]);
+    l.sipi = truncate<i32>(high(w[S_DIVIDE_SIPI])) - 1;
+    for (i in 0..LVT_COUNT / 2) {
+        l.lvt[2 * i] = low(w[S_LVT + i]);
+        l.lvt[2 * i + 1] = high(w[S_LVT + i]);
+    }
+    l.tscDeadline = w[S_DEADLINE];
+    l.armed = (flags & 1) != 0;
+    l.dueNs = now + tscToNs(w[S_DUE], tsc, hz);
+    l.waitSipi = (flags & 2) != 0;
+    l.initPending = (flags & 4) != 0;
+    l.nmi = (flags & 8) != 0;
+    l.stPending = truncate<u32>((flags >> 8) & 0xF);
+    for (i in 0..4usize) {
+        l.irr[2 * i] = low(w[S_IRR + i]);
+        l.irr[2 * i + 1] = high(w[S_IRR + i]);
+        l.isr[2 * i] = low(w[S_ISR + i]);
+        l.isr[2 * i + 1] = high(w[S_ISR + i]);
+        l.tmr[2 * i] = low(w[S_TMR + i]);
+        l.tmr[2 * i + 1] = high(w[S_TMR + i]);
+    }
+    for (i in 0..32usize) {
+        l.synic[i] = w[S_SYNIC + i];
+    }
+    for (i in 0..STIMERS) {
+        l.stConfig[i] = w[S_ST_CONFIG + i];
+        l.stCount[i] = w[S_ST_COUNT + i];
+        l.stArmed[i] = (flags & flag(4 + i, true)) != 0;
+        l.stDueNs[i] = now + tscToNs(w[S_ST_DUE + i], tsc, hz);
+        l.stExpiry[i] = w[S_ST_EXPIRY + i];
+    }
+    pushTpr(v, l);
+    reschedule(v, l, now);
+    spin_unlock_irqrestore(lockOf(v), s);
+    kick(v);
 }
 
 // --- lifetime ---

@@ -315,6 +315,11 @@ window is short and always exercised.
 
 ## What is not tested yet
 
+- `SYS_vcpu_state` of a guest in protected or long mode, at CPL 3, with
+  PAE paging, with an INS or an MMIO read half answered, and of a second
+  vCPU; and its handles, rights and copies, which are the system call's
+  and not the kernel functions' the self-tests call (VIRT-5: the engine's
+  suspend is the user of them).
 - The owner-kill path (`process_kill_pending` in the run loop returning
   `-EINTR`) has no automated test; it needs a shell with job control or a
   spawned helper to kill `vmctl run guest_spin.bin`.
@@ -421,6 +426,38 @@ driver's acceptance test (`docs/drivers/vmbus/design.md`).
   (`tools/guest-msr-probe.py`, `--star` for VIRT-21's). First the kernel
   itself writes an LSTAR that is not canonical, which must be refused
   (but by QEMU's own CPU, which takes any) and harmless.
+- **`hv-guest-fault`** (`hvtest_x86.cee`, `guest_fault.S`; VIRT-22): a
+  single step's #DB finds BS in DR6; a fault in the shadow of a MOV to SS
+  with TF set is delivered (its entry failed under VMX); ring 3's MOV from
+  DR0 is #GP ("SPG"). Then a #AC whose frame goes to an odd stack, so that
+  it is #AC again with no end: 5000 of them must exit within 4 s, far
+  fewer than timer ticks would give, with RIP and RSP where they were.
+  QEMU's CPU checks no alignment: there the guest goes on ("N"). On a
+  kernel that does not see a #DB the guest prints "s" and halts before the
+  endless part, which could keep the machine: `tools/guest-fault-probe.py
+  --old` therefore shows the DR6 half only.
+- **`hv-guest-nmi`** (`hvtest_x86.cee`, `guest_nmi.S`; VIRT-22): a guest
+  with an APIC sends itself three NMIs one after another, then one whose
+  handler sends another, which must wait for the handler's IRET; then it
+  requests an interrupt with IF clear, raises the TPR over it and turns
+  interrupts on, where a window still asked for let it run no further;
+  and a handler halts with another NMI waiting, which only its timer ends
+  ("NNNabcdwVth"). SVM does not track the IRET: there the fifth NMI comes
+  within the fourth ("NNNcabdwVth"; VIRT-23).
+- **`hv-guest-state`** (`hvtest_x86.cee`, `guest_state.S`; VIRT-5): a
+  real-mode guest with an APIC gives every kind of state a value, asks
+  itself for an interrupt that IF holds back, starts its TSC-deadline
+  timer and does an IN. There the test saves it, makes a second VM,
+  restores it and answers the IN. The second state is the first, word for
+  word (the timer's due time within 2^25 cycles); the guest finds
+  everything as it was, the interrupt comes, and the timer fires, not
+  before it is due ("IGFXMQHDTVA"). The first VM's TSC is set to 2^60, so
+  that a lost offset shows.
+- **`hv-state-refused`** (the same): some thirty records with one word
+  that no guest has are `-EINVAL` and change nothing. Then every word of
+  the registers, the FPU's, the MSRs and the pending work is given as all
+  ones and with one high bit, and what is accepted runs: the host goes on. The last
+  has every timer periodic, as short as can be and long due.
 - **CR2 across exits**, in `hv-guest-dr` (`hvtest_x86.cee`,
   `guest_cr2.S`): the CR2 a guest writes is the one its owner reads at the
   next exit, and the one the owner writes is the one the guest reads.

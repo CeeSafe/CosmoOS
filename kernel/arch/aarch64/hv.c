@@ -100,6 +100,7 @@ int arch_hv_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out) { return g_be-
 void arch_hv_vcpu_set_kick(struct arch_hv_vcpu *v, struct hv_kick *k) { g_be->vcpu_set_kick(v, k); }
 void arch_hv_vcpu_set_irq(struct arch_hv_vcpu *v, int vector) { g_be->vcpu_set_irq(v, vector); }
 uint32_t *arch_hv_vcpu_vapic(struct arch_hv_vcpu *v) { (void)v; return NULL; }
+bool arch_hv_vcpu_parts(struct arch_hv_vcpu *v, struct hv_vcpu_parts *o) { (void)v; (void)o; return false; }
 int arch_hv_vcpu_irq_delivered(struct arch_hv_vcpu *v) { return g_be->vcpu_irq_delivered(v); }
 bool arch_hv_vcpu_timer_deadline(struct arch_hv_vcpu *v, uint64_t *t) { return g_be->vcpu_timer_deadline(v, t); }
 unsigned arch_hv_guest_timer_intid(void) { return el2_guest_timer_intid(); }

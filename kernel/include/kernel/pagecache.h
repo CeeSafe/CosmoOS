@@ -82,6 +82,7 @@ bool pagecache_error_since(struct pagecache *pc, uint32_t seen, int *err, uint32
 uint32_t pagecache_wb_seq(struct pagecache *pc);
 /* Drop pages entirely past `size` and zero the tail of the last page. */
 void pagecache_truncate(struct vnode *vn, uint64_t size);
+void pagecache_punch(struct vnode *vn, uint64_t first, uint64_t stop);   /* a hole, under vn->lock; ramfs's only */
 /* Free every page; dirty pages are lost (caller synced or does not care). */
 /* Drop every page. Returns how many were dirty; with `lost` they are
  * data lost (a named file's) and counted in pagecache_stats.dropped_dirty;

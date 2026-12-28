@@ -17,7 +17,9 @@
 @header("kernel/hv.h", "arch/hv.h", "hv_internal.h")
 extern "C" {
     struct arch_hv_vcpu {}
+    struct vm;
     struct vcpu {
+        vm: *mut vm;
         index: u32;
         arch: *mut arch_hv_vcpu;
         lapic: *mut void;
@@ -31,6 +33,7 @@ extern "C" {
     fn arch_hv_host_xstate() -> u64;
     fn arch_hv_vcpu_xstate_enabled(v: *mut arch_hv_vcpu) -> bool;
     fn arch_clock_hz() -> u64;
+    fn hv_vm_tsc_hz(vm: *mut vm) -> u64;
 }
 
 const HV_GPR_RAX: u32 = 0;
@@ -213,7 +216,7 @@ unsafe fn emulateCpuid(v: *mut vcpu) {
         // Leaf 0x15: the TSC's rate, as the crystal's (ECX, Hz) x EBX / EAX. The leaves below it, down to 0xD, are
         // empty: the host's are of what no guest has (resource monitoring and allocation, SGX, processor trace).
         if (leaf == 0x15) {
-            let ratio = tscRatio(arch_clock_hz());
+            let ratio = tscRatio(hv_vm_tsc_hz(p.vm));
             r = Regs { eax: ratio.denominator, ebx: ratio.numerator, ecx: truncate<u32>(CRYSTAL_HZ), edx: 0 };
         }
     } else if (leaf == 0x8000000A) {

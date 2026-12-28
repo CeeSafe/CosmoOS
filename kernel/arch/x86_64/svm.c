@@ -286,6 +286,7 @@ static void vmcb_reset(struct arch_hv_vcpu *v)
     struct vmcb *b = v->vmcb;
     memset(b, 0, sizeof(*b));
     struct vmcb_control *c = &b->control;
+    c->intercept_exceptions = hv_x86_seen_exceptions();
     c->intercept_misc1 = SVM_INTERCEPT_INTR | SVM_INTERCEPT_NMI | SVM_INTERCEPT_SMI | SVM_INTERCEPT_INIT |
                          SVM_INTERCEPT_CPUID | SVM_INTERCEPT_INVD | SVM_INTERCEPT_HLT | SVM_INTERCEPT_INVLPGA |
                          SVM_INTERCEPT_RDPMC |
@@ -297,8 +298,6 @@ static void vmcb_reset(struct arch_hv_vcpu *v)
     c->msrpm_base_pa = g_msrpm_pa;
     c->asid = v->vm->asid;
     c->tlb_control = SVM_TLB_FLUSH_ALL;
-    c->v_intr_prio = 0x1F;           /* V_IGN_TPR | priority 15 */
-    c->v_intr_masking = 1;           /* host IF (set at VMRUN) governs physical interrupts, not the guest's */
     c->np_enable = 1;
     c->n_cr3 = v->vm->ncr3;
 
@@ -419,6 +418,8 @@ static void svm_be_vcpu_get_state(struct arch_hv_vcpu *v, struct cosmo_vcpu_regs
     o->rflags = s->rflags;
     seg_out(&o->cs, &s->cs); seg_out(&o->ds, &s->ds); seg_out(&o->es, &s->es);
     seg_out(&o->fs, &s->fs); seg_out(&o->gs, &s->gs); seg_out(&o->ss, &s->ss);
+    /* SS.DPL is the CPL, as VMX has it: SYSRET changes the one and not the other. */
+    o->ss.attrib = (uint16_t)((o->ss.attrib & ~COSMO_SEG_DPL) | (s->cpl << COSMO_SEG_DPL_SHIFT));
     seg_out(&o->ldtr, &s->ldtr); seg_out(&o->tr, &s->tr);
     seg_out(&o->gdtr, &s->gdtr); seg_out(&o->idtr, &s->idtr);
     o->cr0 = s->cr0; o->cr2 = s->cr2; o->cr3 = s->cr3; o->cr4 = s->cr4;
@@ -428,36 +429,10 @@ static void svm_be_vcpu_get_state(struct arch_hv_vcpu *v, struct cosmo_vcpu_regs
     o->pending_irq = ~0ull;
 }
 
-static int check_state(const struct cosmo_vcpu_regs *i)
-{
-    if (i->cr0 >> 32)
-        return -EINVAL;
-    if ((i->cr0 & CR0_PG) && !(i->cr0 & CR0_PE))
-        return -EINVAL;
-    if ((i->cr0 & CR0_NW) && !(i->cr0 & CR0_CD))
-        return -EINVAL;
-    if ((i->efer & ~EFER_KNOWN) || (i->efer & EFER_SVME))
-        return -EINVAL;             /* the guest may not become a hypervisor */
-    if ((i->efer & EFER_LME) && (i->cr0 & CR0_PG) && !(i->cr4 & CR4_PAE))
-        return -EINVAL;
-    /* Neutral attributes: reserved bits clear, and a 64-bit code segment
-     * may not also be a 32-bit one (the check the packing used to hide). */
-    const struct cosmo_vcpu_seg *segs[] = { &i->cs, &i->ds, &i->es, &i->fs, &i->gs, &i->ss, &i->ldtr, &i->tr };
-    for (unsigned k = 0; k < sizeof(segs) / sizeof(segs[0]); k++)
-        if (!hv_seg_attrib_valid(segs[k]->attrib))
-            return -EINVAL;
-    if ((i->efer & EFER_LME) && (i->cr0 & CR0_PG) && (i->cs.attrib & COSMO_SEG_L) && (i->cs.attrib & COSMO_SEG_DB))
-        return -EINVAL;
-    if ((i->dr6 >> 32) || (i->dr7 >> 32))
-        return -EINVAL;
-    return 0;
-}
-
 static int svm_be_vcpu_set_state(struct arch_hv_vcpu *v, const struct cosmo_vcpu_regs *i)
 {
-    int rc = check_state(i);
-    if (rc)
-        return rc;
+    if (!hv_x86_regs_valid(i, EFER_KNOWN & ~(uint64_t)EFER_SVME, 0))   /* the guest may not become a hypervisor */
+        return -EINVAL;
     struct vmcb_save *s = &v->vmcb->save;
     struct svm_gprs *g = &v->gprs;
     s->rax = i->rax; g->rbx = i->rbx; g->rcx = i->rcx; g->rdx = i->rdx;
@@ -665,6 +640,8 @@ static int svm_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
             return 0;
         }
     }
+    b->control.v_intr_prio = 0x1F;     /* V_IGN_TPR | priority 15 */
+    b->control.v_intr_masking = 1;     /* host IF (set at VMRUN) governs physical interrupts; each time: a refused VMRUN clears it */
     bool owner = x86_fpu_save_current();
     x86_fpu_area_restore(v->fpu);
     if (fi->xsave)
@@ -705,6 +682,12 @@ static int svm_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     case SVM_EXIT_NMI:
     case SVM_EXIT_SMI:
     case SVM_EXIT_INIT:
+        out->kind = HV_EXIT_INTR;
+        return 0;
+    case SVM_EXIT_EXCP_BASE + 1:    /* #DB: DR6 and DR7 are as its handler finds them (APM 15.12.2) */
+    case SVM_EXIT_EXCP_BASE + 17:   /* #AC, whose error code is 0 */
+        svm_be_vcpu_inject_exception(v, (uint8_t)(code - SVM_EXIT_EXCP_BASE), code == SVM_EXIT_EXCP_BASE + 17, 0);
+        b->control.interrupt_shadow = 0;   /* a delivery ends it */
         out->kind = HV_EXIT_INTR;
         return 0;
     case SVM_EXIT_HLT:
@@ -789,7 +772,18 @@ static int svm_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
 
 /* The backend table (x86/hvops.h): kernel/arch/x86_64/hv.c forwards to
  * whichever backend the CPU turned out to have. */
+/* DR0-DR3 have no place in the VMCB and are not kept (backlog VIRT-19). */
+static void svm_be_vcpu_parts(struct arch_hv_vcpu *v, struct hv_vcpu_parts *o)
+{
+    struct vmcb_control *c = &v->vmcb->control;
+    uint32_t *event = (uint32_t *)&c->eventinj;   /* the error code is its upper half */
+    *o = (struct hv_vcpu_parts){ .xcr0 = &v->guest_xcr0, .fpu = v->fpu, .fpu_size = x86_fpu_info()->area_size,
+                                 .event = event, .event_error = event + 1, .shadow = &c->interrupt_shadow,
+                                 .tsc_offset = &c->tsc_offset };
+}
+
 const struct hv_backend svm_backend = {
+    .vcpu_parts = svm_be_vcpu_parts,
     .probe = svm_be_probe,
     .vm_create = svm_be_vm_create,
     .vm_destroy = svm_be_vm_destroy,

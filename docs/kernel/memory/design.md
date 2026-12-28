@@ -837,7 +837,8 @@ down, the mapping's reference put -- copy-on-write frames included (the
 file no longer has those bytes; a reference past the end is `SIGBUS`,
 private or shared). Only then does `remove_entry` free the cache's own
 reference, which is now the last, and `pmm_free_page`'s count check is
-the assertion that it was.
+the assertion that it was. `pagecache_punch` does the same for the pages
+of a hole, and leaves copy-on-write frames: they are the program's.
 
 Dirtiness is tracked by write fault, not by hardware dirty bits (DBM is
 optional on AArch64, and a software rule is one rule on two

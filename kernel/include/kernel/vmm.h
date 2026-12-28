@@ -302,13 +302,13 @@ int vm_user_msync(struct vm_space *space, uint64_t base, size_t size);
 /*
  * The page cache's two ways of reaching every mapping of a file, called
  * with the cache mutex held (docs/kernel-services/vfs/design.md, "Page
- * cache"): unmap the pages of the record whose file index is at or past
- * `keep` (truncate: before the cache frees them), and lower to read-only
- * the present PTEs of `n` pages from file index `index` (write-back:
- * the next write must fault to dirty the page again; shared records
- * only, a private record never maps a cache frame writable).
+ * cache"): unmap the pages of the record from file index `keep` up to
+ * `stop` (before the cache frees them; UINT64_MAX is truncate's, which
+ * takes private copies too, as a hole does not), and lower to read-only
+ * the present PTEs of `n` pages from `index` (write-back: the next write
+ * must fault to dirty the page again; shared records only).
  */
-void vm_file_map_truncate(struct vm_file_map *m, uint64_t keep);
+void vm_file_map_truncate(struct vm_file_map *m, uint64_t keep, uint64_t stop);
 void vm_file_map_writeprotect(struct vm_file_map *m, uint64_t index, unsigned n);
 /* Whether the record's region covering file page `index` is executable:
  * a write() into such a page must synchronise the instruction stream

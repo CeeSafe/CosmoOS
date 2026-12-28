@@ -69,6 +69,10 @@ int vlapic_mmio(struct vcpu *v, uint64_t gpa, bool write, unsigned size, uint64_
 bool vlapic_halt(struct vcpu *v);
 int vlapic_startup(struct vcpu *v);
 int vm_irqchip(struct vm *vm);
+/* vcpustate.cee: the whole state of a vCPU, and of a VM; the VM's TSC in a new vCPU, under the VM's lock. */
+int64_t vcpu_state(struct vcpu *v, void *buf, size_t len, bool set);
+int64_t vm_state(struct vm *vm, void *buf, size_t len, bool set);
+bool vcpu_give_tsc(struct vm *vm, struct vcpu *v);
 /* vintr.c */
 void vintr_init(struct vcpu *v);
 int vintr_take_lowest(struct vcpu *v);        /* the vector to offer, -1 none (not cleared) */

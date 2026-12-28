@@ -230,9 +230,17 @@ the host's XCR0 (`#UD` without CR4.OSXSAVE, `#GP(0)` for CPL > 0, ECX != 0
 or an unacceptable value) and installed around VMRUN; the guest's
 x87/SSE/AVX registers live in a per-vCPU area swapped with the owner
 thread's around every entry (`docs/kernel/arch/design.md`, "FPU and SIMD
-state"). RDTSC and RDTSCP are not intercepted (the guest reads the host
-TSC with a zero offset);
-exceptions are not intercepted (the guest handles its own faults); nested
+state"). RDTSC and RDTSCP are not intercepted (the guest reads the host's
+TSC plus the VM's offset, 0 until a state is restored);
+exceptions are not intercepted (the guest handles its own faults) but for
+#DB and #AC (VIRT-22, both backends): the delivery of either can raise it
+again, with no end and no instruction between, where the CPU looks at no
+interrupt. Each exits and is given to the guest with the next entry, in
+the place of an event that its delivery cut short, and the host's
+interrupts, a stop and a kill get in between. Under VMX the CPU tracks
+whether the guest blocks NMIs ("virtual NMIs", required); `vlapic.cee`
+keeps an NMI until it does not, until an STI's or MOV SS's shadow is over
+and until no other event waits; nested
 paging turns a guest access to unmapped guest-physical memory into an NPF
 exit. NP_ENABLE = 1, N_CR3 = the VM's table, ASID = the VM's,
 TLB_CONTROL = flush-all on every VMRUN (correct and simple; the
@@ -1392,8 +1400,7 @@ and an AMD host's guests see what they saw.
 ### 7. Not done
 
 - Nested virtualization on either vendor, APICv/AVIC, posted
-  interrupts, VPID beyond a single tag per VM, TSC offsetting and
-  scaling, dirty tracking (the EPT dirty bit is present but unused),
+  interrupts, VPID beyond a single tag per VM, TSC scaling, dirty tracking (the EPT dirty bit is present but unused),
   large pages above 2 MiB, MSR pass-through for performance.
 - A CI job for the VMX backend: its evidence is `tools/hyperv-vmx-run.sh`
   on an Intel host with Hyper-V (§6), run by hand.
@@ -1791,7 +1798,7 @@ when the vCPU has one.
 at the bus clock divided by the divide configuration, the bus clock 1
 GHz (one count a nanosecond, as KVM's); current count is computed from
 the start time, not ticked. TSC-deadline mode arms at the deadline
-(guest TSC is the host's, `arch_clock_hz` its rate); 0 disarms. The
+(the guest's TSC is the host's plus the VM's offset, `arch_clock_hz` its rate); 0 disarms. The
 host timer's callback, in interrupt context, sets the LVT's vector in
 IRR, re-arms a periodic timer, wakes a halted vCPU and nudges a running
 one out of the guest (the MSI's IPI).
@@ -1812,6 +1819,59 @@ of a level-triggered vector (TMR set) will be reported to the owner for
 its IOAPIC (VM4's next PR, with what Linux needs). Logical destination
 mode, APIC base relocation, LINT0/LINT1 delivery and the thermal and
 PMC LVTs are kept as registers and never fire.
+
+## A vCPU's whole state (`vcpustate.cee`, VIRT-5)
+
+An engine that suspends a guest, or moves it to another host, needs more
+than `SYS_vcpu_regs`: that call has the registers an owner works with.
+`SYS_vcpu_state` gives a vCPU's whole state as one record and takes it
+back, `SYS_vm_state` what the VM's vCPUs share. The guest's memory and
+devices are the owner's own.
+
+**What is in them.** The vCPU's: `cosmo_vcpu_regs`; the x87, SSE and AVX
+registers with XCR0; the MSRs the backend holds and those `msr.cee` keeps
+(MTRRs, PAT, MISC_ENABLE); DR0-DR3; an event whose delivery an exit cut
+short; the interrupt shadow; a PAE guest's PDPTEs; the pending vectors;
+an IN, INS or MMIO read whose answer the owner still owes; the local
+APIC with its timers, the SynIC and the synthetic timers. The VM's: the
+guest's TSC and its rate, Hyper-V's guest OS id, hypercall page and TSC
+page, the backend's name, and what the host's CPU has.
+
+**The order.** With no vCPU running: every vCPU is saved, then the VM.
+Into a new VM of the same shape: the VM's record before any vCPU has run
+(`-EBUSY` after), then the vCPUs'. Then the owner answers the exit it
+had, and runs.
+
+**Time.** The guest's TSC goes on from the value in the VM's record:
+each vCPU gets the same offset to the host's. The guest's time stands
+still between the save and the restore. A timer's due time is saved as
+the guest's TSC at it, so vCPUs saved one after another agree; the VM is
+saved last, so that no timer has fired at a TSC later than the record's.
+There is no TSC scaling: a host whose TSC runs at another rate (more than
+250 in a million apart) refuses the VM's record.
+
+**Refused whole.** The owner is not trusted, and the kernel loads parts
+of a record into the CPU itself (WRMSR, XSETBV, XRSTOR), where a value
+that the CPU refuses is a #GP in the kernel (VIRT-16). So a record is
+checked completely before any of it is taken: the registers by the rules
+that `SYS_vcpu_regs` has (`hv_x86_regs_valid`, one for both backends),
+the MSRs and XCR0 by those a guest's own WRMSR and XSETBV have, the FPU
+area by XRSTOR's (MXCSR, XSTATE_BV within XCR0, no compacted form, its
+reserved words 0), the APIC's registers by the bits a guest can give
+them. `-EINVAL` changes nothing.
+
+**Another host.** The VM's record names the backend, the CPU's vendor and
+the features that `cpuid.cee` shows a guest. The new host must be of the
+same backend and vendor, have every feature, and have the same size of
+the XSAVE area and widths of addresses: a guest that found a feature at
+its start uses it for ever. Which of them the guest was shown is not
+asked; a CPU with fewer features is refused even if the guest used none.
+
+**Not there.** AArch64 (`-ENOTSUP`). SVM keeps no DR0-DR3 (VIRT-19): a
+guest there with a breakpoint on is refused with `-ENOTSUP`, and the
+values without one are lost. The record's form is the kernel's own: an
+owner keeps it and does not look inside, and another version of it is
+refused.
 
 ## Testing strategy
 
