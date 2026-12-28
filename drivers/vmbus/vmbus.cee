@@ -694,8 +694,10 @@ unsafe fn ringRoom(ch: borrow Channel) -> usize {
     return if (write >= read) size - (write - read) else read - write;
 }
 
-/// Writes one packet (`packet`, a multiple of 8 bytes) to a channel's outbound ring and signals the host; false if
-/// fewer than `spare` bytes would be left of it.
+/// Writes one packet (`packet`, a multiple of 8 bytes) to a channel's outbound ring, and signals the host if it had read
+/// everything before it and has not masked signals: a host that is still reading finds the packet by itself. Hyper-V
+/// stops serving a guest for seconds when it sends many signals that are not needed. False if fewer than `spare` bytes
+/// would be left of the ring.
 /// Safety: `ch` is an open channel whose owner's lock the caller holds.
 @context(atomic)
 unsafe fn ringWrite(ch: borrow Channel, packet: Slice<u8>, spare: usize) -> bool {
@@ -710,8 +712,14 @@ unsafe fn ringWrite(ch: borrow Channel, packet: Slice<u8>, spare: usize) -> bool
     var trailer: [u8; 8] = [0; 8];
     put64(mut trailer[..], 0, (write as u64) << 32);
     at = ringPut(data, size, at, trailer[..]);
+    // The write index is out before the mask and the read index are read (the host clears its mask, then looks at the
+    // write index again): one of the two sees the other's store.
     Ptr.toBorrow(header as *AtomicU32).storeWith(truncate<u32>(at), StoreOrdering.SequentiallyConsistent);
-    signal(ch.connection);
+    let masked = Ptr.toBorrow(header.add(8) as *AtomicU32).loadWith(LoadOrdering.SequentiallyConsistent) != 0;
+    let read = Ptr.toBorrow(header.add(4) as *AtomicU32).loadWith(LoadOrdering.SequentiallyConsistent) as usize;
+    if (!masked && read == write) {
+        signal(ch.connection);
+    }
     return true;
 }
 

@@ -49,8 +49,12 @@ the data, padding to 8 bytes, and 8 bytes giving where the packet
 started. The guest writes its ring under the controller's spin lock
 (interrupts off), stores the write index with sequential consistency
 and signals the host (HvSignalEvent, fast, on the offer's connection
-id) after every packet. It reads the host's ring from the interrupt
-only, and signals again when the host has said it waits for room.
+id) only if the host had read everything before the packet and does not
+mask signals (the header's interrupt mask): a host that is still reading
+finds the packet by itself. Hyper-V stops reading the ring of a guest
+that sends many signals it does not need for about five seconds. The
+guest reads the host's ring from the interrupt only, and signals when
+the host has said it waits for room.
 
 ## Requests
 
@@ -146,7 +150,8 @@ and DHCP gives it an address over it.
 
 `tests/host/test_vmbus.c` runs both files, unchanged, against a simulated
 Hyper-V, since no CI machine has a real one: bring-up, each refusal, each
-allocation failing, transmit with the slots and the ring full, receive with
+allocation failing, transmit with the slots and the ring full, the signals
+that are due and those that are not, receive with
 pieces given back, malformed messages, and the link. Its host does its work
 only while the driver sleeps or the test says so, and fails on a message too
 short, a page the driver does not own, or a piece given back twice.
