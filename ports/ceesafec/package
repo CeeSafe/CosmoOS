@@ -1,7 +1,7 @@
 # ceesafec: the package (ports/ceesafec/README.md; docs/pkg/design.md, "Cross-built ports").
 # Paths are in the staged install ceesafec.mk makes, and are installed at the same path.
 name: ceesafec
-version: 0.95.69
+version: 0.95.132
 summary: The CeeSafe compiler: checks a memory-safe language, turns it into C and builds that with cc
 file: usr/bin/ceesafec 0755
 file: usr/include/linux/vm_sockets.h 0644
