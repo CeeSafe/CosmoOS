@@ -330,6 +330,8 @@ const CFS_CHECK_MAX_CHAIN: u32 = 4096;
 /// How many directories the walk goes down before it leaves the ones below for later (Check.later): each takes from the
 /// kernel's stack, of which there are 16 KiB, and a program can nest them without end.
 const CFS_CHECK_NEST: u32 = 8;
+/// The most walkDir frames active at once: one for each depth from 0 to CFS_CHECK_NEST.
+const CFS_CHECK_FRAMES: u32 = CFS_CHECK_NEST + 1;
 /// 4 KiB, so a directory of a hundred names collides a few per cent of the time and pays a re-scan for it. Sized once
 /// for the whole pass.
 const CFS_CHECK_NAMEBITS: u32 = 32768;
@@ -780,7 +782,10 @@ unsafe fn walkExtentLeaf(ck: borrow mut Check, blk: u64, lo: u64, hi: u64, live:
 /// wrong or its entries are not what cosmofs_format.h says: after the first, whose `lblk` is not used (its child has
 /// the span from its start), each a multiple of a record's blocks, rising, inside the span. A level counts down to the leaves, so the walk ends whatever the blocks name, and a block
 /// named twice is the claim's to report (`dup`).
+/// Recursion depth: CFS_MAP_LEVELS. A block calls the next only while its level is above 1, with that level less one as
+/// `want`, and a block whose level is not its `want`, or is above CFS_MAP_LEVELS, is refused first.
 /// Safety: as claim.
+@recursionDepth(CFS_MAP_LEVELS)
 unsafe fn walkExtentIndex(
     ck: borrow mut Check,
     blk: u64,
@@ -1333,7 +1338,10 @@ unsafe fn checkDupNames(ck: borrow mut Check, ino: u64, dir: *cfs_inode) {
 
 /// Every entry of one directory, counting references and validating shape, and of those in it, CFS_CHECK_NEST deep. A
 /// cycle is caught by the reachability map, which refuses to walk an inode twice.
+/// Recursion depth: CFS_CHECK_FRAMES, CFS_CHECK_NEST + 1. Each caller passes `depth` 0, and a directory goes into a subdirectory only
+/// while `depth < CFS_CHECK_NEST`; one deeper is left to walkLater.
 /// Safety: as claim; `dir` an inode.
+@recursionDepth(CFS_CHECK_FRAMES)
 unsafe fn walkDir(ck: borrow mut Check, ino: u64, dir: *cfs_inode, depth: u32) {
     let block = kmalloc(CFS_BLOCK, 0) as *mut u8;
     if (block.isNull()) {

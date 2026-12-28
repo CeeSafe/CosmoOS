@@ -429,7 +429,10 @@ unsafe fn meta(s: borrow mut Scrub, dva: u64, kind: u32) { metaEither(mut s, dva
 /// A checksum tree, one level or (version 14) two: every block's copies. Each block's copies are verified before the
 /// cached read that finds its children: on a writable mirror that read repairs a bad first copy, and the scrub would
 /// neither count it nor say it was repaired (Codex on #447). The root may be either shape.
+/// Recursion depth: 2. Only a root (`depth` 0) of two levels calls it again, with `depth` 1, and that call reads a
+/// one-level index.
 /// Safety: as paused.
+@recursionDepth(2)
 unsafe fn csum(s: borrow mut Scrub, blk: u64, depth: u32) {
     let fs = s.fs;
     let version = fsOf(fs).sb.version;
@@ -701,7 +704,10 @@ unsafe fn inodeAgain(s: borrow mut Scrub, id: u64, ino: u64, inode: *mut cfs_ino
 /// A map kept as a tree (format version 16): the copies of the index block `blk`, whose level is `want` (0: the root,
 /// which says its own), and of every index block and leaf below it. A level counts down to the leaves, so the walk ends
 /// whatever the blocks name; a block that is not what it should be is the check's to name.
+/// Recursion depth: CFS_MAP_LEVELS. A block calls the next only while its level is above 1, with that level less one as
+/// `want`, and a block whose level is not its `want`, or is above CFS_MAP_LEVELS, is refused first.
 /// Safety: as paused.
+@recursionDepth(CFS_MAP_LEVELS)
 unsafe fn mapIndex(s: borrow mut Scrub, blk: u64, want: u32, lo: u64, hi: u64) {
     let fs = s.fs;
     meta(mut s, blk, CFS_KIND_EXTIDX);

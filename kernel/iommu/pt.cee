@@ -166,7 +166,10 @@ unsafe fn lookup(root: u64, fmt: *iommu_pt_fmt, iova: u64, pa: *mut u64) -> bool
 }
 
 /// Frees `table` and, below the leaf level, every table it points to.
+/// Recursion depth: one frame for each level, LEVELS in all: `free` starts at level 0, and a frame calls the next
+/// level only while `level < LEVELS - 1`.
 /// Safety: `table` is a table of a tree in `fmt`'s encoding, at `level`.
+@recursionDepth(LEVELS)
 unsafe fn freeLevel(table: u64, fmt: *iommu_pt_fmt, level: u32) {
     let f = Ptr.toBorrow(fmt);
     if (level < LEVELS - 1) {

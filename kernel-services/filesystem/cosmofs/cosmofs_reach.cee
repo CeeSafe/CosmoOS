@@ -144,7 +144,10 @@ unsafe fn get(r: borrow mut Reach, dva: u64, kind: u32) -> *mut cfs_buf {
 
 /// A checksum tree: a one-level index (`depth` 1 or a root of unknown shape, 0) or a version-14 two-level root, every
 /// block read.
+/// Recursion depth: 2. Only a root (`depth` 0) of two levels calls it again, with `depth` 1, and that call reads a
+/// one-level index.
 /// Safety: as mark.
+@recursionDepth(2)
 unsafe fn csum(r: borrow mut Reach, marker: extern "C" fn(*mut void, u64), blk: u64, depth: u32) {
     mark(mut r, marker, blk);
     let idx = get(mut r, blk, if (depth != 0) CFS_KIND_CSUMIDX else 0);
@@ -207,7 +210,10 @@ unsafe fn extent(r: borrow mut Reach, marker: extern "C" fn(*mut void, u64), s: 
 /// A map kept as a tree (format version 16): the index block `blk`, whose level is `want` (0: the root, which says its
 /// own), every index block and leaf below it, and every run's blocks. A level counts down to the leaves, so the walk
 /// ends whatever the blocks name.
+/// Recursion depth: CFS_MAP_LEVELS. A block calls the next only while its level is above 1, with that level less one as
+/// `want`, and a block whose level is not its `want`, or is above CFS_MAP_LEVELS, is refused first.
 /// Safety: as mark.
+@recursionDepth(CFS_MAP_LEVELS)
 unsafe fn extIndex(
     r: borrow mut Reach, marker: extern "C" fn(*mut void, u64), blk: u64, want: u32, lo: u64, hi: u64,
 ) {
