@@ -5617,3 +5617,9 @@ See the [history index](README.md).
   - `lseek` on `/dev/null`, `/dev/zero`, `/dev/full` and the random devices answers 0, as on
     Linux, where it refused: `chrdev_ops.rewinds`.
   - `lxdev`, part `devices`. Backlog LX-48. Report: `docs/audit/2026-12-26-null-seek-report.md`.
+- **The CeeSafe compiler as a package** (2026-12-24, `ceesafec-package`):
+  - `ports/ceesafec` (0.95.69, the version that builds CosmoOS), from the C it makes of
+    itself; TinyCC takes gcc's atomics by value without a header.
+  - `make test-ports`, step e: a program, five of CosmoOS's sources to the same C as the
+    build's, and the compiler built on the system by `cc`.
+  - Report: `docs/audit/2026-12-24-ceesafec-package-report.md`.

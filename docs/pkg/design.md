@@ -244,6 +244,7 @@ are not packages of their own:
 | OpenSSL | `openssl` (the command and its configuration) | nothing |
 | CPython | `python` (`python3` and the standard library, compiled ahead of time) | zlib, OpenSSL, SQLite, ncurses |
 | GNU make | `make` | nothing |
+| CeeSafe | `ceesafec` (the compiler, and a header its runtime wants) | nothing |
 | ceessh | `ceessh` (`ceesshd`, with its SFTP server and key generator) | nothing: its cryptography is CeeSafe's |
 
 TLS is mbedTLS, as it is for `wget` and `cosmo-fetch`. It checks against

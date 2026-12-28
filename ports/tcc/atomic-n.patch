@@ -1,0 +1,89 @@
+Atomics by value (__atomic_load_n and the rest), test_and_set, clear and the
+fence are builtins of gcc and clang, which a program uses with no header. tcc had
+some of them in its stdatomic.h: they are predefined now, and the rest beside
+them.
+
+--- a/include/stdatomic.h
++++ b/include/stdatomic.h
+@@ -16,13 +16,6 @@
+ #include <stdint.h>
+ #include <stdbool.h>
+ 
+-#define __ATOMIC_RELAXED 0
+-#define __ATOMIC_CONSUME 1
+-#define __ATOMIC_ACQUIRE 2
+-#define __ATOMIC_RELEASE 3
+-#define __ATOMIC_ACQ_REL 4
+-#define __ATOMIC_SEQ_CST 5
+-
+ /* Memory ordering */
+ typedef enum {
+     memory_order_relaxed = __ATOMIC_RELAXED,
+@@ -84,9 +77,6 @@
+ #define atomic_init(object, desired)                                      \
+     atomic_store_explicit(object, desired, __ATOMIC_RELAXED)
+ 
+-#define __atomic_store_n(ptr, val, order)                                 \
+-    ({ __typeof__ ((void)0, *(ptr)) __val = (val);                      \
+-       __atomic_store((ptr), &__val, (order)); })
+ #define atomic_store_explicit(object, desired, order)                     \
+     ({ __typeof__ (object) ptr = (object);                                \
+        __typeof__ (*ptr) tmp = (desired);                                 \
+@@ -95,10 +85,6 @@
+ #define atomic_store(object, desired)                                     \
+      atomic_store_explicit (object, desired, __ATOMIC_SEQ_CST)
+ 
+-#define __atomic_load_n(ptr, order)                                       \
+-    ({ typeof(*(ptr)) __val;                                              \
+-       __atomic_load((ptr), &__val, (order));                             \
+-       __val; })
+ #define atomic_load_explicit(object, order)                               \
+     ({ __typeof__ (object) ptr = (object);                                \
+        __typeof__ ((void)0,*ptr) tmp;                                             \
+@@ -116,10 +102,6 @@
+     })
+ #define atomic_exchange(object, desired)                                  \
+   atomic_exchange_explicit (object, desired, __ATOMIC_SEQ_CST)
+-#define __atomic_compare_exchange_n(ptr, expected, desired, weak, success, failure) \
+-    ({ typeof(*(ptr)) __desired = (desired);                              \
+-       __atomic_compare_exchange((ptr), (expected), &__desired,          \
+-         (weak), (success), (failure)); })
+ #define atomic_compare_exchange_strong_explicit(object, expected, desired, success, failure) \
+     ({ __typeof__ (object) ptr = (object);                                \
+        __typeof__ (*ptr) tmp = desired;                                   \
+@@ -158,7 +140,6 @@
+ #define atomic_fetch_and_explicit __atomic_fetch_and
+ 
+ extern void atomic_thread_fence (memory_order);
+-#define __atomic_thread_fence(order) atomic_thread_fence (order)
+ extern void atomic_signal_fence (memory_order);
+ #define __atomic_signal_fence(order) atomic_signal_fence(order)
+ extern bool __atomic_is_lock_free(size_t size, void *ptr);
+--- a/include/tccdefs.h
++++ b/include/tccdefs.h
+@@ -340,4 +340,25 @@
+     __BUILTIN_EXTERN(parity, unsigned)
+     #undef __BUILTIN_EXTERN
+ 
++    /* gcc's atomics by value, which need no header: over the generic ones */
++    #define __ATOMIC_RELAXED 0
++    #define __ATOMIC_CONSUME 1
++    #define __ATOMIC_ACQUIRE 2
++    #define __ATOMIC_RELEASE 3
++    #define __ATOMIC_ACQ_REL 4
++    #define __ATOMIC_SEQ_CST 5
++    #define __atomic_load_n(p, o) \
++        ({ __typeof__((void)0, *(p)) __val; __atomic_load((p), &__val, (o)); __val; })
++    #define __atomic_store_n(p, v, o) \
++        ({ __typeof__((void)0, *(p)) __val = (v); __atomic_store((p), &__val, (o)); })
++    #define __atomic_exchange_n(p, v, o) \
++        ({ __typeof__((void)0, *(p)) __val = (v), __old; __atomic_exchange((p), &__val, &__old, (o)); __old; })
++    #define __atomic_compare_exchange_n(p, e, v, w, s, f) \
++        ({ __typeof__((void)0, *(p)) __val = (v); __atomic_compare_exchange((p), (e), &__val, (w), (s), (f)); })
++    #define __atomic_test_and_set(p, o) (__atomic_exchange_n((unsigned char *)(p), 1, (o)) != 0)
++    #define __atomic_clear(p, o) __atomic_store_n((unsigned char *)(p), 0, (o))
++    /* by another name: stdatomic.h declares it with a type of its own */
++    void __tcc_fence(int) __asm__("atomic_thread_fence");
++    #define __atomic_thread_fence(o) __tcc_fence(o)
++
+     #endif /* ndef __TCC_PP__ */

@@ -1,0 +1,41 @@
+A write that fails, as on a full disk, was not noticed: tcc left a short file and
+said that all was well. The output is checked when it is closed, and so is a
+library that tcc -ar makes; what is there is taken away.
+
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -2850,7 +2850,15 @@
+         ret = tcc_output_elf(s1, f, phnum, phdr);
+     else
+         ret = tcc_output_binary(s1, f);
+-    fclose(f);
++    /* a full disk: what is there is not what was asked for */
++    fd = ferror(f);
++    if (fclose(f) != 0 || fd) {
++        ret = tcc_error_noabort("could not write '%s': %s", filename, strerror(errno));
++#ifndef _WIN32
++        if (lstat(filename, &st) == 0 && S_ISREG(st.st_mode))
++#endif
++        unlink(filename);
++    }
+ 
+     return ret;
+ }
+--- a/tcctools.c
++++ b/tcctools.c
+@@ -327,8 +327,13 @@
+         tcc_free(anames);
+     if (afpos)
+         tcc_free(afpos);
+-    if (fh)
+-        fclose(fh);
++    if (fh) {
++        int bad = ferror(fh);
++        if (fclose(fh) != 0 || bad) {
++            fprintf(stderr, "tcc: ar: can't write the library: %s\n", strerror(errno));
++            ret = 1;
++        }
++    }
+     if (created_file && ret != 0)
+         remove(created_file);
+     if (fo)
