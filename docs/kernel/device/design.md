@@ -203,6 +203,11 @@ never sees it (`requeued` counts them); and a write with `BIO_PREFLUSH`
 or `BIO_FUA` becomes a sequence flush, write, flush chained by
 completions (`struct bio_seq`), so drivers see only plain requests
 (`docs/kernel-services/filesystem/cosmofs/design.md`, "The block layer").
+The resubmission (`drainPending`) goes round and does not nest: a driver
+may complete a bio inside its `submit`, and the completion of one that
+the drain itself sent only tells that drain (`blkdev.drains`: its thread,
+or the interrupt it is in) to look again. Another CPU, or an interrupt
+over the drain, drains beside it.
 virtio-blk completes a `BIO_FLUSH` at once when `VIRTIO_BLK_F_FLUSH` was
 not negotiated. `blk_read`/`blk_write`/
 `blk_flush` are synchronous wrappers built on a stack `completion`;

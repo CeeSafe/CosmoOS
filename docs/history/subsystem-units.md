@@ -5747,6 +5747,12 @@ See the [history index](README.md).
     is no longer wanted is given up.
   - Self-tests `hv-guest-fault` (`guest_fault.S`) and `hv-guest-nmi` (`guest_nmi.S`); `tools/guest-fault-probe.py`.
   - Backlog VIRT-22 closed; VIRT-23 opened. Report: `docs/audit/2026-12-28-guest-fault-report.md`.
+- **Recursions that nothing bounded** (2026-12-28, `no-unbounded-recursion`):
+  - The block layer's drain of waiting bios, TCP's cutting anew after `-EMSGSIZE` and `tcp_send`
+    after its buffer grew are loops: `ceesafec stack` names no recursion in either file.
+  - `test_blk` (`blk_drain_depth_*`, `blk_drain_again`), `test_tcp_link` (`tcp-link-mtu-falls`);
+    `tools/unbounded-recursion-probe.py`.
+  - Backlog BLK-16 and NET-41 closed. Report: `docs/audit/2026-12-28-unbounded-recursion-report.md`.
 - **A virtual machine on a card's network** (2026-12-28, `bridge-device`):
   - A network card can be a bridge's port (`netif_ops.promisc`; `igb` and `netvsc`). The machine keeps its address, lease
     and routes on the card, and is on the bridge by it.

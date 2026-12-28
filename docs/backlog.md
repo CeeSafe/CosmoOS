@@ -72,6 +72,7 @@ Open lines (struck lines are not counted):
 - ~~**BLK-13** correctness, S. A completion's resubmission of a waiting bio was not counted in `submitting`: removing a virtio-blk disk with a full queue could send the bio to the driver after its virtqueue was freed (a null pointer read in `virtq_add`). Seen 2026-12-23 in an x86-64 `make test-chaos`.~~ Fixed 2026-12-23: every way into the driver is counted, and refused once the device is gone (docs/audit/2026-12-23-blk-drain-removal-report.md).
 - ~~**BLK-14** correctness, S. A loop device went away under a partition of it that was open, and stayed for ever when it was to go with its partition's unmount.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-storage-report.md).
 - ~~**BLK-15** robustness, S. A mirror's disk that was pulled out could be `FAULTED`, not `MISSING`, and then was not taken back when it returned: a driver answers `-EIO` for what it still held, and one such answer to a flush is enough. Found 2026-12-27 in the code, after a check of `make test-mirror` in CI that saw no `MISSING`.~~ Fixed 2026-12-27: to the pool, any error of a device that is gone is `-ENODEV` ([report](audit/2026-12-27-removed-errors-report.md)).
+- ~~**BLK-16** robustness, S. The pending queue's drain nested once for every waiting bio that the driver completed or refused inside its `submit` (a flush, on a virtio-blk or AHCI disk with no write cache): enough of them overran a 16 KiB kernel stack. Found 2026-12-28 after `ceesafec stack` named the recursion.~~ Fixed 2026-12-28: a drain goes round and never nests in itself (docs/audit/2026-12-28-unbounded-recursion-report.md).
 
 ## Boot chain and verified boot
 
@@ -357,6 +358,7 @@ Open lines (struck lines are not counted):
 - ~~**NET-38** correctness, S. A listener's port was not always free when its `close` returned: a network worker that had just woken the socket still held it, and the close was done by whoever let go last. A server that started again at once could be refused its port, and a connection's last bytes could wait for the worker.~~ Found and done 2026-12-25 ([report](audit/2026-12-25-listener-close-report.md)).
 - ~~**NET-39** correctness, S. A UDP socket that asked for its errors (`IP_RECVERR`) could be told one twice: once by the error queue, and again by `SO_ERROR` or the next call (seen once on CI, 2026-12-26).~~ Fixed 2026-12-26: the pending error is noted before the record waits ([report](audit/2026-12-24-page-isolation-report.md)).
 - ~~**NET-40** correctness, S. A connected raw socket sent to the broadcast address without the permission, and one of ICMPv6 said that its protocol was 1.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-storage-report.md).
+- ~~**NET-41** robustness, S. `sendBatch` called itself, through `shorten`, each time the interface's MTU had fallen again while a connection cut its data anew, and `tcp_send` itself after each growth of its buffer.~~ Found by `ceesafec stack` and fixed 2026-12-28: both are loops (docs/audit/2026-12-28-unbounded-recursion-report.md).
 
 ## Observability
 

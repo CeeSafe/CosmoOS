@@ -1,6 +1,6 @@
 /*
  * test_blk.c - The block layer (kernel/block/blk.cee, kernel/include/kernel/blk.h) on the host: roadmap 2.0 SA7. A
- * digest recorded from the C over seeded rounds against drivers the test owns: registrations of every outcome (bad
+ * digest (BLK_DIGEST says of what) over seeded rounds against drivers the test owns: registrations of every outcome (bad
  * geometry, a prefix that does not fit, names taken, out of letters), bios checked (direction, range, read-only, the
  * single buffer and the segment rules, DMA-able memory) and handed to a driver that accepts, refuses for a moment
  * (-EAGAIN: the pending queue, its resubmission and the redrain when nothing is in flight), fails or completes at
@@ -46,12 +46,15 @@
 _Static_assert(EINVAL == 22 && ENOSPC == 28 && EEXIST == 17 && ENODEV == 19 && EROFS == 30 && EIO == 5 &&
                    ENOMEM == 12 && EAGAIN == 11 && BIO_READ == 0 && BIO_WRITE == 1 && BIO_FLUSH == 2 &&
                    BIO_PREFLUSH == 1 && BIO_FUA == 2 && BLK_TIMEOUT_NS == 30000000000ull &&
-                   BLK_TIMEOUT_SCAN_NS == 500000000ull && BLKDEV_NAME_MAX == 16 && PAGE_SIZE == 4096 &&
+                   BLKDEV_NAME_MAX == 16 && PAGE_SIZE == 4096 &&
                    SCHED_PRIO_DEFAULT == 32 && FI_BLK_SUBMIT == 1 && FI_BLK_COMPLETE == 2 && KMEM_ZERO == 1,
                "blk.cee's errno.h, blk.h, page.h, thread.h, faultinject.h and kmalloc.h values");
 
-/* The digest of the C (blk.c, 2026-11-05), which the CeeSafe port gives. */
-#define BLK_DIGEST 0xf136565ff61bcea3ull
+/* Recorded on 2026-12-28, when the drain of the pending queue stopped nesting in itself. Until then it was the C's
+ * (blk.c, 2026-11-05: 0xf136565ff61bcea3). The driver sees the waiting bios in another order where one is completed or
+ * failed inside its submit, and nowhere else: with neither, the layer before and after give one digest
+ * (docs/audit/2026-12-28-unbounded-recursion-report.md). */
+#define BLK_DIGEST 0x5211c638d5c4c515ull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B0013ull
 
@@ -1132,6 +1135,130 @@ static void test_sequence_unregister(void)
     harness_klog_min = KLOG_WARN;
 }
 
+/*
+ * ---- how deep a drain goes: the stack is the same for one waiting bio and for many ----
+ *
+ * The driver holds the first bio, so the rest wait. When it is completed, every one that waited is finished inside the
+ * driver's submit, as a flush is by a disk with no write cache (virtio_blk.c, ahci.c), or refused there with -EIO.
+ * A drain that goes round has the frame of each one's done at the same place; one that nests has each further down.
+ */
+#define NESTBIOS 200
+
+struct nestdev {
+    struct blkdev bd;
+    struct bio *first;
+    bool refuse;             /* refuse the ones that waited, or complete them at once */
+    bool busy_once;          /* once: another request completes inside the submit, which then says -EAGAIN */
+    struct bio *second;
+    unsigned order;
+};
+
+static struct nestdev g_nest;
+
+struct nbio {
+    struct bio bio;
+    unsigned done, at;
+    int status;
+    uintptr_t frame;
+};
+
+static void nbio_done(struct bio *b)
+{
+    struct nbio *n = (struct nbio *)b;
+    n->frame = (uintptr_t)__builtin_frame_address(0);
+    n->status = b->status;
+    n->at = g_nest.order++;
+    n->done++;
+}
+
+static int nest_submit(struct blkdev *bd, struct bio *b)
+{
+    (void)bd;
+    if (g_nest.first == NULL) {
+        g_nest.first = b;
+        return 0;
+    }
+    if (g_nest.busy_once) {
+        if (g_nest.second == NULL) {
+            g_nest.second = b;
+            return 0;
+        }
+        g_nest.busy_once = false;
+        bio_complete(g_nest.first, 0);
+        return -EAGAIN;
+    }
+    if (g_nest.refuse)
+        return -EIO;
+    bio_complete(b, 0);
+    return 0;
+}
+
+static void nest_release(struct blkdev *bd) { (void)bd; }
+static const struct blkdev_ops ops_nest = { .submit = nest_submit, .release = nest_release };
+
+static struct nbio g_nbios[NESTBIOS];
+
+static void nest_open(void)
+{
+    memset(&g_nest, 0, sizeof(g_nest));
+    memset(g_nbios, 0, sizeof(g_nbios));
+    g_nest.bd.ops = &ops_nest;
+    g_nest.bd.sector_size = 512;
+    g_nest.bd.capacity = 64;
+    g_nest.bd.max_sectors = 8;
+    EXPECT(blk_register_named(&g_nest.bd, "nest0") == 0);
+}
+
+static void nest_flush(unsigned i)
+{
+    g_nbios[i].bio = (struct bio){ .dev = &g_nest.bd, .dir = BIO_FLUSH, .done = nbio_done };
+    EXPECT(blk_submit(&g_nbios[i].bio) == 0);
+}
+
+/* The first bio at the driver, the others parked while the device recovers, then its completion. */
+static void nest_run(bool refuse)
+{
+    nest_open();
+    g_nest.refuse = refuse;
+    nest_flush(0);
+    g_nest.bd.recovering = 1;
+    for (unsigned i = 1; i < NESTBIOS; i++)
+        nest_flush(i);
+    EXPECT(g_nest.order == 0 && g_nest.bd.requeued == NESTBIOS - 1);
+    g_nest.bd.recovering = 0;
+    bio_complete(g_nest.first, 0);
+    for (unsigned i = 0; i < NESTBIOS; i++)
+        EXPECT(g_nbios[i].done == 1 && g_nbios[i].at == i && g_nbios[i].status == (refuse && i > 0 ? -EIO : 0));
+    printf("  %u waiting bios %s: %zu bytes of stack from the first to the last\n", NESTBIOS - 1,
+           refuse ? "refused" : "completed at once", (size_t)(g_nbios[1].frame - g_nbios[NESTBIOS - 1].frame));
+    EXPECT(g_nbios[1].frame == g_nbios[NESTBIOS - 1].frame);
+    blk_unregister(&g_nest.bd);
+    blkdev_put(&g_nest.bd);
+}
+
+static void test_drain_depth_complete(void) { nest_run(false); }
+static void test_drain_depth_refuse(void) { nest_run(true); }
+
+/* A completion inside the drain's own submit leaves the drain to go on: a refusal in that same submit is tried again,
+ * although the driver still holds a bio whose completion would have come. */
+static void test_drain_again(void)
+{
+    nest_open();
+    g_nest.bd.recovering = 1;
+    for (unsigned i = 0; i < 4; i++)
+        nest_flush(i);
+    g_nest.bd.recovering = 0;
+    g_nest.busy_once = true;
+    nest_flush(4);   /* drains: 0 and 1 are held, 2 is refused while 0 completes, then 2, 3 and 4 complete at once */
+    EXPECT(g_nbios[0].done == 1 && g_nbios[1].done == 0);
+    for (unsigned i = 2; i < 5; i++)
+        EXPECT(g_nbios[i].done == 1 && g_nbios[i].status == 0 && g_nbios[i].at == i - 1);
+    bio_complete(g_nest.second, 0);
+    EXPECT(g_nbios[1].done == 1);
+    blk_unregister(&g_nest.bd);
+    blkdev_put(&g_nest.bd);
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
@@ -1139,6 +1266,9 @@ int main(void)
         { "blk_drain_unregister", test_drain_unregister },
         { "blk_drain_reset", test_drain_reset },
         { "blk_sequence_unregister", test_sequence_unregister },
+        { "blk_drain_depth_complete", test_drain_depth_complete },
+        { "blk_drain_depth_refuse", test_drain_depth_refuse },
+        { "blk_drain_again", test_drain_again },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }
