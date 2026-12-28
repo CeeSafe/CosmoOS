@@ -168,7 +168,9 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   executable is one or the other at any moment, which a JIT (Node's, Java's)
   cannot tell, but code that writes the very page it runs from ends with
   `SIGSEGV`. Native CosmoOS programs stay static.
-  No desktop software (`docs/plan.md`). What a container is made of is there
+  Programs with windows open in the desktop ([the desktop](desktop.md)) where
+  they speak Wayland; X11 has no server, and nothing draws with a graphics chip.
+  What a container is made of is there
   (namespaces, control groups, networks, layers of images), and Podman's own
   build for Linux runs containers from ordinary images with it. There is no
   container tool in a package, and no user namespaces, so it takes root.

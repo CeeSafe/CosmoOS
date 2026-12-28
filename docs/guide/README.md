@@ -30,8 +30,10 @@ the pages in order: each one continues where the one before it stopped.
    and what an ssh session holds.
 12. [Accounts, scheduled jobs, logs and the clock](accounts.md):
    `adduser`, `crond`, `/var/log/messages`, `ntpd`.
-13. [Known limitations](limitations.md).
-14. [Tested platforms](platforms.md): QEMU, and Parallels Desktop on
+13. [The desktop](desktop.md): windows, Files, a terminal, settings, and
+   Linux programs with windows.
+14. [Known limitations](limitations.md).
+15. [Tested platforms](platforms.md): QEMU, and Parallels Desktop on
    Apple Silicon.
 
 Commands for your computer are shown as plain blocks; commands typed on
