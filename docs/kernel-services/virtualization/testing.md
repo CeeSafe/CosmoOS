@@ -416,9 +416,11 @@ driver's acceptance test (`docs/drivers/vmbus/design.md`).
   real-mode guest gives LSTAR, CSTAR, KERNEL_GS_BASE, FS_BASE, GS_BASE,
   SYSENTER_ESP and SYSENTER_EIP an address that is not canonical, SFMASK
   and TSC_AUX bits above 31, PAT a type that does not exist, and XCR0 SSE
-  without x87 and the opmasks without the rest of AVX-512. Each is its own #GP and the value before it stays
-  ("LCKFGSIMAPX"). Under VT-x the kernel without the check panics
-  (`tools/guest-msr-probe.py`).
+  without x87 and the opmasks without the rest of AVX-512; and on Intel STAR a bit in its low half (VIRT-21). Each is its own #GP and the value before it stays
+  ("LCKFGSIMTAPX"). Under VT-x the kernel without the checks panics
+  (`tools/guest-msr-probe.py`, `--star` for VIRT-21's). First the kernel
+  itself writes an LSTAR that is not canonical, which must be refused
+  (but by QEMU's own CPU, which takes any) and harmless.
 - **CR2 across exits**, in `hv-guest-dr` (`hvtest_x86.cee`,
   `guest_cr2.S`): the CR2 a guest writes is the one its owner reads at the
   next exit, and the one the owner writes is the one the guest reads.

@@ -158,6 +158,10 @@ static inline uint64_t rdmsr(uint32_t msr)
     return ((uint64_t)hi << 32) | lo;
 }
 
+/* hvcall.S: false, and nothing written, when the CPU refuses the value (a guest's). */
+bool x86_wrmsr_try(uint32_t msr, uint64_t value);
+bool x86_wrmsr_refused(uint64_t *rip);
+
 static inline void wrmsr(uint32_t msr, uint64_t v)
 {
     __asm__ volatile("wrmsr" : : "c"(msr), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)) : "memory");

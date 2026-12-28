@@ -212,6 +212,8 @@ PORTS = [
     ("kernel/arch/aarch64/spec.cee", "kernel/arch/aarch64/spec.c",
      "The speculative-execution policy on AArch64 (docs/kernel/security/speculation.md)",
      "kernel/include/kernel/aarch64_spec_types.h", True),
+    ("kernel/arch/x86_64/trapframe.cee", "kernel/arch/x86_64/trapframe.c",
+     "What generic code asks of a trap's frame (arch/trap.h)", None, False),
     ("kernel/arch/x86_64/modreloc.cee", "kernel/arch/x86_64/modreloc.c",
      "x86-64 relocations for ET_REL kernel modules (arch/module.h)", None, False),
     ("kernel/arch/x86_64/i8042.cee", "kernel/arch/x86_64/i8042.c",

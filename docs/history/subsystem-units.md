@@ -5669,3 +5669,9 @@ See the [history index](README.md).
   - Self-test `hv-guest-msr` (`guest_msr.S`); `tools/guest-msr-probe.py`.
   - Backlog VIRT-16 closed; VIRT-17 and VIRT-18 opened. Report:
     `docs/audit/2026-12-28-guest-msr-report.md`.
+- **STAR too** (2026-12-28, `guest-star`):
+  - A guest's STAR that an Intel CPU refuses is the guest's #GP; it stopped the host, which
+    `guest-msr-check` had missed. A guest's MSR that the rules miss now fails the vCPU's
+    entry and not the host (`x86_wrmsr_try`).
+  - `hv-guest-msr`; `tools/guest-msr-probe.py --star`.
+  - Backlog VIRT-21. Report: `docs/audit/2026-12-28-guest-star-report.md`.

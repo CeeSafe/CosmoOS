@@ -30,6 +30,11 @@ extern "C" {
     fn arch_hv_vcpu_write_gpr(v: *mut arch_hv_vcpu, index: u32, value: u64);
     fn arch_hv_vcpu_guest_efer(v: *mut arch_hv_vcpu) -> u64;
     fn arch_hv_vcpu_set_guest_efer(v: *mut arch_hv_vcpu, efer: u64) -> i32;
+    struct hv_caps {
+        name: *CChar;
+    }
+    @cname("hv_caps")
+    fn hvCaps() -> *hv_caps;
     fn arch_hv_vcpu_msr(v: *mut arch_hv_vcpu, index: u32, write: bool, value: *mut u64) -> i32;
     fn arch_hv_vcpu_inject_exception(v: *mut arch_hv_vcpu, vector: u8, hasError: bool, error: u32);
     fn arch_hv_vcpu_advance_rip(v: *mut arch_hv_vcpu, bytes: u32);
@@ -55,6 +60,7 @@ const MSR_TSC: u32 = 0x10;
 // The backend's (arch_hv_vcpu_msr), whose values msrValid checks.
 const MSR_LSTAR: u32 = 0xC0000082;
 const MSR_CSTAR: u32 = 0xC0000083;
+const MSR_STAR: u32 = 0xC0000081;
 const MSR_SFMASK: u32 = 0xC0000084;
 const MSR_FS_BASE: u32 = 0xC0000100;
 const MSR_GS_BASE: u32 = 0xC0000101;
@@ -270,8 +276,8 @@ unsafe fn canonical(value: u64) -> bool {
 }
 
 /// Whether the CPU takes `value` for a backend's MSR `index`. The VMX backend writes the guest's SYSCALL MSRs, its
-/// KERNEL_GS_BASE and TSC_AUX into the CPU before each entry, in the kernel, with no fixup: one the CPU refuses would
-/// stop the host (VIRT-16).
+/// KERNEL_GS_BASE and TSC_AUX into the CPU before each entry, in the kernel: one the CPU refuses stopped the
+/// host (VIRT-16), and now fails the entry (x86_wrmsr_try, VIRT-21).
 /// Safety: none.
 @export("hv_msr_valid")
 unsafe fn msrValid(index: u32, value: u64) -> bool {
@@ -281,6 +287,9 @@ unsafe fn msrValid(index: u32, value: u64) -> bool {
     }
     if (index == MSR_SFMASK || index == MSR_TSC_AUX) {
         return (value >> 32) == 0;
+    }
+    if (index == MSR_STAR) { // the low half is AMD's, for a 32-bit SYSCALL; an Intel CPU refuses each bit of it
+        return truncate<u32>(value) == 0 || Ptr.toBorrow(Ptr.toBorrow(hvCaps()).name as *u8) != 'v';
     }
     if (index == MSR_PAT) {
         for (i in 0..8u64) {

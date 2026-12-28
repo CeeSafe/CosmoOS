@@ -401,9 +401,12 @@ SVME forced on; `STAR`, `LSTAR`, `CSTAR`, `SFMASK`, `FS_BASE`, `GS_BASE`,
 `KERNEL_GS_BASE`, `SYSENTER_CS/ESP/EIP`, `PAT` live in the VMCB save area
 (`arch_hv_vcpu_msr`), and a value the CPU would refuse is the guest's #GP
 (`msrValid` in `msr.cee`: an address that is not canonical, bits above 31
-in `SFMASK` or `TSC_AUX`, a `PAT` type that does not exist): the VMX backend
-loads some of them into the CPU itself, where the #GP would be the host's
-(VIRT-16). `XCR0` has one rule for both backends, `hv_xcr0_valid`; `TSC` (0x10) reads the host TSC and refuses writes;
+in `SFMASK` or `TSC_AUX`, a `PAT` type that does not exist, on an Intel CPU
+a bit in the low half of `STAR`): the VMX backend loads some of them into
+the CPU itself, where the #GP would be the host's (VIRT-16, VIRT-21). It
+loads them with `x86_wrmsr_try` (`hvcall.S`), whose own #GP the kernel
+goes on from: a value that the rules miss fails the vCPU's entry, not the
+host. `XCR0` has one rule for both backends, `hv_xcr0_valid`; `TSC` (0x10) reads the host TSC and refuses writes;
 `APIC_BASE` (0x1B) reads 0xFEE00800 plus the BSP bit for vCPU 0, writes
 are ignored; `MISC_ENABLE` (0x1A0) and the microcode revision (0x8B)
 read 0 and ignore writes. The MTRRs are the vCPU's own (`vcpu.mtrr`,
