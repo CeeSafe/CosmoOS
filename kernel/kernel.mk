@@ -327,6 +327,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/network/loopback.c \
 	kernel-services/network/netns.c \
 	kernel-services/network/netdev.c \
+	kernel-services/network/netport.c \
 	kernel-services/network/tap.c \
 	kernel-services/network/tapsvc.c \
 	kernel-services/network/dhcp.c \

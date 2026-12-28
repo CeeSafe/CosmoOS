@@ -53,13 +53,23 @@ back to the machine, as `devN` when its name is taken there.
 **A pair** (`veth`): what is sent on one end is received by the other, as
 if by a cable. Both have to be up. Either end goes with the other.
 
-**A bridge**: an Ethernet switch, whose ports are ends of pairs, and which
-is an interface of the machine's itself. It learns by which port it heard
+**A bridge**: an Ethernet switch, whose ports are ends of pairs, taps and
+network cards, and which is an interface of the machine's itself. It learns by which port it heard
 an address, and forgets it after five minutes, or when the port leaves; a
 frame for an address it does not know goes to all ports. It has 32 ports,
 for a network has no more interfaces, and does not guard against loops
-(no spanning tree). A device's interface cannot be a port: no driver here
-takes frames for others' addresses.
+(no spanning tree).
+
+**A network card as a port** has to take frames for others' addresses: its
+driver has `promisc` in its `netif_ops`, which the bridge turns on for as
+long as the card is a port. `igb` and `netvsc` have it; a card without it is
+refused with `-EOPNOTSUPP`. The card keeps the machine's address, lease and
+routes, unlike on Linux, where they have to be moved to the bridge: the
+machine itself is on the bridge by the card. What it sends out by the card
+goes to the port that has the address, and what comes for the card's own
+address goes to the machine. So the machine's own network does not stop
+when a card becomes a port or ceases to be one. While the bridge is down the
+card works as if it were no port.
 
 Nothing is nested on the way. Each interface that a frame passes puts it
 into the receive queue of a processor, as a driver does.
@@ -68,6 +78,43 @@ The checksums of what this machine sends are not looked at again, since
 nothing on the way can have changed them. What came in by a device and
 goes on to a container is only trusted when that device said that it had
 looked.
+
+## A virtual machine on a card's network
+
+`/dev/net/port` gives a guest a place on a network that the machine is on:
+an address of its own from that network's DHCP server, reachable from there,
+with no translation. A program opens it (privilege `device`) and writes one
+line (privilege `net`), the card's or a bridge's name and the guest's
+hardware address:
+
+    eth0 52:54:00:12:34:56
+
+Then each write is one frame of the guest's and each read one for it, whole,
+as on `/dev/net/tap`. Closing it unplugs the guest.
+
+- For a card the kernel makes a bridge, `br-eth0`, with the first guest, and
+  takes it away with the last. A card that somebody made a port already is
+  used as it is, and so is a bridge that is named.
+- Nothing a guest sends is taken for the machine's own: when somebody takes
+  the bridge away, its frames go nowhere.
+- A frame from another address than the guest's is dropped: a guest is not
+  somebody else on the network. Nothing else is filtered, and the firewall
+  has no part in it, for the frames do not pass the machine's IP: a guest
+  there is as open to that network as a machine beside this one.
+- A wireless card would not do: an access point takes one address from each
+  station.
+- Under a hypervisor the card's own switch has to let other addresses pass:
+  in Hyper-V, "MAC address spoofing" of the virtual machine's adapter.
+
+| error | |
+|---|---|
+| `-EINVAL` | the line is not a name and one station's address |
+| `-ENODEV` | no such interface |
+| `-EOPNOTSUPP` | the card's driver has no `promisc`, or it is neither a card nor a bridge |
+| `-EADDRINUSE` | the address is the card's, the bridge's or another guest's there |
+| `-EPERM` | without the privilege, or from a network that is not the machine's |
+| `-ENOTCONN` | a read before the line |
+| `-ENETUNREACH` | a write after somebody took the bridge away |
 
 ## Out to the world
 
@@ -191,7 +238,13 @@ whose name is taken there (`EEXIST`).
 
 `tests/host/test_netdev.c` runs the files themselves on the host: a pair,
 a bridge that learns and forgets, networks made, joined and ended, and
-each allocation failing. The older network tests ask every lookup for the
+each allocation failing; and a card as a port: who hears what, what a
+refusal leaves, and the bridge that comes with the first guest and goes with
+the last. `test_netport.c` has `/dev/net/port`'s line, frames and refusals;
+`test_igb.c` and `test_vmbus.c` the drivers' `promisc`, over restarts too.
+`userland/tests/porttest.cee` is a guest itself: by DHCP, ARP and `ping` on
+the first card's real network, and beside a second one. The boot test needs
+it to pass with `QEMU_NIC=igb`. The older network tests ask every lookup for the
 network it was given; `test_fw.c` has two firewalls that differ, and
 `test_netlink.c` the links' messages and two networks' news.
 `tests/linux/lxnet.c` does what a container tool does, in the system:

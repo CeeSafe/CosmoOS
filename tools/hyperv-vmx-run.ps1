@@ -5,7 +5,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File hyperv-vmx-run.ps1 -Vhdx C:\cosmoos-hyperv\cosmoos.vhdx `
 #       -Log C:\cosmoos-hyperv\serial.log [-Name CosmoOS-VMX] [-Cpus 2] [-MemoryGB 2] [-TimeoutSec 400] `
-#       [-Disks C:\a.vhdx,C:\b.vhdx] [-Dvd C:\x.iso] [-Switch 'Default Switch']
+#       [-Disks C:\a.vhdx,C:\b.vhdx] [-Dvd C:\x.iso] [-Switch 'Default Switch' [-MacSpoofing]]
 #
 # The VM is a Generation 2 machine with Secure Boot off (the loader is not signed), static memory, no network
 # adapter unless -Switch names a virtual switch for one (netvsc, DRV-22), nested virtualisation exposed (Set-VMProcessor -ExposeVirtualizationExtensions) and COM1 on a named
@@ -29,7 +29,8 @@ param(
     [string]$Until = 'SELFTEST: (PASS|FAIL) \(',
     [string]$Disks = '',
     [string]$Dvd = '',
-    [string]$Switch = ''
+    [string]$Switch = '',
+    [switch]$MacSpoofing   # the adapter may use other hardware addresses than its own, as a guest behind it does
 )
 $ErrorActionPreference = 'Stop'
 $pipeName = ($Name -replace '[^A-Za-z0-9-]', '') + '-com1'
@@ -53,6 +54,7 @@ Get-VMHardDiskDrive -VMName $Name | Where-Object { $_.ControllerNumber -ne 0 -or
 Get-VMDvdDrive -VMName $Name | Remove-VMDvdDrive
 Get-VMNetworkAdapter -VMName $Name | Remove-VMNetworkAdapter
 if ($Switch) { Add-VMNetworkAdapter -VMName $Name -SwitchName $Switch }
+if ($Switch -and $MacSpoofing) { Set-VMNetworkAdapter -VMName $Name -MacAddressSpoofing On }
 $location = 1
 foreach ($disk in ($Disks -split ',' | Where-Object { $_ })) {
     Add-VMHardDiskDrive -VMName $Name -ControllerType SCSI -ControllerNumber 0 -ControllerLocation $location -Path $disk
