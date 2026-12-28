@@ -44,20 +44,9 @@ static inline uint32_t hv_seg_to_vmx(uint16_t neutral)
 static inline uint16_t hv_seg_from_vmx(uint32_t ar)
 {
     uint16_t n = (uint16_t)(ar & 0xF0FFu);
-    if (ar & (1u << 16))
-        n |= COSMO_SEG_UNUSABLE;
+    if (ar & (1u << 16))   /* the other bits are then undefined, and P is what set_state refuses with it */
+        n = (uint16_t)((n & ~COSMO_SEG_P) | COSMO_SEG_UNUSABLE);
     return n;
-}
-
-/* Reserved bits must be zero; an unusable segment may not also claim to
- * be present. */
-static inline bool hv_seg_attrib_valid(uint16_t neutral)
-{
-    if (neutral & COSMO_SEG_RESERVED)
-        return false;
-    if ((neutral & COSMO_SEG_UNUSABLE) && (neutral & COSMO_SEG_P))
-        return false;
-    return true;
 }
 
 #endif /* X86_HVSEG_H */

@@ -184,10 +184,6 @@ int main(void)
     CHECK(hv_seg_from_svm(0, 0x10) == 0);                     /* not present, but loaded */
     CHECK(hv_seg_to_vmx(unusable) == (1u << 16));
     CHECK(hv_seg_from_vmx(1u << 16) == COSMO_SEG_UNUSABLE);
-    /* validity */
-    CHECK(hv_seg_attrib_valid(code64) && hv_seg_attrib_valid(unusable));
-    CHECK(!hv_seg_attrib_valid(0x0200));                      /* a reserved bit */
-    CHECK(!hv_seg_attrib_valid(COSMO_SEG_UNUSABLE | COSMO_SEG_P));
 
     host_arena_destroy();
     if (g_failures) {

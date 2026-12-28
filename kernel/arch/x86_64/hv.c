@@ -126,6 +126,7 @@ int arch_hv_vcpu_msr(struct arch_hv_vcpu *v, uint32_t index, bool write, uint64_
 {
     return g_be->vcpu_msr(v, index, write, value);
 }
+bool arch_hv_vcpu_parts(struct arch_hv_vcpu *v, struct hv_vcpu_parts *o) { g_be->vcpu_parts(v, o); return true; }
 bool arch_hv_vcpu_xstate_enabled(struct arch_hv_vcpu *v) { return g_be->vcpu_xstate_enabled(v); }
 void arch_hv_vcpu_write_rax(struct arch_hv_vcpu *v, uint64_t value, unsigned size)
 {
