@@ -437,6 +437,72 @@ static long lx_poll_ms(struct lx_pollfd *fds, unsigned long n, int ms)
 #endif
 }
 
+/* FUTEX_WAKE_OP: a word changed in one step, and waiters woken on two words, on the second where its old value says so. */
+#define LX_FUTEX_WAKE_OP 5
+#define WAKE_OP(op, with, cmp, value) \
+    ((unsigned)(op) << 28 | (unsigned)(cmp) << 24 | ((unsigned)(with) & 0xfff) << 12 | ((unsigned)(value) & 0xfff))
+enum { OP_SET, OP_ADD, OP_OR, OP_ANDN, OP_XOR, OP_SHIFT = 8, IS_EQ = 0, IS_NE, IS_LT, IS_LE, IS_GT, IS_GE };
+static volatile uint32_t g_sum;
+static int lx_join(int32_t *word);
+
+static int t_adder(void *arg)
+{
+    for (int i = 0; i < 5000; i++)
+        if (sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, &g_sum, WAKE_OP(OP_ADD, 1, IS_LT, 0)) != 0)
+            *(volatile int *)arg += 1;
+    return 0;
+}
+
+static void wake_op_tests(void)
+{
+    static const struct { unsigned code; uint32_t from, to; } made[] = {
+        { WAKE_OP(OP_SET, 7, IS_EQ, 1), 3, 7 },          { WAKE_OP(OP_SET, -1, IS_EQ, 1), 3, 0xffffffff },
+        { WAKE_OP(OP_ADD, 5, IS_EQ, 1), 0xfffffffe, 3 }, { WAKE_OP(OP_ADD, -2, IS_EQ, 1), 1, 0xffffffff },
+        { WAKE_OP(OP_OR, 6, IS_EQ, 1), 3, 7 },           { WAKE_OP(OP_ANDN, 6, IS_EQ, 1), 7, 1 },
+        { WAKE_OP(OP_XOR, 6, IS_EQ, 1), 3, 5 },          { WAKE_OP(OP_SHIFT | OP_OR, 31, IS_EQ, 1), 3, 0x80000003 },
+    };
+    static const struct { int cmp; int value; int asks; } asked[] = {
+        { IS_EQ, 0, 1 }, { IS_EQ, 1, 0 }, { IS_NE, 1, 1 },  { IS_NE, 0, 0 }, { IS_LT, 1, 1 }, { IS_LT, 0, 0 },
+        { IS_LE, 0, 1 }, { IS_LE, -1, 0 }, { IS_GT, -1, 1 }, { IS_GT, 0, 0 }, { IS_GE, 0, 1 }, { IS_GE, 1, 0 },
+    };
+    volatile uint32_t word;
+    for (unsigned i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
+        word = made[i].from;
+        CHECKV(sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, &word, made[i].code) == 0 && word == made[i].to, i);
+    }
+    int wrong = 0, missed = 0, ptid;
+    for (unsigned i = 0; i < sizeof(asked) / sizeof(asked[0]); i++) {
+        /* One waiter on A, whose word the call leaves as it is: it is woken only where the comparison holds. */
+        g_waiting = 0;
+        long t = lx_clone(t_waiter, g_stacks[2] + sizeof(g_stacks[2]), (void *)0, THREAD_FLAGS, &ptid, &g_tidword[2], g_tcb);
+        CHECKV(t > 0, t);
+        while (g_waiting < 1)
+            nap_ms(1);
+        while (sc6(LX_futex, &g_futex_a, LX_FUTEX_CMP_REQUEUE, 0, 1, &g_futex_a, 0) != 1)
+            nap_ms(1);   /* counted where it is: it is asleep */
+        long n = sc6(LX_futex, &word, LX_FUTEX_WAKE_OP, 1, 1, &g_futex_a, WAKE_OP(OP_ADD, 0, asked[i].cmp, asked[i].value));
+        wrong += n != asked[i].asks;
+        if (n == 0)
+            missed += sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, &word, WAKE_OP(OP_SET, 0, IS_EQ, 0)) != 1;
+        lx_join(&g_tidword[2]);
+    }
+    CHECKV(wrong == 0 && missed == 0, wrong * 100 + missed);
+    CHECKV(sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, &word, WAKE_OP(5, 0, IS_EQ, 0)) == -38, 0);
+    CHECKV(sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, &word, WAKE_OP(OP_ADD, 0, 6, 0)) == -38, 0);
+    CHECKV(sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, (long)&word + 1, 0) == -22, 0);
+    CHECKV(sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, 4096, 0) == -14, 0);
+    long ro = sc6(LX_mmap, 0, 4096, LX_PROT_READ, LX_MAP_PRIVATE | LX_MAP_ANONYMOUS, -1, 0);
+    CHECKV(ro > 0 && sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, ro, 0) == -14 && sc2(LX_munmap, ro, 4096) == 0, ro);
+    /* In one step: two threads add to one word, 5000 times each, and none is lost. */
+    static int bad[2];
+    g_sum = 0;
+    long t = lx_clone(t_adder, g_stacks[2] + sizeof(g_stacks[2]), &bad[0], THREAD_FLAGS, &ptid, &g_tidword[2], g_tcb);
+    CHECKV(t > 0, t);
+    t_adder(&bad[1]);
+    CHECKV(lx_join(&g_tidword[2]) == 0 && g_sum == 10000 && bad[0] == 0 && bad[1] == 0, g_sum);
+    g_futex_a = 0;
+}
+
 /* The shared-futex unit's flag test: wait on the word `arg` points at,
  * with FUTEX_PRIVATE_FLAG when the low bit of the argument's second word
  * says so. */
@@ -3796,6 +3862,7 @@ int main(int argc, char **argv)
     CHECKV(sc6(LX_futex, &g_futex_b, LX_FUTEX_WAKE_BITSET, 2, 0, 0, LX_FUTEX_BITSET_MATCH_ANY) == 2, 0);
     CHECKV(lx_join(&g_tidword[2]) == 0 && lx_join(&g_tidword[3]) == 0, 0);
     CHECKV(g_wait_rc[0] == 0 && g_wait_rc[1] == 0, g_wait_rc[1]);
+    wake_op_tests();
     /* An absolute deadline already past: ETIMEDOUT at once. */
     struct lx_timespec past = { 1, 0 };
     CHECKV(sc6(LX_futex, &g_futex_a, LX_FUTEX_WAIT_BITSET | LX_FUTEX_CLOCK_REALTIME, 0, &past, 0, LX_FUTEX_BITSET_MATCH_ANY) == -110, 0);

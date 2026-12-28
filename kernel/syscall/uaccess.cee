@@ -22,6 +22,7 @@ extern "C" {
     fn arch_user_access_begin();
     fn arch_user_access_end();
     fn arch_copy_user_raw(dst: *mut void, src: *void, n: usize) -> usize;
+    fn arch_swap_user_raw(word: *mut void, was: u32, next: u32, seen: *mut u32) -> usize;
 }
 
 /// The size of a page, which a string is copied in pieces of.
@@ -99,6 +100,24 @@ unsafe fn copyToUser(userDst: u64, src: *void, len: usize) -> i32 {
         return -EFAULT;
     }
     return if (rawCopy(userDst as usize as *mut void, src, len) != 0) -EFAULT else 0;
+}
+
+/// Puts `next` into the user's word at `userWord` if `was` is there, in one step for every CPU, and what was there into
+/// `seen`: 0, or -EFAULT as copy_to_user, -EINVAL for a word that is not aligned.
+/// Safety: `seen` is a writable kernel word; thread context.
+@export("swap_user_word")
+unsafe fn swapUserWord(userWord: u64, was: u32, next: u32, seen: *mut u32) -> i32 {
+    mightSleep(callerAddress());
+    if ((userWord & 3) != 0) {
+        return -EINVAL;
+    }
+    if (!userRangeOk(userWord, 4)) {
+        return -EFAULT;
+    }
+    arch_user_access_begin();
+    let missed = arch_swap_user_raw(userWord as usize as *mut void, was, next, seen);
+    arch_user_access_end();
+    return if (missed != 0) -EFAULT else 0;
 }
 
 /// Copies the user's string at `userSrc` into `dst` (at most `max` bytes with its NUL): its length, -EFAULT when it

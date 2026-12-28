@@ -169,12 +169,12 @@ bool arch_trap_frame_is_user(const struct arch_trap_frame *frame);
  * sleep (docs/kernel/memory/design.md §7.2). */
 bool arch_trap_frame_irqs_enabled(const struct arch_trap_frame *frame);
 
-/* Copy n bytes between kernel memory and user memory (either direction:
- * the caller knows which side is which) with every access listed in the
- * exception table. Returns the number of bytes NOT copied: 0 on success,
- * else the copy stopped at the first faulting page and the fault handler
- * resumed here. Call inside arch_user_access_begin/end. */
+/* Copy n bytes between kernel memory and user memory, either way, with
+ * every access listed in the exception table. Returns the bytes NOT copied:
+ * 0, or the copy stopped at the first faulting page and the fault handler
+ * resumed here. Call both inside arch_user_access_begin/end. */
 size_t arch_copy_user_raw(void *dst, const void *src, size_t n);
+size_t arch_swap_user_raw(void *word, uint32_t was, uint32_t next, uint32_t *seen);   /* a compare and exchange */
 
 /* Kernel-mode fault at a fixable PC: move the frame's PC to the fixup
  * and return true; false when the PC has no table entry. */

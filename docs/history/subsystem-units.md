@@ -5670,6 +5670,11 @@ See the [history index](README.md).
     in, its scripts and its library.
   - `make test-ports`, step l (`tests/perlport/check.pl`).
   - Report: `docs/audit/2026-12-24-perl-package-report.md`.
+- **Waking on two words** (2026-12-28, `futex-wake-op`):
+  - LX-51: `FUTEX_WAKE_OP` was missing, and programs made with Qt stopped before their first window.
+  - `swap_user_word`: a compare and exchange of a word of the user's.
+  - `lxtest`'s `wake_op_tests`, `tools/futex-wake-op-probe.py`.
+  - docs/audit/2026-12-28-futex-wake-op-report.md
 - **MSR values that the CPU refuses** (2026-12-28, `guest-msr-check`):
   - A guest's bad value for LSTAR, CSTAR, SFMASK, KERNEL_GS_BASE, TSC_AUX or XCR0 is its
     own #GP; under VT-x it stopped the host.

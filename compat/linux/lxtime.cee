@@ -102,6 +102,7 @@ extern "C" {
     fn cred_has(c: *credentials, priv: u32) -> bool;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
     fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn swap_user_word(userWord: u64, was: u32, next: u32, seen: *mut u32) -> i32;
     fn clock_now_ns() -> u64;
     fn clock_realtime_ns() -> u64;
     fn lx_cpu_clock_time(clk: u32, ns: *mut u64) -> i32;
@@ -521,7 +522,76 @@ unsafe fn schedYield(a: *mut syscall_args) -> i64 {
 
 // --- futex (kernel/scheduler/futex) -----------------------------------------------------------------------------------
 
+const LX_FUTEX_WAKE_OP: u32 = 5;
 const LX_FUTEX_CMD_MASK: u32 = 0xFFFFFE7F; // not the private flag, not the realtime flag (FUTEX_CMD_MASK_VALUE)
+
+/// Twelve bits as a signed number.
+fn signed12(v: u32) -> i32 => truncate<i32>(v & 0x7ff) - truncate<i32>(v & 0x800);
+
+/// What FUTEX_WAKE_OP's word `code` makes of `v`, by the operation in its bits 28 to 30: set, add, or, and-not, xor, with
+/// the number in bits 12 to 23, or with that bit where bit 31 says so. Null for an operation that there is not.
+fn wakeOpMakes(code: u32, v: u32) -> u32? {
+    let given = truncate<u32>(signed12(code >> 12));
+    let with = if ((code >> 31) != 0) 1u32 << (given & 31) else given;
+    return match (code >> 28 & 7) {
+        0 => with,
+        1 => v.wrappingAdd(with),
+        2 => v | with,
+        3 => v & ~with,
+        4 => v ^ with,
+        _ => null,
+    };
+}
+
+/// Whether FUTEX_WAKE_OP's word `code` finds the word's old value `v` to be so, by the comparison in its bits 24 to 27
+/// with the number in bits 0 to 11: equal, not, less, at most, more, at least, as signed numbers.
+fn wakeOpAsks(code: u32, v: u32) -> bool? {
+    let old = truncate<i32>(v);
+    let with = signed12(code);
+    return match (code >> 24 & 15) {
+        0 => old == with,
+        1 => old != with,
+        2 => old < with,
+        3 => old <= with,
+        4 => old > with,
+        5 => old >= with,
+        _ => null,
+    };
+}
+
+/// FUTEX_WAKE_OP: changes the word at `second` in one step, wakes `n` waiters of `first`, and `m` of `second` where its
+/// old value is what `code` asks: how many it woke, or a negative errno. Qt's semaphores wake this way, and glibc's
+/// condition variables did. On Linux no other futex call comes between the change and the wakes. Here one may: a waiter
+/// that comes in between sleeps only if the word is what it expects after the change, and is woken for nothing at worst,
+/// which each of them allows for.
+///
+/// Safety: in a process's thread; both addresses are aligned words of the user window.
+unsafe fn wakeOp(first: u64, n: u32, second: u64, m: u32, code: u32, isPrivate: bool) -> i64 {
+    var old: u32 = 0;
+    if (copy_from_user(borrow mut old as *mut u32 as *mut void, second, 4) != 0) {
+        return -EFAULT as i64;
+    }
+    loop {
+        let next = wakeOpMakes(code, old) ?? { return -ENOSYS as i64; };
+        var seen: u32 = 0;
+        let rc = swap_user_word(second, old, next, borrow mut seen as *mut u32);
+        if (rc != 0) {
+            return rc as i64;
+        }
+        if (seen == old) {
+            break;
+        }
+        old = seen;
+    }
+    let also = wakeOpAsks(code, old) ?? { return -ENOSYS as i64; };
+    let space = Ptr.toBorrow(process_current() as *process).space;
+    let woken = futex_wake(space, first, n, isPrivate);
+    if (woken < 0 || !also) {
+        return woken as i64;
+    }
+    let more = futex_wake(space, second, m, isPrivate);
+    return if (more < 0) more as i64 else woken as i64 + more as i64;
+}
 
 /// Safety: the dispatcher's.
 @export("lx_futex")
@@ -582,6 +652,13 @@ unsafe fn futex(a: *mut syscall_args) -> i64 {
             return -ENOSYS as i64;
         }
         return futex_wake(space, uaddr, val, isPrivate) as i64;
+    }
+    if (op == LX_FUTEX_WAKE_OP) {
+        let second = arg(a, 4);
+        if ((second & 3) != 0) {
+            return -EINVAL as i64;
+        }
+        return if (user_range_ok(second, 4)) wakeOp(uaddr, val, second, argU32(a, 3), argU32(a, 5), isPrivate) else -EFAULT as i64;
     }
     if (op == LX_FUTEX_REQUEUE || op == LX_FUTEX_CMP_REQUEUE) {
         let uaddr2 = arg(a, 4);
