@@ -5589,6 +5589,18 @@ See the [history index](README.md).
   - `test_programs`, `test_start_programs`; `make test-programs`.
   - Backlog BOOT-4 closed.
   - Report: `docs/audit/2026-12-25-program-check-report.md`.
+- **The sound test's player** (2026-12-27, `sound-writes`):
+  - `make test-sound` plays its files in writes of 64 KiB. `cat` wrote 4 KiB
+    at a time, and a second write that came late left a gap of its own
+    (`tools/sound-writes-probe.py`).
+  - Backlog TEST-47 closed.
+  - Report: `docs/audit/2026-12-27-sound-writes-report.md`.
+- **A USB ring that ran dry** (2026-12-27, `usb-underrun`):
+  - `xhci` took a Ring Underrun event for the end of the packet that stood where
+    it points, and gave that packet back while the controller had it still.
+  - `xhci_event_of_transfer`; `make test-sound`, forty beginnings more;
+    `tools/usb-underrun-probe.py`.
+  - Backlog DRV-42. Report: `docs/audit/2026-12-27-usb-underrun-report.md`.
 - **The audit log's clock** (2026-12-27, `audit-clock`):
   - `kernel/process/audit.cee` reads the time with the log locked: two
     processors with a record each could stop the kernel.
@@ -5596,6 +5608,12 @@ See the [history index](README.md).
   - `test_audit`; `tools/audit-clock-probe.py`.
   - Backlog SEC-28 and TEST-46 closed.
   - Report: `docs/audit/2026-12-27-audit-clock-report.md`.
+- **Two tests on a busy machine** (2026-12-27, `full-table`):
+  - `virtio-remove-inflight` checks what its wait saw; a bio taken before the
+    hold can be completed between the two. `tools/full-table-probe.py`.
+  - `lxnet` waits for a container's connections to end before it takes the way to
+    it: `tools/lxnet-settled-probe.py`.
+  - Backlog TEST-49 and TEST-50. Report: `docs/audit/2026-12-27-full-table-report.md`.
 - **The scripts that start the system** (2026-12-25, `start-scripts`):
   - Where only signed programs run, init and `svc` ask for `/etc/rc`, the console's
     session, each service's definition and its script: `userland/lib/signedfile.cee`.
