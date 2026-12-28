@@ -99,6 +99,11 @@ extern "C" {
 /// client changes the counts under `lock` and wakes the queue the other side sleeps on: `wr_wq` when a reader goes
 /// (writers learn -EPIPE), `rd_wq` when a writer goes (readers learn EOF). The lock is a leaf: never held while
 /// blocking or touching user memory.
+///
+/// The wake comes after the lock is given up, so counts at zero don't mean that nobody touches the ring: whoever took
+/// the first of them off may still be in its wake when the last goes. Each client has a hold on the ring for as long as
+/// it may touch it (pipe_ring_hold), its wakes included, and the last to give its hold up frees the ring
+/// (pipe_ring_put).
 @repr(C)
 struct pipe {
     lock: spinlock_t;
@@ -108,6 +113,7 @@ struct pipe {
     used: u32;
     readers: u32;
     writers: u32;
+    holds: u32; // see holdsOf
     rd_wq: waitqueue;
     wr_wq: waitqueue;
 }
@@ -153,9 +159,14 @@ unsafe fn readQueue(p: *mut pipe) -> *mut waitqueue => borrow mut Ptr.toBorrowMu
 /// Safety: `p` is a live ring.
 unsafe fn writeQueue(p: *mut pipe) -> *mut waitqueue => borrow mut Ptr.toBorrowMut(p).wr_wq as *mut waitqueue;
 
+/// An atomic view of a ring's holds.
+/// Safety: `p` is a ring the caller has a hold on, or that nothing else reaches yet.
+unsafe fn holdsOf(p: *mut pipe) -> borrow(static) AtomicU32 =>
+    Ptr.toBorrow(borrow mut Ptr.toBorrowMut(p).holds as *mut u32 as *AtomicU32);
+
 // --- the ring --------------------------------------------------------------------------------------------------------
 
-/// A ring with no readers and no writers; null when out of memory.
+/// A ring with no readers, no writers and no hold; null when out of memory.
 /// Safety: the caller may allocate.
 @export("pipe_ring_alloc")
 unsafe fn ringAlloc() -> *mut pipe {
@@ -178,12 +189,31 @@ unsafe fn ringAlloc() -> *mut pipe {
     return p;
 }
 
-/// Safety: the counts are both zero: nothing is left that could reach `p`.
+/// A ring that nobody has a hold on.
+/// Safety: nothing is left that could reach `p`.
 @export("pipe_ring_free")
 unsafe fn ringFree(p: *mut pipe) {
     kfree(Ptr.toBorrow(p as *pipe).buf as *mut void);
     kfree(p as *mut void);
     stat_add(borrow mut g_stats.alive as *mut u64, -1);
+}
+
+/// One hold more on the ring.
+/// Safety: `p` is live, and the caller has a hold on it or keeps every other from giving the last one up.
+@export("pipe_ring_hold")
+unsafe fn ringHold(p: *mut pipe) {
+    holdsOf(p).fetchAddWith(1, Ordering.Relaxed);
+}
+
+/// Gives a hold up, and frees the ring if it was the last: true then.
+/// Safety: the hold is the caller's, who touches `p` no more.
+@export("pipe_ring_put")
+unsafe fn ringPut(p: *mut pipe) -> bool {
+    if (holdsOf(p).fetchSubWith(1, Ordering.AcquireRelease) != 1) {
+        return false;
+    }
+    ringFree(p);
+    return true;
 }
 
 // --- a release held between its counts and its wakes, for the self-tests of the two clients -------------------------
@@ -409,8 +439,9 @@ unsafe fn ringOf(obj: *mut kobject) -> *mut pipe =>
 unsafe fn nonblockOf(e: *mut pipe_end) -> borrow(static) AtomicU32 =>
     Ptr.toBorrow(borrow mut Ptr.toBorrowMut(e).nonblock as *mut u32 as *AtomicU32);
 
-/// An end's release takes its count off the ring under the ring's lock; whichever release sees both counts at zero
-/// frees the ring and the pair (the other end is already gone, so nothing reaches either).
+/// An end's release takes its count off the ring under the ring's lock, wakes the other side, and gives the end's hold
+/// up; the last to do so frees the ring and the pair. The two ends' releases may run at the same time: until this
+/// one's hold is given up, the other's leaves the ring alone.
 /// Safety: `obj` is an end's object whose last reference was just put.
 unsafe fn endRelease(obj: *mut kobject, reader: bool) {
     let pair = Ptr.toBorrow(endOf(obj) as *pipe_end).pair;
@@ -422,12 +453,10 @@ unsafe fn endRelease(obj: *mut kobject, reader: bool) {
     } else {
         ring.writers -= 1;
     }
-    let last = ring.readers == 0 && ring.writers == 0;
     spin_unlock_irqrestore(lockOf(p), s);
     testHold();
     waitqueue_wake_all(if (reader) writeQueue(p) else readQueue(p)); // writers learn -EPIPE; readers EOF
-    if (last) {
-        ringFree(p);
+    if (ringPut(p)) {
         kfree(pair as *mut void);
     }
 }
@@ -544,6 +573,7 @@ unsafe fn create(read_end: *mut *mut kobject, write_end: *mut *mut kobject) -> i
     let counts = Ptr.toBorrowMut(ring);
     counts.readers = 1;
     counts.writers = 1;
+    counts.holds = 2; // the ends'
     read_end.write(borrow mut both.rd.obj as *mut kobject);
     write_end.write(borrow mut both.wr.obj as *mut kobject);
     return 0;
