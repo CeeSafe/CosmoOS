@@ -111,7 +111,18 @@ struct ShellState {
     fn docked(borrow this, i: usize) -> borrow App =>
         if (i < this.apps.length) borrow this.apps[i] else borrow this.strays[i - this.apps.length];
 
-    /// Finds the strays anew, each by its first window's title.
+    /// The name of a window's program, for the bar: its title where its client gave no name.
+    fn nameOfWindow(borrow this, i: usize) -> StringView {
+        let id = this.windows[i].app.view();
+        for (k in 0..this.apps.length + this.strays.length) {
+            if (id.length > 0 && this.docked(k).id.view() == id) {
+                return this.docked(k).name.view();
+            }
+        }
+        return this.windows[i].title.view();
+    }
+
+    /// Finds the strays anew.
     fn findStrays(borrow mut this) {
         var found = Vector<App>.create();
         for (w in this.windows.view()) {
@@ -121,7 +132,7 @@ struct ShellState {
             }
             if (!known) {
                 found.push(App {
-                    id: w.app.clone(), name: w.title.clone(), run: String.from(""), symbol: String.from(""), top: 0x7FA6C9FF,
+                    id: w.app.clone(), name: nameOf(w.app.view()), run: String.from(""), symbol: String.from(""), top: 0x7FA6C9FF,
                     bottom: 0x4A6F95FF, dock: false,
                 });
             }
@@ -140,6 +151,25 @@ struct ShellState {
 
     /// Whether the launcher shows an app: all without a word, else those whose name has it.
     fn found(borrow this, app: usize) -> bool => holds(this.apps[app].name.view(), this.query.view());
+}
+
+/// A program's name from the one that its windows give, `org.example.paint`: what follows the last dot, with a capital.
+fn nameOf(id: StringView) -> String {
+    let b = id.bytes();
+    var from: usize = 0;
+    for (i in 0..b.length) {
+        if (b[i] == '.' && i + 1 < b.length) {
+            from = i + 1;
+        }
+    }
+    var name = String.from("");
+    if (from < b.length && b[from] >= 'a' && b[from] <= 'z') {
+        let capital = [b[from] - 32];
+        name.append(StringView.fromUtf8(capital[..]) ?? "");
+        from += 1;
+    }
+    name.append(StringView.fromUtf8(b[from..]) ?? "?");
+    return name;
 }
 
 /// Whether `text` has `part` in it, without regard to the case of the letters of ASCII.
@@ -186,7 +216,7 @@ fn small(b: u8) -> u8 => if (b >= 'A' && b <= 'Z') b + 32 else b;
     HStack {
         sign(mut ui, t, "m-system", "globe", "CosmoOS", menu == Menu.System);
         if (front is Some(i)) {
-            let name = if (s.appOf(s.windows[i].app.view()) is Some(a)) s.apps[a].name.view() else s.windows[i].title.view();
+            let name = s.nameOfWindow(i);
             word(mut ui, t, "m-program", if (name.length == 0) "Window" else name, true, menu == Menu.Program);
         } else {
             word(mut ui, t, "m-program", "Desktop", true, false);

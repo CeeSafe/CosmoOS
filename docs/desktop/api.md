@@ -51,7 +51,7 @@ ground) and `X-Cosmo-Dock=true` (the dock always has it). A window is its progra
 `app_id` is the file's name without the ending.
 
 A program that no such file speaks of, a Linux program in a container for one, is in the dock while it has a window, with
-the first letter of that window's title.
+the first letter of its name: what follows the last dot of its `app_id`.
 
 ## A program of CosmoOS's own
 
