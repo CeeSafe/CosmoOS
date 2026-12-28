@@ -1,0 +1,33 @@
+<immintrin.h> with _addcarry_u64 and _subborrow_u64, the only two of x86's
+intrinsics that ceesafec's runtime uses with every compiler for x86-64 (its ADR
+0332); it reaches the others only from GCC and clang.
+
+--- /dev/null
++++ b/include/immintrin.h
+@@ -0,0 +1,26 @@
++/* immintrin.h - of x86's intrinsics, the two that ceesafec's runtime needs wherever the processor is an x86-64:
++   addition and subtraction with a carry. */
++#ifndef _IMMINTRIN_H
++#define _IMMINTRIN_H
++#ifndef __x86_64__
++#error "immintrin.h is for x86"
++#endif
++
++/* a + b, and one more when `carry` is not 0; what does not fit is returned as 1 */
++static __inline__ unsigned char _addcarry_u64(unsigned char carry, unsigned long long a, unsigned long long b,
++                                              unsigned long long *out)
++{
++    unsigned long long s = a + b, t = s + (carry != 0);
++    *out = t;
++    return (s < a) | (t < s);
++}
++
++/* a - b, and one less when `borrow` is not 0; 1 when that is below zero */
++static __inline__ unsigned char _subborrow_u64(unsigned char borrow, unsigned long long a, unsigned long long b,
++                                               unsigned long long *out)
++{
++    unsigned long long d = a - b, e = d - (borrow != 0);
++    *out = e;
++    return (a < b) | (d < e);
++}
++#endif

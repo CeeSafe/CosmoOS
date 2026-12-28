@@ -5,7 +5,11 @@
 HOST_CC ?= $(CC)
 HOST_OUT := $(OUT)/host
 
-HOST_CFLAGS := \
+# The generated C's rt.h includes <immintrin.h> on x86-64, which in a hosted
+# program brings <stdlib.h> and with it libc's pid_t, by <mm_malloc.h>: the
+# kernel's process.h has its own. No test takes memory by that header, and
+# its guard keeps it out.
+HOST_CFLAGS := -D__MM_MALLOC_H \
 	-std=c11 -g -O1 -fno-omit-frame-pointer \
 	-fsanitize=address,undefined -fno-sanitize-recover=undefined \
 	-Wall -Wextra -Werror -Wshadow -Wno-unused-function \
