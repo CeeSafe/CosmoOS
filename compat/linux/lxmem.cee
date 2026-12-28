@@ -593,6 +593,10 @@ unsafe fn mremap(a: *mut syscall_args) -> i64 {
     return if (rc != 0) rc as i64 else truncate<i64>(oldAddr);
 }
 
+/// A region's protection as a door may ask for it again: one that is written and run by turns says so (turn.cee).
+fn asked(prot: u32) -> u32 =>
+    if ((prot & (VM_PROT_WRITE | VM_PROT_EXEC)) == (VM_PROT_WRITE | VM_PROT_EXEC)) prot | VM_PROT_TURNS else prot;
+
 /// A mapping that has become one region with a neighbour like it (vmm.h), so that it is a part of what is there: made
 /// smaller by taking its end away, and larger by a new mapping behind it. -ENOMEM where that place is taken, -EINVAL for
 /// a range that is not all of one anonymous region. What another thread does to the range meanwhile stands: each step is
@@ -607,12 +611,15 @@ unsafe fn resizePart(old: u64, oldSize: usize, newSize: usize) -> i32 {
     var part = false;
     if (!r.isNull()) {
         let m = Ptr.toBorrow(r);
-        prot = m.prot;
+        prot = asked(m.prot);
         part = m.kind == VM_REGION_ANON && (m.flags & VM_REGION_QUIESCED) == 0 && m.base <= old && old + oldSize as u64 <= m.base + m.size as u64;
     }
     spin_unlock_irqrestore(lock, st);
-    if (!part || !user_range_ok(old, newSize)) {
+    if (!part) {
         return -EINVAL;
+    }
+    if (!user_range_ok(old, newSize)) {
+        return -ENOMEM; // it ends where the program's addresses do: no room here, but there may be below
     }
     if (newSize < oldSize) {
         return vm_user_unmap(sp, old + newSize as u64, oldSize - newSize, 0);
@@ -636,7 +643,7 @@ unsafe fn relocate(old: u64, oldSize: usize, newSize: usize) -> i64 {
     let mmu = borrow mut s.mmu as *mut arch_mmu_context;
     var st = spin_lock_irqsave(lock);
     let r = regionAbove(old);
-    let prot = if (r.isNull()) 0u32 else Ptr.toBorrow(r as *vm_region).prot;
+    let prot = if (r.isNull()) 0u32 else asked(Ptr.toBorrow(r as *vm_region).prot);
     spin_unlock_irqrestore(lock, st);
     if ((prot & VM_PROT_READ) == 0) {
         return -ENOMEM as i64; // what can't be read can't be copied
@@ -674,11 +681,13 @@ unsafe fn relocate(old: u64, oldSize: usize, newSize: usize) -> i64 {
     if (rc == 0 && prot != VM_PROT_RW) {
         rc = vm_user_protect(sp, base, newSize, prot);
     }
+    if (rc == 0) {
+        rc = vm_user_unmap(sp, old, oldSize, 0); // refused before anything goes, where a part needs a record more
+    }
     if (rc != 0) {
         let _ = vm_user_unmap(sp, base, newSize, 0);
         return rc as i64;
     }
-    let _ = vm_user_unmap(sp, old, oldSize, 0);
     return truncate<i64>(base);
 }
 

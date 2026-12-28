@@ -3009,6 +3009,38 @@ int main(int argc, char **argv)
         CHECKV(sc3(LX_mprotect, pa + 4 * 4096, 4096, LX_PROT_READ) == -12 && pw[5 * 1024] == 105, 0);
         CHECKV(sc5(LX_mremap, pa + 3 * 4096, 4096, 2 * 4096, 0, 0) == pa + 3 * 4096 && pw[4 * 1024] == 0, 0);   /* and back */
         CHECKV(sc2(LX_munmap, mv, 3 * 4096) == 0 && sc2(LX_munmap, pa, 6 * 4096) == 0, 0);
+        /* memory that is written and run by turns grows and moves as such */
+        pa = sc6(LX_mmap, 0x31000000000UL, 4 * 4096, LX_PROT_READ | LX_PROT_WRITE | LX_PROT_EXEC,
+                 LX_MAP_PRIVATE | LX_MAP_ANONYMOUS | LX_MAP_FIXED, -1, 0);
+        CHECKV(pa == 0x31000000000L && sc2(LX_munmap, pa + 3 * 4096, 4096) == 0, pa);
+#if defined(__x86_64__)
+        static const unsigned int seven[2] = { 0x000007B8, 0x0000C300 };   /* mov eax, 7; ret */
+#else
+        static const unsigned int seven[2] = { 0x528000E0, 0xD65F03C0 };   /* mov w0, #7; ret */
+#endif
+        pw[1024] = seven[0];
+        pw[1025] = seven[1];
+        CHECKV(sc5(LX_mremap, pa + 2 * 4096, 4096, 2 * 4096, 0, 0) == pa + 2 * 4096, 0);           /* where it is */
+        pw[3 * 1024] = 1;
+        mv = sc5(LX_mremap, pa + 4096, 4096, 2 * 4096, LX_MREMAP_MAYMOVE, 0);
+        CHECKV(mv > 0 && mv != pa + 4096, mv);
+        if (mv > 0) {
+            CHECKV(((int (*)(void))mv)() == 7, 0);
+            *(volatile int *)(mv + 4096) = 7;                              /* and it may still be written */
+            CHECKV(sc2(LX_munmap, mv, 2 * 4096) == 0, 0);
+        }
+        CHECKV(sc2(LX_munmap, pa, 4 * 4096) == 0, 0);
+        /* the last page that a program may have: there is no address behind it, and it moves down */
+        long last = sc6(LX_mmap, 0x7FFFFFFFE000UL, 4096, LX_PROT_READ | LX_PROT_WRITE,
+                        LX_MAP_PRIVATE | LX_MAP_ANONYMOUS | LX_MAP_FIXED, -1, 0);
+        CHECKV(last == 0x7FFFFFFFE000L, last);
+        if (last > 0) {
+            *(volatile int *)last = 5;
+            CHECKV(sc5(LX_mremap, last, 4096, 2 * 4096, 0, 0) == -12, 0);
+            mv = sc5(LX_mremap, last, 4096, 2 * 4096, LX_MREMAP_MAYMOVE, 0);
+            CHECKV(mv > 0 && mv < last && *(volatile int *)mv == 5, mv);
+            CHECKV(sc2(LX_munmap, mv, 2 * 4096) == 0, 0);
+        }
         /* errors: FIXED, a non-page-aligned old_addr, and an unmapped address */
         CHECKV(sc5(LX_mremap, 0x31000000000UL, 4096, 8192, LX_MREMAP_FIXED, 0x33000000000UL) == -22, 0);
         CHECKV(sc5(LX_mremap, 0x32000000001UL, 4096, 8192, 0, 0) == -22, 0);   /* unaligned */

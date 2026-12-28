@@ -22,6 +22,13 @@ A mapping can also have become one region with a neighbour like it, which the ke
 `vm_user_remap` wants a whole region and refused it. `resizePart` resizes it by the calls that a program
 has for it: its end is unmapped, or a mapping made behind it, else it moves.
 
+Three cases came from the review of the pull request. A region that is written and run by turns
+(M53) keeps `WRITE` and `EXEC` and not the door's word that means by turns, so it could neither move
+nor grow by parts: `asked` puts the word back. A mapping that ends where the program's addresses do
+has no room behind it but may have some below: that was `EINVAL`, and it moves now. Taking the old place away can be
+refused for want of a record, when it is a part of a region; the new place then goes instead, and
+the answer is `ENOMEM`.
+
 Linux moves the pages and copies nothing. Here a move costs the copy, and for its time the memory
 of both. Moving them is not done: it would take a table for the new place under the space's lock,
 and what is swapped out goes by its address. A failure leaves the old mapping as it was.
@@ -31,7 +38,9 @@ and what is swapped out goes by its address. A failure leaves the old mapping as
 - `lxtest`: a page with another mapping behind it is refused without the flag and moves with it,
   with what it held, zeros after it, and nothing at the old place; 512 MiB of which four pages were
   touched, that may only be read, become 600 with those pages and that protection; two pages out of six
-  that were mapped together move, grow and shrink, and the others stay.
+  that were mapped together move, grow and shrink, and the others stay; code in a page that is
+  written and run by turns grows in place, moves, runs there and may still be written; the last page of
+  the program's addresses moves down.
 - `tools/mremap-move-probe.py`: the boot test with the fix, and with `--old`.
 
 ## Validation
@@ -44,4 +53,4 @@ and what is swapped out goes by its address. A failure leaves the old mapping as
 ## Limits
 
 `MREMAP_FIXED`, `MREMAP_DONTUNMAP`, a file's mapping and a range over several mappings that differ are
-refused, as before.
+refused, as before. No test makes the kernel run out of memory between the copy and the end of the old place.
