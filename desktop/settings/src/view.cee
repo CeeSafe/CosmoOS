@@ -97,7 +97,8 @@ struct Shown {
 @builder fn slide(ui: borrow mut Ui, t: Theme, id: StringView, value: u32, least: u32, most: u32, step: u32, make: borrow fn(u32) -> Act, out: borrow Outbox<Act>) {
     let key = hashId(id);
     let room = WIDE - 18.0;
-    let at = round<f32>(value - least) / round<f32>(most - least) * room;
+    // The file may have a value that this line has not: it is shown at the nearer end, and stays until one is chosen.
+    let at = round<f32>(value.max(least).min(most) - least) / round<f32>(most - least) * room;
     if (ui.pressedOn(key)) {
         ui.capture(key); // it follows the hand until the button comes up, wherever that is
     }

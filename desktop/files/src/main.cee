@@ -11,10 +11,7 @@ import cosmo_wire;
 fn main() -> i32 {
     quietPipes();
     let home = Environment.variable("HOME") ?? "/root";
-    var place = String.from(Process.argument(1) ?? home);
-    while (place.length > 1 && place.view().endsWith("/")) {
-        place.truncate(place.length - 1);
-    }
+    let place = wholePath(Process.argument(1) ?? home, currentDirectory().view());
     var window = Window.open("Files", "files", 860, 540) ?? {
         Console.writeErrorLine("cosmo-files: there is no desktop to have a window on");
         return 1;
@@ -37,7 +34,16 @@ fn main() -> i32 {
     var next: u32 = 0;
     var whole = true;
     var title = String.from("");
-    while (!window.closing) {
+    loop {
+        if (window.closing) {
+            files.act(Act.Close, 0);
+            if (files.leave || !window.stay()) {
+                break;
+            }
+        }
+        if (files.leave) {
+            break;
+        }
         window.wait(mut feed, [][..], mut ready, next.min(1000));
         if (window.resized()) {
             let _ = board.resize(window.width, window.height);
@@ -57,13 +63,16 @@ fn main() -> i32 {
             for (k in feed.pressed()) {
                 let m = k.modifiers;
                 let held = (if (m.shift) 1u32 else 0) | (if (m.control) 4u32 else 0) | (if (m.alt) 8u32 else 0) | (if (m.command) 64u32 else 0);
-                if ((m.control || m.command) && k.character == 'f') {
+                if ((m.control || m.command) && k.character == 'f' && files.asking == 0) {
                     board.ui.setFocus(hashId("search"));
                 } else {
                     let _ = files.key(k.key, k.character, held);
                 }
             }
             for (c in feed.asked()) {
+                if (files.asking != 0) {
+                    break;
+                }
                 match (c) {
                     'c' => { files.act(Act.Copy, 0); }
                     'x' => { files.act(Act.Cut, 0); }
@@ -96,6 +105,9 @@ fn main() -> i32 {
         let out = Outbox<Act>.create();
         let clear = theme.page;
         next = board.frame(mut feed, clear, mut parts, 1000, (ui) => { filesView(mut ui, mut files, theme, borrow out); });
+        if (feed.copied.length > 0) {
+            window.copy(feed.copied.view());
+        }
         if (files.nameAll) {
             files.nameAll = false;
             feed.edit('a');
@@ -125,6 +137,7 @@ fn main() -> i32 {
             window.show(borrow board, borrow parts);
         }
     }
+    files.act(Act.StopWork, 0); // else the end waits for it
     return 0;
 }
 
@@ -163,7 +176,7 @@ fn showInside<region r>(f: borrow mut Files, board: borrow mut Board<r>) {
 fn smallPicture<region r>(bytes: Slice<u8>, raster: borrow mut Raster<r>) -> Dims? {
     let Ok(real) = imageInfo(bytes) else { return null; };
     let Ok(info) = imageInfoScaled(bytes, if (real.w > 2000) 8 else 1) else { return null; };
-    if (info.w == 0 || info.h == 0 || info.w > 20000 || info.h > 20000 || info.w * info.h > 40000000) {
+    if (info.w == 0 || info.h == 0 || info.w > 20000 || info.h > 20000 || info.w * info.h > 16000000) {
         return null;
     }
     var pixels = Vector<u32>.create();
@@ -212,8 +225,12 @@ fn openFile(f: borrow mut Files, path: StringView) {
     let words = opener(path) ?? String.from("");
     var arguments = Vector<StringView>.create();
     var program = String.from("");
-    if (item.sort == Sort.Program) {
-        program.append(path);
+    if (words.length == 0 || item.sort == Sort.Program) {
+        if (isProgram(path, item.permissions)) {
+            program.append(path);
+        }
+    }
+    if (program.length > 0) {
     } else if (words.length > 0) {
         program.append("/bin/sh");
         arguments.push("-c");

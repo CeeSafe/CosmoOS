@@ -18,6 +18,9 @@ const EDGE: i32 = 6;
 /// The most that the desktop keeps of one program's pictures, in screens full.
 const SCREENS_MOST: usize = 32;
 
+/// How many popups lie one on the other at most, and how deep a surface's children go.
+const DEEP: usize = 32;
+
 /// Buttons, as Linux numbers them.
 const BUTTON_LEFT: u32 = 0x110;
 
@@ -94,6 +97,7 @@ struct Desk {
     focus: Handle<Window>?;
     keys: Handle<Surface>?; // the surface that has the keys
     down: Vector<u32>;
+    eaten: Vector<u32>; // those of them that went down for the desktop itself, of which no program hears
     modifiers: u32;
     locks: u32;
     layout: usize;
@@ -138,6 +142,7 @@ struct Desk {
             focus: null,
             keys: null,
             down: Vector<u32>.create(),
+            eaten: Vector<u32>.create(),
             modifiers: 0,
             locks: 0,
             layout: 0,
@@ -170,11 +175,17 @@ struct Desk {
     // ---- Clients ----
 
     fn welcome(borrow mut this, file: OwnedFile) {
+        if (this.everyone.length >= CLIENTS_MOST) {
+            return; // it closes
+        }
         let none = Object { thing: Thing.None, version: 0 };
         var objects = Vector<Object>.create();
         objects.push(none);
         objects.push(Object { thing: Thing.Display, version: 1 });
-        let c = this.clients.insert(Client { link: Link.over(file), objects: objects, made: Vector<Object>.create(), gone: false, dots: 0 });
+        let c = this.clients.insert(Client {
+            link: Link.over(file), objects: objects, made: Vector<Object>.create(), gone: false, dots: 0, surfaces: 0, windows: 0,
+            regions: 0, sources: 0, files: 0,
+        });
         this.everyone.push(c);
     }
 
@@ -224,30 +235,35 @@ struct Desk {
 
     /// Where a surface's upper left corner is on the screen, or null where it is not on it.
     fn placeOf(borrow this, s: Handle<Surface>) -> Size? {
-        let one = this.surfaces.get(s) ?? { return null; };
-        match (one.role) {
-            Role.Child(p) => {
-                let up = this.placeOf(p) ?? { return null; };
-                return Size { w: up.w + one.x, h: up.h + one.y };
-            }
-            Role.Window(w) => {
-                let window = this.windows.get(w) ?? { return null; };
-                if (!window.shown || window.minimized) {
-                    return null;
+        var at = s;
+        var x: i32 = 0;
+        var y: i32 = 0;
+        for (_ in 0..DEEP * 2 + 1) { // popups on popups, and the children of one: a client may have made a ring of them
+            let one = this.surfaces.get(at) ?? { return null; };
+            match (one.role) {
+                Role.Child(p) => {
+                    x += one.x;
+                    y += one.y;
+                    at = p;
                 }
-                return Size { w: window.x - one.geometry.x, h: window.y + barOf(window) - one.geometry.y };
+                Role.Window(w) => {
+                    let window = this.windows.get(w) ?? { return null; };
+                    if (!window.shown || window.minimized) {
+                        return null;
+                    }
+                    return Size { w: x + window.x - one.geometry.x, h: y + window.y + barOf(window) - one.geometry.y };
+                }
+                Role.Popup(p) => {
+                    let popup = this.popups.get(p) ?? { return null; };
+                    let parent = this.surfaces.get(popup.parent) ?? { return null; };
+                    x += parent.geometry.x + popup.at.x - one.geometry.x;
+                    y += parent.geometry.y + popup.at.y - one.geometry.y;
+                    at = popup.parent;
+                }
+                _ => { return null; }
             }
-            Role.Popup(p) => {
-                let popup = this.popups.get(p) ?? { return null; };
-                let up = this.placeOf(popup.parent) ?? { return null; };
-                let parent = this.surfaces.get(popup.parent) ?? { return null; };
-                return Size {
-                    w: up.w + parent.geometry.x + popup.at.x - one.geometry.x,
-                    h: up.h + parent.geometry.y + popup.at.y - one.geometry.y,
-                };
-            }
-            _ => { return null; }
         }
+        return null;
     }
 
     /// A window with its title bar, without its shadow.
@@ -272,7 +288,7 @@ struct Desk {
     fn stainAt(borrow mut this, s: Handle<Surface>, x: i32, y: i32, deep: u32) {
         let one = this.surfaces.get(s) ?? { return; };
         this.damage.add(Rect.of(x, y, one.w, one.h).with(this.screen()));
-        if (deep > 32) {
+        if (deep > truncate<u32>(DEEP)) {
             return;
         }
         for (i in 0..one.children.length) {
@@ -331,7 +347,7 @@ struct Desk {
     /// The surface at a place in `s`: one of its children, or itself.
     fn within(borrow this, s: Handle<Surface>, x: i32, y: i32, deep: u32) -> Spot {
         let one = this.surfaces.get(s) ?? { return Spot.Nothing; };
-        if (deep > 32 || one.w == 0) {
+        if (deep > truncate<u32>(DEEP) || one.w == 0) {
             return Spot.Nothing;
         }
         for (i in 0..one.children.length + 1) {
@@ -398,6 +414,9 @@ struct Desk {
     fn dropWindow(borrow mut this, w: Handle<Window>) {
         this.hide(w);
         if (this.windows.remove(w) is Some(window)) {
+            if (this.clients.getMut(window.client) is Some(client)) {
+                client.windows -= 1;
+            }
             if (this.surfaces.getMut(window.surface) is Some(one)) {
                 one.role = if (one.xdg != 0) Role.Shell else Role.None;
                 one.acked = false;
@@ -455,6 +474,12 @@ struct Desk {
         }
         let old = this.focus;
         this.focus = w;
+        // A menu has the keys as long as its own program is in front.
+        if (this.grabbing() is Some(p) && this.popups.get(p) is Some(menu)) {
+            if (!(w is Some(v) && this.windows.get(v) is Some(one) && one.client == menu.client)) {
+                this.dismiss();
+            }
+        }
         if (old is Some(v)) {
             this.configure(v);
             this.stainWindow(v);
@@ -523,6 +548,9 @@ struct Desk {
             return;
         }
         this.stainWindow(w);
+        if (on) {
+            this.letGo(w);
+        }
         let one = this.windows.getMut(w) ?? { return; };
         one.maximized = on;
         one.pull = Pull.none();
@@ -552,6 +580,7 @@ struct Desk {
             return;
         }
         this.stainWindow(w);
+        this.letGo(w); // a hand that holds it holds what is no longer there
         let one = this.windows.getMut(w) ?? { return; };
         if (on && !one.maximized) {
             one.before = Rect.of(one.x, one.y, size.w, size.h);
@@ -678,7 +707,7 @@ struct Desk {
     fn solve(borrow this, parent: Handle<Surface>, place: Handle<Positioner>) -> Rect {
         let p = this.positioners.get(place) ?? { return Rect.none(); };
         let up = this.surfaces.get(parent) ?? { return Rect.none(); };
-        let at = this.placeOf(parent) ?? { return popupAt(p, false, false); };
+        let at = this.placeOf(parent) ?? { return near(popupAt(p, false, false)); };
         // The screen, in the parent's geometry.
         let room = this.screen().moved(-(at.w + up.geometry.x), -(at.h + up.geometry.y));
         var r = popupAt(p, false, false);
@@ -706,7 +735,7 @@ struct Desk {
         if ((p.adjust & 32) != 0 && !r.with(room).isEmpty()) {
             r = Rect.of(r.x, r.with(room).y, r.w, r.with(room).h);
         }
-        return r;
+        return near(r);
     }
 
     fn configurePopup(borrow mut this, p: Handle<Popup>) {
@@ -746,8 +775,20 @@ struct Desk {
         this.configurePopup(p);
     }
 
-    /// A popup takes the keys, and goes when a press falls outside the client's windows.
-    fn grab(borrow mut this, p: Handle<Popup>) {
+    /// A popup takes the keys, and goes when a press falls outside the client's windows. Only the program that has the
+    /// keys can: another's menu goes at once, or any program could take what is typed.
+    fn grab(borrow mut this, c: Handle<Client>, p: Handle<Popup>) {
+        if (this.keysClient() != c) {
+            this.stain((this.popups.get(p) ?? { return; }).surface);
+            let one = this.popups.getMut(p) ?? { return; };
+            one.shown = false;
+            let id = one.id;
+            if (this.link(c) is Some(l)) {
+                l.begin(id, 1);
+                l.end();
+            }
+            return;
+        }
         if (this.popups.getMut(p) is Some(one)) {
             one.grabs = true;
         }
@@ -877,7 +918,9 @@ struct Desk {
             this.cursor = Cursor.Shape(SHAPE_DEFAULT);
         }
         this.forgetPicture(s);
-        let _ = this.surfaces.remove(s);
+        if (this.surfaces.remove(s) is Some(gone) && this.clients.getMut(gone.client) is Some(client)) {
+            client.surfaces -= 1;
+        }
         this.look();
     }
 
@@ -904,7 +947,8 @@ struct Desk {
         one.attached = Attached.Same;
         one.changed = Rect.none();
         one.changedAll = false;
-        if (attached is Attached.Nothing || attached is Attached.One(_)) {
+        let looks = !(attached is Attached.Same) || one.scale != one.nextScale || one.size != one.nextSize || one.cropFor != one.nextCrop;
+        if (looks) {
             this.stain(s); // where it was, if its size or place changes; taken back below where they do not
         }
         // A window or a popup may show nothing until it was told its size.
@@ -923,6 +967,11 @@ struct Desk {
         let two = this.surfaces.getMut(s) ?? { return; };
         two.scale = two.nextScale;
         two.size = two.nextSize;
+        two.cropFor = two.nextCrop;
+        // The part is given in the surface's units, before a viewport's size: so many dots of the buffer each.
+        let by = two.scale;
+        let part = two.nextCrop.with(Rect.of(0, 0, SIDE_MOST, SIDE_MOST));
+        two.crop = Rect.of(part.x * by, part.y * by, part.w * by, part.h * by).with(Rect.of(0, 0, two.bw, two.bh));
         two.input = match (borrow two.nextInput) { Some(parts) => Some(parts.clone()), null => null, };
         two.geometry = two.nextGeometry;
         if (two.bw == 0) {
@@ -931,6 +980,9 @@ struct Desk {
         } else if (two.size is Some(size)) {
             two.w = size.w;
             two.h = size.h;
+        } else if (!two.crop.isEmpty()) {
+            two.w = (two.crop.w / by).max(1);
+            two.h = (two.crop.h / by).max(1);
         } else {
             two.w = (two.bw / two.scale).max(1);
             two.h = (two.bh / two.scale).max(1);
@@ -967,7 +1019,7 @@ struct Desk {
             }
             _ => {}
         }
-        if (!(attached is Attached.Same)) {
+        if (looks) {
             this.stain(s);
         }
     }
@@ -1017,6 +1069,9 @@ struct Desk {
             }
             if (!(this.hand is Hand.Pulls(_, _, _, _))) {
                 one.pull = Pull.none();
+                if (one.asked.w != 0 && !one.maximized && !one.full) {
+                    one.asked = size; // it has chosen this size itself, and is not asked for the last one again
+                }
             }
         }
         this.stainWindow(w);
@@ -1110,7 +1165,12 @@ struct Desk {
                     }
                     let wide = this.frameOf(w).w.max(1);
                     this.maximize(w, false);
-                    let before = (this.windows.get(w) ?? { return; }).before.w;
+                    let small = this.windows.get(w) ?? { return; };
+                    if (small.maximized) {
+                        this.hand = Hand.Free; // it fills the screen, and is not moved
+                        return;
+                    }
+                    let before = small.before.w;
                     this.hand = Hand.Moves(w, dx * before / wide, dy);
                     this.moveTo(nx, ny);
                     return;
@@ -1317,7 +1377,7 @@ struct Desk {
                     return;
                 }
                 let when = this.now();
-                if (this.tapOn == w && when - this.tapAt < 400) {
+                if (this.tapOn == w && when.wrappingSub(this.tapAt) < 400) {
                     this.tapOn = null;
                     let on = if (this.windows.get(w) is Some(one)) !one.maximized else false;
                     this.maximize(w, on);
@@ -1352,6 +1412,10 @@ struct Desk {
         }
         return null;
     }
+
+    /// Whether a client's surface is what the pointer holds with a button down, so that the client may move its window.
+    fn holds(borrow this, c: Handle<Client>) -> bool =>
+        this.hand is Hand.On(s) && this.surfaces.get(s) is Some(one) && one.client == c;
 
     /// A window follows the pointer until the button is let go.
     fn beginMove(borrow mut this, w: Handle<Window>) {
@@ -1557,7 +1621,13 @@ struct Desk {
         let id = (this.surfaces.get(s) ?? { return; }).id;
         var held = Vector<u8>.create();
         for (n in this.down.view()) {
-            let _ = held.pushLE(n);
+            var own = false;
+            for (e in this.eaten.view()) {
+                own = own || e == n;
+            }
+            if (!own) {
+                let _ = held.pushLE(n);
+            }
         }
         let serial = this.next();
         if (this.link(c) is Some(l)) {
@@ -1817,6 +1887,7 @@ fn newSurface(c: Handle<Client>, id: u32) -> Surface => Surface {
     asked: Vector<u32>.create(),
     nextScale: 1,
     nextSize: null,
+    nextCrop: Rect.none(),
     nextInput: null,
     nextGeometry: Rect.none(),
     pixels: Vector<u32>.create(),
@@ -1826,6 +1897,8 @@ fn newSurface(c: Handle<Client>, id: u32) -> Surface => Surface {
     opaque: false,
     scale: 1,
     size: null,
+    crop: Rect.none(),
+    cropFor: Rect.none(),
     w: 0,
     h: 0,
     input: null,

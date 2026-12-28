@@ -41,7 +41,7 @@ REQUESTS = {
     "wl_data_device": {"set_selection": (1, "ou")},
     "wl_data_offer": {"receive": (1, "sh"), "destroy": (2, "")},
     "wp_viewporter": {"get_viewport": (1, "no")},
-    "wp_viewport": {"destroy": (0, ""), "set_destination": (2, "ii")},
+    "wp_viewport": {"destroy": (0, ""), "set_source": (1, "ffff"), "set_destination": (2, "ii")},
     "wp_cursor_shape_manager_v1": {"get_pointer": (1, "no")},
     "wp_cursor_shape_device_v1": {"set_shape": (1, "uu")},
 }
@@ -139,6 +139,8 @@ class Client:
                 body += struct.pack("=I", len(text)) + text + b"\0" * (-len(text) % 4)
             elif letter == "o":
                 body += struct.pack("=I", v.number if v else 0)
+            elif letter == "f":
+                body += struct.pack("=i", int(v * 256))
             else:
                 body += struct.pack("=i" if letter == "i" else "=I", v)
         self.raw(thing.number, number, body, files)

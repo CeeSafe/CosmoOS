@@ -16,6 +16,8 @@ extern "C" {
     const SYS_PIPE2: i64;
     @cvalue("SYS_mmap")
     const SYS_MMAP: i64;
+    @cvalue("SYS_getcwd")
+    const SYS_GETCWD: i64;
     @cvalue("SYS_munmap")
     const SYS_MUNMAP: i64;
     @cvalue("SYS_accept4")
@@ -241,6 +243,16 @@ public fn waitFor(list: borrow mut Vector<Waited>, thousandths: i32) {
     let _ = unsafe { syscall(SYS_PPOLL, list.viewMut().ptr, n, time[..].ptr, 0i64, 0i64) };
 }
 
+/// This process's directory; "/" when the system does not say.
+///
+/// Safety: the system writes into this frame's own memory, no more than it has, and ends the text with a zero.
+public fn currentDirectory() -> String {
+    var path = [0u8; 4096];
+    let n = unsafe { syscall(SYS_GETCWD, path[..].ptr, path.length) };
+    let text = if (n > 1) StringView.fromUtf8(path[0..truncate<usize>(n) - 1]) else null;
+    return String.from(if (text is Some(t) && t.startsWith("/")) t else "/");
+}
+
 /// Safety: the system reads the text's own memory.
 public fn writeText(fd: i32, text: StringView) {
     let b = text.bytes();
@@ -303,14 +315,14 @@ public fn writeAll(file: OwnedFile, bytes: Slice<u8>) {
 /// A write to a pipe whose reader has gone is an error from here on, and no signal that ends the program.
 ///
 /// What a program is started with stays so in the programs that it starts: `becomeShell` puts it back.
-public fn quietPipes() => pipesDo(1);
+public fn quietPipes() => signalDo(SIGPIPE, 1);
 
 const SIGPIPE: i64 = 13;
 
-/// 0 for what is usual, 1 to do nothing.
+/// 0 for what is usual, 1 to do nothing, when `signal` comes.
 ///
 /// Safety: the system's struct sigaction, four words: what to do, flags, a function that is not needed, the mask.
-fn pipesDo(what: u64) {
+fn signalDo(signal: i64, what: u64) {
     let action = [what, 0, 0, 0];
-    let _ = unsafe { syscall(SYS_SIGACTION, SIGPIPE, action[..].ptr, 0 as *void, 8i64) };
+    let _ = unsafe { syscall(SYS_SIGACTION, signal, action[..].ptr, 0 as *void, 8i64) };
 }

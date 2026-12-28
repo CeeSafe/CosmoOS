@@ -18,7 +18,6 @@ struct Desktop<region r> {
     paint: Paint;
     screen: Screen;
     shell: Shell<r>;
-    eaten: Vector<u32>; // keys that went down for the desktop itself
     pointerAt: Rect;
     pointerKey: u64;
     minute: i64;
@@ -107,17 +106,20 @@ struct Desktop<region r> {
     fn key(borrow mut this, number: u32, down: bool) {
         let changed = this.desk.track(number, down);
         let held = this.desk.modifiers;
-        for (i in 0..this.eaten.length) {
-            if (this.eaten[i] == number) {
+        for (i in 0..this.desk.eaten.length) {
+            if (this.desk.eaten[i] == number) {
                 if (!down) {
-                    let _ = this.eaten.swapRemove(i);
+                    let _ = this.desk.eaten.swapRemove(i);
                 }
                 return;
             }
         }
-        if (down && (this.shortcut(number, held) || this.shell.key(number, held | this.desk.locks, this.desk.layout))) {
-            this.eaten.push(number);
-            return;
+        if (down) {
+            this.desk.eaten.push(number); // before it is done, which may give the keys to another window
+            if (this.shortcut(number, held) || this.shell.key(number, held | this.desk.locks, this.desk.layout)) {
+                return;
+            }
+            let _ = this.desk.eaten.pop();
         }
         this.desk.key(number, down, changed);
     }
@@ -213,7 +215,7 @@ struct Desktop<region r> {
                 }
             }
             Ask.Layout(i) => {
-                var c = this.choices.now;
+                var c = this.choices.latest();
                 c.layout = truncate<u32>(i);
                 let _ = this.choices.keep(c);
                 this.follow();
@@ -322,6 +324,9 @@ struct Desktop<region r> {
 
     /// Draws all that is new and shows it.
     fn draw(borrow mut this) {
+        if (this.larger) {
+            return; // the pictures are smaller than the screen: the next Desktop draws it
+        }
         this.tell();
         this.bars();
         this.shell.draw(mut this.paint);
@@ -405,7 +410,7 @@ fn serve(kept: Kept, failed: borrow mut bool) -> Kept? {
     }
     var d = Desktop {
         desk: desk, paint: Paint.create(width, height), screen: screen, shell: Shell.over(state, sheet, strip, width, height),
-        eaten: Vector<u32>.create(), pointerAt: Rect.none(), pointerKey: 0, minute: 0, last: 0, moved: true, larger: false, quit: false,
+        pointerAt: Rect.none(), pointerKey: 0, minute: 0, last: 0, moved: true, larger: false, quit: false,
         choices: ChoiceFile.create(), partX: 0, partY: 0,
     };
     d.follow();
@@ -413,9 +418,11 @@ fn serve(kept: Kept, failed: borrow mut bool) -> Kept? {
     var waits = Vector<Waited>.create();
     var events = Vector<Event>.create();
     var answer = false;
+    var more = false;   // a client has not had all of its requests done
+    var deaf: u64 = 0;  // until when nobody new is let in, since there was no file for the last
     while (!d.quit && !d.larger) {
         waits.clear();
-        waits.push(Waited.on(listener.fd, false));
+        waits.push(Waited.on(if (Timer.now() < deaf) -1 else listener.fd, false));
         waits.push(Waited.on(d.screen.inputFd(), false));
         waits.push(Waited.on(match (borrow control) { Some(f) => f.fd, null => -1, }, false));
         waits.push(Waited.on(match (borrow guide) { Some(f) => f.fd, null => -1, }, false));
@@ -427,7 +434,7 @@ fn serve(kept: Kept, failed: borrow mut bool) -> Kept? {
         let busy = d.desk.damage.parts.length > 0 || d.desk.drawn.length > 0 || d.shell.stale || d.moved;
         // The next picture: soon when something is new, and else when the shell or the clock wants one.
         let next = if (busy) d.last + FRAME else d.shell.due.min(now + 1000);
-        waitFor(mut waits, truncate<i32>(truncate<i64>(if (next > now) (next - now).min(1000) else 0)));
+        waitFor(mut waits, truncate<i32>(truncate<i64>(if (next > now && !more) (next - now).min(1000) else 0)));
 
         events.clear();
         if (waits[1].ready()) {
@@ -452,17 +459,25 @@ fn serve(kept: Kept, failed: borrow mut bool) -> Kept? {
                 continue;
             }
             if (d.desk.clients.getMut(everyone[i]) is Some(client)) {
-                if (!client.link.receive()) {
+                if (!client.link.holds() && !client.link.receive()) {
                     client.gone = true;
                 }
             }
             d.moved = true;
         }
+        more = false;
         for (c in everyone.view()) {
-            d.desk.listen(c);
+            more = d.desk.listen(c) || more;
         }
-        while (waits[0].ready() && acceptOne(borrow listener) is Some(file)) {
-            d.desk.welcome(file);
+        if (waits[0].ready()) {
+            var some = false;
+            while (acceptOne(borrow listener) is Some(file)) {
+                d.desk.welcome(file);
+                some = true;
+            }
+            if (!some) {
+                deaf = Timer.now() + 1000;
+            }
         }
         while (events.length > 0) {
             if (answer) {
@@ -484,7 +499,10 @@ fn serve(kept: Kept, failed: borrow mut bool) -> Kept? {
         }
         for (c in d.desk.everyone.view()) {
             if (d.desk.clients.getMut(c) is Some(client)) {
-                let _ = client.link.flush();
+                if (!client.link.flush() || client.link.broken) {
+                    client.gone = true; // it does not read what it asked for, or has left
+                    d.moved = true;
+                }
             }
         }
         if (answer) {

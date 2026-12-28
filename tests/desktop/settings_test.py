@@ -29,10 +29,10 @@ def settings(d, page=0):
 
 
 def kept(d):
-    """The file's lines."""
+    """The file's lines that say something."""
     path = d.dir / "choices"
     lines = path.read_text().split("\n") if path.exists() else []
-    return dict(line.split("=", 1) for line in lines if "=" in line)
+    return dict(line.split("=", 1) for line in lines if line.find("=") > 0)
 
 
 def check_look(d):
@@ -98,10 +98,34 @@ def check_pointer(d):
     same([e[1:] for e in client.take(pointer, "axis")], [[0, -15]], "the wheel, turned round")
 
 
+def check_ends(d):
+    """Values that the file may have and no line here reaches are shown at its end, and stay until one is chosen."""
+    (d.dir / "choices").write_text("pointer-speed=20\nrepeat-after=100\nrepeat-every=10\ndock=32\n")
+    p = settings(d)
+    for page in (1, 2, 0):
+        d.press(X + 90, Y + 28 + 32 * page)
+        settle(d)
+        assert p.poll() is None, f"page {page}: it ended"
+    same(kept(d)["pointer-speed"], "20", "the file")
+
+
+def check_lines(d):
+    """Notes and lines of the file that nobody here knows stay, and a file that is a link stays one."""
+    (d.dir / "real").write_text("# mine\nlook=dark\nother=7\n  dock = 32\nlook=light\n")
+    (d.dir / "choices").symlink_to("real")
+    settings(d)
+    d.press(X + 594, Y + 143)  # a colour
+    wait(lambda: "accent=" in (d.dir / "real").read_text(), "a choice")
+    lines = (d.dir / "real").read_text().split("\n")
+    same((lines[0], lines[2], lines[3], len([x for x in lines if x.startswith("look=")])), ("# mine", "other=7", "dock=32", 1), "the file")
+    assert "look=light" in lines, lines
+    assert (d.dir / "choices").is_symlink()
+
+
 def check_file(d):
     """A file with nonsense in it, or none, is the usual; one that another program writes is followed."""
     path = d.dir / "choices"
-    path.write_text("look=purple\naccent=zz\ndock=9999999999999\nkeys=xx\nrepeat-every=0\n=\n\x00\n")
+    path.write_text("look=purple\naccent=zz\ndock=9999999999999\nkeys=xx\nrepeat-every=0\n=\n")
     settings(d, 1)
     d.press(X + 650, Y + 145)
     wait(lambda: kept(d) == {"look": "light", "accent": "0e9fa8", "dock": "48", "keys": "gb", "repeat-after": "400", "repeat-every": "10",

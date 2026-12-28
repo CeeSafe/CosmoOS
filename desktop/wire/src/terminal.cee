@@ -70,7 +70,11 @@ public struct Pty {
 ///
 /// Safety: texts that end in a zero byte.
 public fn becomeShell(path: CStr, shell: CStr, name: CStr, line: CStr?) {
-    pipesDo(0);
+    // Every signal does what is usual. A desktop that a script started beside itself was started with Control C ignored,
+    // which stays so in all that it starts.
+    for (s in 1i64..32) {
+        signalDo(s, 0);
+    }
     unsafe {
         let _ = setsid();
         let fd = truncate<i32>(syscall(SYS_OPENAT, AT_FDCWD, path.ptr(), 2i64, 0i64));

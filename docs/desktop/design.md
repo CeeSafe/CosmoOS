@@ -8,7 +8,8 @@ every 16 ms. With nothing new it draws nothing and sleeps, a second at the longe
 
 Nothing in the loop waits for a client. Each connection's bytes are read as far as they are there,
 and written as far as there is room; what is left waits in the link, up to 4 MiB, over which the
-client is let go. What is copied goes from one program to another through a pipe of theirs, which
+client is let go. A client's requests are done for 8 ms, then the next one's: what is left of them
+waits for the next turn, which comes at once. What is copied goes from one program to another through a pipe of theirs, which
 the desktop only passes on.
 
 ## The picture
@@ -75,12 +76,30 @@ CeeUI in frames of their own and in their order, since a frame takes one of each
 
 The Terminal is a terminal of its own (`term.cee`): what `TERM=xterm-256color` promises, 5000 lines
 kept, and long lines broken anew when the window changes its width. A program that writes without end
-is read between frames, for a bounded time, so the window goes on hearing the person.
+is read between frames, for a bounded time, so the window goes on hearing the person. One that asks
+the terminal without end, and does not read, has 4 KiB of answers kept for it. The window goes with
+its shell, also when something that the shell started still has the terminal.
 
-Files does its work on folders in `folder.cee`, which draws nothing and is tested alone. Copies are made
-under a name of their own and then take their place; a move across disks copies and then removes, and
-first asks whether it may remove. Deleting moves to `~/.local/share/Trash`, in the form that other
-desktops use, and only the trash deletes for good, after a question.
+A program that asks for the mouse hears of its three buttons, its wheel notch by notch, and its moves,
+as xterm tells them; with Shift held the pointer chooses text all the same. An accent of its own is
+drawn together with its letter, by the font's own rules; characters that only join or part others
+are left out.
+
+Files does its work on folders in `folder.cee`, which draws nothing and is tested alone. A copy is made
+beside its place under the hidden name `.copying`, open to nobody else, and takes its name when it is
+whole; one that was ended by force leaves that. A move across disks copies, first asking whether it may
+remove, and then removes what it copied, but not what was made or changed meanwhile: that stays, and
+Files says so. It keeps owners where the system lets it, and holes; two names of one file become two.
+Deleting moves to `~/.local/share/Trash`, in the form that other desktops use, and only the trash
+deletes for good, after a question. What was on a disk that is gone is not put back into the folder
+where that disk was. A window that is closed while it works asks whether to stop.
+
+A file is opened by the program whose `.desktop` file names its kind, else it is started when it is a
+program (it may be run, and begins as one: some disks call every file a program), else text goes to
+the Terminal. The shell gets the file as `"$1"`. A `.desktop` file that names it in a quoted word is
+passed over, since a second shell might read the name there.
+
+The file of choices is the person's too: Settings writes the lines it knows and leaves the others.
 
 ## Not there
 

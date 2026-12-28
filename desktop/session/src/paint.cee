@@ -41,6 +41,7 @@ struct Paint {
     corner: [u8; 144];  // how much of each dot is inside a round corner, ROUND by ROUND, from the outside
     ramp: [u8; 128];    // a shadow's strength from outside its edge to inside
     news: Damage;       // of the frame, beside what changed in the scene
+    spent: i64;         // dots of the window being drawn, whether they show or not
 
     fn create(width: i32, height: i32) -> Paint {
         var p = Paint {
@@ -54,6 +55,7 @@ struct Paint {
             corner: cornerTable(),
             ramp: rampTable(),
             news: Damage.create(),
+            spent: 0,
         };
         p.resize(width, height);
         return p;
@@ -155,11 +157,13 @@ struct Paint {
                 this.titleBar(window, frame, part, round);
             }
             let at = desk.placeOf(window.surface) ?? { continue; };
+            this.spent = 0;
             this.tree(desk, window.surface, at.w, at.h, part, if (round) frame else Rect.none(), 0);
         }
         for (p in desk.open.view()) {
             let popup = desk.popups.get(p) ?? { continue; };
             if (popup.shown && desk.placeOf(popup.surface) is Some(at)) {
+                this.spent = 0;
                 this.tree(desk, popup.surface, at.w, at.h, part, Rect.none(), 0);
             }
         }
@@ -211,12 +215,16 @@ struct Paint {
 
     fn titleBar(borrow mut this, window: borrow Window, frame: Rect, part: Rect, round: bool) {
         let area = Rect.of(frame.x, frame.y, frame.w, BAR).with(part);
-        if (area.isEmpty() || window.bar.length != truncate<usize>(frame.w) * truncate<usize>(BAR)) {
+        let wide = frame.w.min(this.width);
+        if (area.isEmpty() || window.bar.length != truncate<usize>(wide) * truncate<usize>(BAR)) {
             return;
         }
         for (y in area.y..area.bottom()) {
             for (x in area.x..area.right()) {
-                let from = window.bar[truncate<usize>(y - frame.y) * truncate<usize>(frame.w) + truncate<usize>(x - frame.x)];
+                // Beyond the bar's own dots, in a window wider than the screen, its last goes on.
+                let dx = x - frame.x;
+                let column = truncate<usize>(if (dx < wide) dx else (wide - 1 - ROUND).max(0));
+                let from = window.bar[truncate<usize>(y - frame.y) * truncate<usize>(wide) + column];
                 let i = this.at(x, y);
                 let cover = if (round) this.cover(frame, x, y) else 255;
                 this.scene[i] = if (cover == 255) over(from, this.scene[i]) else over(scaled(from, cover), this.scene[i]);
@@ -239,7 +247,12 @@ struct Paint {
         }
         for (i in 0..one.children.length + 1) {
             if (i == one.under) {
-                this.surface(one, x, y, part, round);
+                // A window has so many screens full of pictures, one over the other, and what is above them is not drawn:
+                // a thousand would take seconds. It is counted by their sizes alone, so that every part drawn agrees.
+                this.spent += one.w.min(this.width) as i64 * one.h.min(this.height) as i64;
+                if (this.spent <= truncate<i64>(SCREENS_MOST) * this.width as i64 * this.height as i64) {
+                    this.surface(one, x, y, part, round);
+                }
             }
             if (i < one.children.length) {
                 let kid = desk.surfaces.get(one.children[i]) ?? { continue; };
@@ -257,10 +270,11 @@ struct Paint {
             return;
         }
         let wide = truncate<usize>(s.bw);
-        let straight = s.w == s.bw && s.h == s.bh;
+        let shows = s.shows();
+        let straight = s.w == shows.w && s.h == shows.h;
         for (row in area.y..area.bottom()) {
-            let sy = if (straight) row - y else (row - y) * s.bh / s.h;
-            let from = truncate<usize>(sy) * wide;
+            let sy = shows.y + (if (straight) row - y else (row - y) * shows.h / s.h);
+            let from = truncate<usize>(sy) * wide + truncate<usize>(shows.x);
             var x0 = area.x;
             var x1 = area.right();
             if (!round.isEmpty() && (row < round.y + ROUND || row >= round.bottom() - ROUND)) {
@@ -304,7 +318,7 @@ struct Paint {
 
     /// One dot of a surface, `cover` of 255 of it.
     fn dot(borrow mut this, s: borrow Surface, x: i32, y: i32, row: usize, left: i32, straight: bool, cover: u32) {
-        let sx = if (straight) x - left else (x - left) * s.bw / s.w;
+        let sx = if (straight) x - left else (x - left) * s.shows().w / s.w;
         let p = s.pixels[row + truncate<usize>(sx)];
         let i = this.at(x, y);
         this.scene[i] = over(if (cover == 255) p else scaled(p, cover), this.scene[i]);

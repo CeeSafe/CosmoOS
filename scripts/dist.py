@@ -52,12 +52,8 @@ def stage(into: Path, bid: str):
         shutil.copy2(ROOT / rel, target)
     subprocess.run([sys.executable, str(ROOT / "scripts" / "cee-gen.py"), "--out", str(into), "--no-negative"],
                    cwd=ROOT, check=True)
-    subprocess.run(["make", "--no-print-directory", "-C", str(ROOT), "desktop-c"], check=True, stdout=sys.stderr)
-    made = ROOT / "out" / "desktop" / "c"
-    for source in sorted(made.rglob("*.[ch]")):
-        target = into / "desktop" / "c" / source.relative_to(made)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+    subprocess.run(["make", "--no-print-directory", "-C", str(ROOT), "desktop-c", f"DESKTOP_C={into / 'desktop' / 'c'}"],
+                   check=True, stdout=sys.stderr)
     (into / ".cee-dist").write_text("The generated C of every .cee source is beside it: this tree builds with no "
                                      "ceesafec (scripts/dist.py).\n")
     (into / ".build-id").write_text(bid + "\n")

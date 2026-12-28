@@ -11,6 +11,9 @@ const BASELINE: f32 = 15.0;
 /// The room around the text.
 const MARGIN: i32 = 8;
 
+/// The most of drawn letters that are kept, in bytes: some twenty thousand of them.
+const COVERS_MOST: usize = 8 * 1024 * 1024;
+
 const INK: u32 = 0xdce6ee;
 const PAPER: u32 = 0x18232e;
 const CURSOR: u32 = 0x4fd1c5;
@@ -49,9 +52,9 @@ struct Place {
 
 struct Grid<region r> {
     board: Board<r>;
-    /// Letters as they were drawn: by the character, bold and wide in the higher bits, the place in `covers`, plus one; 0
-    /// for one that no font has.
-    letters: HashMap<u32, usize>;
+    /// Letters as they were drawn: by the character, bold and wide in the higher bits and its mark above them, the place in
+    /// `covers`, plus one; 0 for one that no font has.
+    letters: HashMap<u64, usize>;
     covers: Vector<u8>;
     picture: Vector<u32>;
     /// What each cell of the picture shows, to draw only what is another.
@@ -62,7 +65,7 @@ struct Grid<region r> {
     height: i32;
 
     fn over(board: Board<r>) -> Grid<r> => Grid {
-        board: board, letters: HashMap<u32, usize>.create(), covers: Vector<u8>.create(), picture: Vector<u32>.create(),
+        board: board, letters: HashMap<u64, usize>.create(), covers: Vector<u8>.create(), picture: Vector<u32>.create(),
         drawn: Vector<Cell>.create(), columns: 0, rows: 0, width: 0, height: 0,
     };
 
@@ -88,13 +91,18 @@ struct Grid<region r> {
                 let cell = term.line(y, back).cells[x];
                 let place = Place { line: first + truncate<i64>(y), column: x };
                 let chosen = !place.before(from) && place.before(to);
-                let here = term.cursorShown && y == term.cursorY() + back && x == term.cursorX();
+                // On a wide character the cursor is on both of its halves.
+                let here = term.cursorShown && y == term.cursorY() + back &&
+                    (x == term.cursorX() || ((cell.look & SECOND) != 0 && x == term.cursorX() + 1));
                 let shown = dressed(cell, chosen, here && awake);
                 let edge = here && !awake;
                 let key = if (edge) Cell { character: shown.character, mark: shown.mark, ink: shown.ink, paper: shown.paper, look: shown.look | EDGE } else shown;
                 if (key != this.drawn[y * this.columns + x]) {
                     this.drawn[y * this.columns + x] = key;
                     this.cell(x, y, key);
+                    if ((key.look & WIDE) != 0 && x + 1 < this.columns) {
+                        this.drawn[y * this.columns + x + 1].look = 0xffff; // its other half, which shows the same letter
+                    }
                     least = least.min(x);
                     most = most.max(x + (if ((key.look & WIDE) != 0) 2usize else 1));
                 }
@@ -119,16 +127,13 @@ struct Grid<region r> {
             this.picture[at..at + w].fill(0xff000000 | c.paper);
         }
         // The second half of a wide character is drawn with the first, whose paper it has.
-        if ((c.look & SECOND) == 0 && c.character > ' ' && (c.look & HIDDEN) == 0) {
-            this.letter(c, c.character, left, top);
+        if ((c.look & SECOND) == 0 && (c.character > ' ' || c.mark != 0) && (c.look & HIDDEN) == 0) {
+            this.letter(c, left, top);
         } else if ((c.look & SECOND) != 0 && x > 0) {
             let before = this.drawn[y * this.columns + x - 1];
-            if ((before.look & WIDE) != 0 && before.character > ' ') {
-                this.letter(before, before.character, left - w, top);
+            if ((before.look & WIDE) != 0 && before.character > ' ' && (before.look & HIDDEN) == 0) {
+                this.letter(before, left - w, top);
             }
-        }
-        if (c.mark != 0) {
-            this.letter(c, c.mark, left, top);
         }
         if ((c.look & UNDERLINE) != 0) {
             this.rule(left, top + h - 3, w, c.ink);
@@ -152,19 +157,25 @@ struct Grid<region r> {
         this.picture[at..at + w].fill(0xff000000 | color);
     }
 
-    fn letter(borrow mut this, c: Cell, character: u32, left: usize, top: usize) {
+    fn letter(borrow mut this, c: Cell, left: usize, top: usize) {
         let double = (c.look & WIDE) != 0;
         let bold = (c.look & BOLD) != 0;
         let w = truncate<usize>(CELL_W) * (if (double) 2usize else 1);
         let h = truncate<usize>(CELL_H);
-        let key = character | (if (bold) 1u32 << 24 else 0) | (if (double) 1u32 << 25 else 0);
+        let key = c.character as u64 | (if (bold) 1u64 << 24 else 0) | (if (double) 1u64 << 25 else 0) | c.mark as u64 << 32;
+        if (this.covers.length > COVERS_MOST) {
+            this.covers.clear();
+            this.letters.clear();
+        }
         var at: usize = 0;
         if (this.letters.get(key) is Some(place)) {
             at = *place;
         } else {
             let start = this.covers.length;
             this.covers.resize(start + w * h, 0);
-            if (this.board.letter(character, bold, SIZE, w, h, BASELINE, mut this.covers[start..start + w * h])) {
+            // A letter whose mark no font has is drawn without it.
+            if (this.board.letter(c.character, c.mark, bold, SIZE, w, h, BASELINE, mut this.covers[start..start + w * h]) ||
+                (c.mark != 0 && this.board.letter(c.character, 0, bold, SIZE, w, h, BASELINE, mut this.covers[start..start + w * h]))) {
                 at = start + 1;
             } else {
                 this.covers.truncate(start);

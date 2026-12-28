@@ -304,6 +304,9 @@ public struct Term {
         }
         let wide = widthOf(character);
         if (wide == 0) {
+            if (!isMark(character)) {
+                return; // it joins or parts others, or says how one looks, and is nothing to see
+            }
             // A mark goes on the character before it.
             let x = if (this.pen.full) this.pen.x else this.pen.x.saturatingSub(1);
             var at = x;
@@ -630,7 +633,7 @@ public struct Term {
                 if (this.given(0, 0) == 5) {
                     this.reply("\u{1b}[0n");
                 } else if (this.given(0, 0) == 6) {
-                    let row = this.pen.y + 1 - (if (this.origin) this.top else 0);
+                    let row = this.pen.y.saturatingSub(if (this.origin) this.top else 0) + 1; // ESC 8 may have left the region
                     let column = this.pen.x + 1;
                     var text = String.create();
                     let _ = text.format($"\u{1b}[{row};{column}R");
@@ -1044,6 +1047,8 @@ const LINES: [u32; 31] = [
 ];
 
 /// How many cells a character takes: 2 for those of East Asia and most pictures, 0 for marks.
+fn isMark(c: u32) -> bool => c != 0xad && !(c >= 0x200b && c < 0x2070) && !(c >= 0xfe00 && c < 0xfe10) && c != 0xfeff && c < 0xe0000;
+
 fn widthOf(c: u32) -> u32 {
     if (c < 0x300) {
         return if (c == 0xad) 0 else 1;
@@ -1054,7 +1059,7 @@ fn widthOf(c: u32) -> u32 {
             c == 0xe31 || (c >= 0xe34 && c < 0xe3b) || (c >= 0xe47 && c < 0xe4f);
         return if (mark) 0 else 1;
     }
-    if ((c >= 0x200b && c < 0x2010) || (c >= 0x20d0 && c < 0x20f1) || (c >= 0xfe00 && c < 0xfe10) || (c >= 0xfe20 && c < 0xfe30) ||
+    if ((c >= 0x200b && c < 0x2010) || (c >= 0x202a && c < 0x202f) || (c >= 0x2060 && c < 0x2070) || (c >= 0x20d0 && c < 0x20f1) || (c >= 0xfe00 && c < 0xfe10) || (c >= 0xfe20 && c < 0xfe30) ||
         c == 0xfeff || (c >= 0x1ab0 && c < 0x1b00) || (c >= 0x1dc0 && c < 0x1e00) || (c >= 0xe0100 && c < 0xe01f0)) {
         return 0;
     }
