@@ -35,6 +35,13 @@ into a package there. This is the first sentence of roadmap 1.2 A3's acceptance.
 
 The first run found VFS-16 (`exists-first`): `mkdir -p` failed for a user who is not root.
 
+## Review
+
+GitHub's reviewer found four faults, all right: a recipe whose prefix is `/` was refused; a
+port with `program:` and no `build:` had its test skipped, which now follows the programs;
+`= 1.0.0` did not take version 1.0, as `pkg` does; and a change of `pkg/build.sh` alone did not
+remake the boot archive. Step p has a port for each of the first three.
+
 ## Validation
 
 - Whole boots with four CPUs under QEMU: x86-64 292 s, ARM64 287 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.

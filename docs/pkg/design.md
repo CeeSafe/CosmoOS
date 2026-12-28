@@ -354,12 +354,12 @@ source: https://zlib.net/zlib-1.4.tar.gz 02dd...   # repeatable: address, SHA-25
 patch: fix.diff                                    # repeatable: applied with -p1, in this order
 needs: make                                        # repeatable: like depends, but only for the build
 build: build.sh                                    # a script of the port's: sh -e, in the sources' directory
-test: test.sh                                      # one more, after it; not with --no-test
+test: test.sh                                      # one more, after it and every program:; not with --no-test
 staged: lib/libz.a 0644                            # repeatable: a file under the prefix that the build installed in
 staged: include/ 0644                              #   $STAGE, or every regular file of a directory
 ```
 
-The scripts are given `STAGE` (where to install to), `PREFIX` (`/usr`),
+The scripts are given `STAGE` (where to install to), `PREFIX` (the recipe's),
 `PORT` (the port's directory, with the archives beside its files) and `CC`,
 and a home and a temporary directory of their own; nothing else of the
 caller's environment. An archive that holds one directory is entered. A

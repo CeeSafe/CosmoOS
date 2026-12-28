@@ -843,6 +843,14 @@ sleep 3600 > /dev/null 2>&1 &
     "untested/port": "name: untested\nversion: 1\nsummary: x\nbuild: build.sh\ntest: test.sh\nfile: share/x port\n",
     "untested/build.sh": "true\n",
     "untested/test.sh": "exit 3\n",
+    # A package at the root, of programs alone, with the test that runs them; what it needs is there as version 1.0.
+    "rooted/port": "name: rooted\nversion: 1\nsummary: x\nprefix: /\nneeds: fortunes = 1.0.0\nprogram: usr/bin/rooted main.c\n"
+                   "test: test.sh\nfile: etc/rooted.conf port\n",
+    "rooted/main.c": "int main(void) { return 7; }\n",
+    "rooted/test.sh": "code=0\n\"$STAGE$PREFIX/usr/bin/rooted\" || code=$?\n[ $code = 7 ]\necho \"rooted under $PREFIX ran\"\n",
+    "unrun/port": "name: unrun\nversion: 1\nsummary: x\nneeds: fortunes = 1.0.1\nprogram: bin/unrun main.c\ntest: test.sh\n",
+    "unrun/main.c": "int main(void) { return 0; }\n",
+    "unrun/test.sh": "exit 3\n",
 }
 
 
@@ -930,6 +938,19 @@ def stage_build(args, b, results, www, server):
     out = b.status("cd /root && pkg build --no-test ./untested; ls -A /var/lib/pkg/build /run/pkg-build.lock", "notest")
     need(out, r"^pkg build: untested 1: \S+$", "pkg build --no-test")
     need(out, r"^notest=1$", "nothing left of the builds")
+
+    # Programs without a build script are tested too, a prefix may be the root, and versions compare as pkg's do.
+    out = b.status(f"cd /root && pkg build ./rooted && pkg install {built}/rooted-1.cpk && ls /etc/rooted.conf && "
+                   "{ /usr/bin/rooted; echo \"it says $?\"; } && pkg verify rooted", "rooted")
+    need(out, r"^rooted=0$", "a port whose prefix is the root")
+    need(out, r"^rooted under / ran$", "the test of a port without a build script")
+    need(out, r"^it says 7$", "the program at the root's prefix")
+    out = b.status("cd /root && pkg build ./unrun", "newer")
+    need(out, r"^pkg build: unrun: not installed: fortunes=1\.0\.1 ", "a version that is not there")
+    need(out, r"^newer=1$", "a version that is not there")
+    out = b.status("cd /root && sed -i 's/1\\.0\\.1/1.0/' unrun/port && pkg build ./unrun", "unrun")
+    need(out, r"^pkg build: unrun: its test failed$", "the failed test of a port without a build script")
+    need(out, r"^unrun=1$", "the failed test of a port without a build script")
 
     # The key that this system signs with is one that it trusts, and no other system does.
     out = b.status(f"pkg remove hello && mv /etc/pkg/keys/build.pub /root/ && pkg install {built}/hello-1.1.cpk", "untrusted")

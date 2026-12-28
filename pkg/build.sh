@@ -106,7 +106,7 @@ met() {
     [ -n "$have" ] || return 1
     case ${2:-} in
     '') ;;
-    '=') [ "$have" = "$3" ] ;;
+    '=') ! older "$have" "$3" && ! older "$3" "$have" ;;
     '>') older "$3" "$have" ;;
     '<') older "$have" "$3" ;;
     '>=') ! older "$have" "$3" ;;
@@ -171,9 +171,12 @@ build() {
     case $name$version in
     *[!a-z0-9+._-]* | [!a-z0-9]*) die "$port: a name or a version that no package has" ;;
     esac
+    # `under` is what the package's paths begin with: "usr/", or nothing where the prefix is the root.
     prefix=${prefix:-/usr}
-    inside "${prefix#/}"
+    [ "${prefix#/}" != "$prefix" ] || die "$port: its prefix is not absolute"
     prefix=${prefix#/}
+    [ -z "$prefix" ] || inside "$prefix"
+    under=${prefix:+$prefix/}
 
     # What it needs: `depends` when it runs, `needs` when it is built.
     { field depends; field needs; } | sed 's/\([<>=]\{1,2\}\)/ \1 /' > "$top/needs"
@@ -223,18 +226,16 @@ build() {
     done < "$top/patches"
 
     script=$(one build) check=$(one test)
-    if [ -n "$script" ]; then
-        run "$script" build
-        [ -z "$check" ] || [ -z "$test" ] || run "$check" test
-    fi
+    [ -z "$script" ] || run "$script" build
     field program > "$top/programs"
     while read -r to files; do
         inside "$to"
-        as mkdir -p "$work/stage/$prefix/${to%/*}"
+        as mkdir -p "$work/stage/$under$(dirname "$to")"
         # shellcheck disable=SC2086 # the sources are a list of names
-        (cd "$top/port" && as cc -O2 -o "$work/stage/$prefix/$to" $files) || die "$name: $to was not built"
+        (cd "$top/port" && as cc -O2 -o "$work/stage/$under$to" $files) || die "$name: $to was not built"
         echo "staged: $to 0755" >> "$recipe"
     done < "$top/programs"
+    [ -z "$check" ] || [ -z "$test" ] || run "$check" test
     quiet
 
     # The package's files, with their modes, by their paths' order: the port's own, and those that the build installed.
@@ -245,9 +246,9 @@ build() {
         inside "$from"
         [ -z "$rest" ] || die "$name: a file is 'PATH SOURCE [MODE]'"
         [ -f "$top/port/$from" ] || die "$name: it has no $from"
-        mkdir -p "$top/root/$prefix/$(dirname "$to")"
-        cp "$top/port/$from" "$top/root/$prefix/$to" || die "$name: $to was not copied"
-        echo "$prefix/$to ${mode:-0644}" >> "$top/list"
+        mkdir -p "$top/root/$under$(dirname "$to")"
+        cp "$top/port/$from" "$top/root/$under$to" || die "$name: $to was not copied"
+        echo "$under$to ${mode:-0644}" >> "$top/list"
     done < "$top/files"
     field staged > "$top/staged"
     : > "$top/taken"
@@ -255,9 +256,9 @@ build() {
         inside "${path%/}"
         [ -n "$mode" ] && [ -z "$rest" ] || die "$name: what is staged is 'PATH MODE'"
         case $path in
-        */) as sh -c 'cd "$1" && find "$2" -type f' - "$work/stage" "$prefix/${path%/}" > "$top/found" ||
-            die "$name: the build made no $prefix/$path" ;;
-        *) echo "$prefix/$path" > "$top/found" ;;
+        */) as sh -c 'cd "$1" && find "$2" -type f' - "$work/stage" "$under${path%/}" > "$top/found" ||
+            die "$name: the build made no $under$path" ;;
+        *) echo "$under$path" > "$top/found" ;;
         esac
         cat "$top/found" >> "$top/taken"
         sed "s/\$/ $mode/" "$top/found" >> "$top/list"
