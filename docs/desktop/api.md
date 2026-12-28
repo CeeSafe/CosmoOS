@@ -53,4 +53,4 @@ ground) and `X-Cosmo-Dock=true` (the dock always has it). A window is its progra
 ## A program of CosmoOS's own
 
 `desktop/window`: `Window.open`, then `wait`, a frame of CeeUI, and `show` in a loop.
-`desktop/terminal/src/main.cee` is an example. The interface is this tree's own and may change.
+`desktop/files/src/main.cee` is an example. The interface is this tree's own and may change.

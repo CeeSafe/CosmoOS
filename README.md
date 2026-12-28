@@ -279,7 +279,7 @@ toolchain, CeeSafe, testing and CI, and `make help` lists every target.
 | `modules/` | Loadable kernel modules packed into the boot archive |
 | `compat/linux/` | The Linux personality |
 | `libc/`, `userland/` | The native C library; init, the system tools |
-| `desktop/` | The desktop, a package ([docs/desktop](docs/desktop/architecture.md)) |
+| `desktop/` | The desktop and its programs, a package ([docs/desktop](docs/desktop/architecture.md)) |
 | `pkg/`, `ports/` | The package manager and the recipes for third-party software |
 | `tools/`, `scripts/` | Host-side tools and automation |
 | `tests/` | Host, boot, integration and fuzz tests |

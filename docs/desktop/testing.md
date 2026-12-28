@@ -8,9 +8,11 @@ pictures (`desktop/session/src/screen.cee`). `tests/desktop/all.py` runs all of 
 
 | Test | What it drives |
 |---|---|
-| `ceesafec test` in `keyboard` | the keyboard's tables, to XKB's text and back |
+| `ceesafec test` in `keyboard` and `files` | the keyboard's tables, to XKB's text and back; folders, copies and the trash |
 | `desktop_test.py` | the desktop, with `wl.py`, a Wayland client in Python that shares no code with it |
 | `terminal_test.py` | the Terminal: the screen that a program's bytes leave, the bytes that keys send |
+| `files_test.py` | Files in a home of its own; `COSMO_DESKTOP_MOUNTS` keeps this computer's disks out of its window |
+| `settings_test.py` | Settings: what is kept in the file, and that the desktop follows it |
 
 Each file is a list of checks that run by themselves too: `desktop_test.py DESKTOP FONTS focus`.
 
@@ -18,8 +20,8 @@ Each file is a list of checks that run by themselves too: `desktop_test.py DESKT
 
 `tests/boot/desktop_test.py` boots the live image with a virtio-gpu screen, a tablet and a keyboard, and
 installs the package from a repository that it serves. It then works the desktop by what QEMU's screen
-shows: a press on the dock opens the Terminal, a command typed there runs, the launcher opens another,
-Super+W closes it, and leaving brings the console's text back. It reports the time to the first
+shows: a press on the dock opens the Terminal, a command typed there runs, Settings keeps what is chosen,
+Files opens, Super+W closes, and leaving brings the console's text back. It reports the time to the first
 picture and each program's memory.
 
 It found, on its first run, that closing a window with a key held down ended the desktop; the host test

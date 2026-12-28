@@ -26,7 +26,7 @@ in CosmoOS; `make test-desktop-host` tests its programs on the build computer
 
 ## The package
 
-- `/usr/bin/cosmo-desktop`, `cosmo-terminal`;
+- `/usr/bin/cosmo-desktop`, `cosmo-terminal`, `cosmo-files`, `cosmo-settings`;
 - `/usr/share/applications/*.desktop`: what the dock and the launcher offer;
 - `/usr/share/fonts/cosmo/`: the two typefaces with their licences;
 - `/usr/share/doc/desktop/`: CeeUI's licence and notices.

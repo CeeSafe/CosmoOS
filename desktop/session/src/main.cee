@@ -140,7 +140,7 @@ struct Desktop<region r> {
         return true;
     }
 
-    /// Does what the person chose (choices.cee).
+    /// Does what the person chose (Settings).
     fn follow(borrow mut this) {
         let c = this.choices.now;
         let dark = c.dark(Clock.localNow().time().hour());

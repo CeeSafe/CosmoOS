@@ -1,0 +1,250 @@
+// view.cee - The window of Settings: its parts in a column, and the one that is chosen beside it.
+
+import ceeui;
+import cosmo_keys;
+import cosmo_look;
+
+const SIDE: f32 = 178.0;
+/// How long the line of a `slide` is.
+const WIDE: f32 = 190.0;
+
+// The pages, by their place in the column.
+const LOOK: usize = 0;
+const KEYS: usize = 1;
+const POINTER: usize = 2;
+const NETWORK: usize = 3;
+const DISK: usize = 4;
+
+enum Act {
+    Go(usize),
+    Look(u32),
+    Accent(u32),
+    Icon(u32),
+    Layout(u32),
+    First(u32),
+    Every(u32),
+    Speed(u32),
+    Natural,
+}
+
+const NAMES: [StringView; 6] = ["Appearance", "Keyboard", "Pointer", "Network", "Disk", "About CosmoOS"];
+const SYMBOLS: [StringView; 6] = ["paintpalette", "keyboard", "hand.tap", "network", "internaldrive", "info.circle"];
+
+struct Shown {
+    page: usize;
+    choices: Choices;
+    facts: Facts;
+    typed: FieldText; // to try the keys
+    refused: bool;    // the choices could not be kept
+}
+
+@builder fn sideColumn(ui: borrow mut Ui, s: borrow Shown, t: Theme, height: f32, out: borrow Outbox<Act>) {
+    VStack {
+        for (i in 0..NAMES.length) {
+            let here = s.page == i;
+            let key = hashId(NAMES[i]);
+            HStack {
+                SystemImage(SYMBOLS[i]).symbolSize(15.0).foregroundColor(if (here) t.onAccent else t.accent);
+                Text(NAMES[i]).size(13.0).foregroundColor(if (here) t.onAccent else t.ink);
+            }.spacing(9.0).paddingX(10.0).frame(SIDE - 24.0, 30.0).cornerRadius(7.0)
+             .background(if (here) t.accent else if (ui.overHash(key)) t.line else 0x00000000)
+             .idHash(key).onTapGesture { out.send(Act.Go(i)); };
+        }
+    }.spacing(2.0).leading().paddingX(12.0).paddingY(12.0).frame(SIDE, height).background(t.side);
+}
+
+/// A group of rows on a card, under its name.
+@builder fn group(ui: borrow mut Ui, t: Theme, name: StringView, wide: f32, content: borrow mut @builder fn(borrow mut Ui)) {
+    VStack {
+        if (name.length > 0) {
+            Text(name).size(12.0).bold().foregroundColor(t.soft).paddingX(4.0);
+        }
+        VStack { content(mut ui); }.spacing(0.0).leading().width(wide).background(t.card).border(t.line, 1.0).cornerRadius(10.0);
+    }.spacing(7.0).leading();
+}
+
+@builder fn row(ui: borrow mut Ui, t: Theme, name: StringView, wide: f32, last: bool, content: borrow mut @builder fn(borrow mut Ui)) {
+    VStack {
+        HStack {
+            Text(name).size(13.0).foregroundColor(t.ink);
+            Spacer();
+            content(mut ui);
+        }.spacing(8.0).paddingX(14.0).frame(wide, 42.0);
+        if (!last) {
+            HStack { Rectangle().fill(t.line).frame(wide - 28.0, 1.0); }.paddingX(14.0);
+        }
+    }.spacing(0.0).leading();
+}
+
+@builder fn fact(ui: borrow mut Ui, t: Theme, name: StringView, value: StringView, wide: f32, last: bool) {
+    row(mut ui, t, name, wide, last) { Text(value).size(13.0).foregroundColor(t.soft); }
+}
+
+/// Some choices of which one is made, side by side.
+@builder fn choices(ui: borrow mut Ui, t: Theme, id: StringView, names: Slice<StringView>, on: u32, make: borrow fn(u32) -> Act, out: borrow Outbox<Act>) {
+    HStack {
+        for (i in 0..names.length) {
+            let n = truncate<u32>(i);
+            let here = n == on;
+            HStack { Text(names[i]).size(12.5).foregroundColor(if (here) t.onAccent else t.ink); }.center().paddingX(13.0).height(25.0)
+                .cornerRadius(6.0).background(if (here) t.accent else 0x00000000).idHash(hashId(id) ^ (n + 1).wrappingMul(2654435761))
+                .onTapGesture { out.send(make(n)); };
+        }
+    }.spacing(2.0).padding(2.0).background(t.field).cornerRadius(8.0);
+}
+
+/// A value on a line from `least` to `most`; a press or a pull sets it, in steps.
+@builder fn slide(ui: borrow mut Ui, t: Theme, id: StringView, value: u32, least: u32, most: u32, step: u32, make: borrow fn(u32) -> Act, out: borrow Outbox<Act>) {
+    let key = hashId(id);
+    let room = WIDE - 18.0;
+    let at = round<f32>(value - least) / round<f32>(most - least) * room;
+    if (ui.pressedOn(key)) {
+        ui.capture(key); // it follows the hand until the button comes up, wherever that is
+    }
+    if (ui.captured() == key) {
+        if (ui.boxOf(id) is Some(b)) {
+            let part = ((ui.pointer().position.x - b.x - 9.0) / room).max(0.0).min(1.0);
+            let steps = saturatingTruncate<u32>((part * round<f32>((most - least) / step) + 0.5).floor());
+            let v = least + steps * step;
+            if (v != value) {
+                out.send(make(v));
+            }
+        }
+        if (!ui.pointer().down) {
+            ui.capture(0);
+        }
+    }
+    ZStack {
+        Capsule().fill(t.field).frame(WIDE, 6.0).absolute(Alignment.Leading, 0.0, 0.0).allowsHitTesting(false);
+        Capsule().fill(t.accent).frame(at + 9.0, 6.0).absolute(Alignment.Leading, 0.0, 0.0).allowsHitTesting(false);
+        Circle().fill(0xFFFFFFFF).frame(18.0, 18.0).shadow(ShadowSize.Md).absolute(Alignment.Leading, at, 0.0).allowsHitTesting(false);
+    }.frame(WIDE, 26.0).id(id);
+}
+
+@builder fn toggle(ui: borrow mut Ui, t: Theme, id: StringView, on: bool, act: Act, out: borrow Outbox<Act>) {
+    ZStack {
+        Capsule().fill(if (on) t.accent else t.knob).frame(38.0, 22.0);
+        Circle().fill(0xFFFFFFFF).frame(18.0, 18.0).absolute(Alignment.Leading, if (on) 18.0 else 2.0, 0.0).allowsHitTesting(false);
+    }.frame(38.0, 22.0).id(id).onTapGesture { out.send(act); };
+}
+
+@builder fn settingsView(ui: borrow mut Ui, s: borrow mut Shown, t: Theme, out: borrow Outbox<Act>) {
+    let size = ui.screenSize();
+    let wide = size.w - SIDE - 48.0;
+    var typed = replace(mut s.typed, FieldText.empty());
+    let c = s.choices;
+    HStack {
+        sideColumn(mut ui, s, t, size.h, out);
+        ScrollView {
+            VStack {
+                Text(NAMES[s.page]).size(20.0).bold().foregroundColor(t.ink);
+                if (s.refused) {
+                    Text("This could not be kept: your folder can't be written to.").size(12.5).foregroundColor(0xD0435DFF);
+                }
+                match (s.page) {
+                    LOOK => { lookPage(mut ui, c, t, wide, out); }
+                    KEYS => {
+                        group(mut ui, t, "Layout", wide) {
+                            for (i in 0..layoutCount()) {
+                                let n = truncate<u32>(i);
+                                let key = hashId("layout") ^ (n + 1).wrappingMul(2654435761);
+                                row(mut ui, t, layoutName(i), wide, i + 1 == layoutCount()) {
+                                    HStack {
+                                        if (n == c.layout) {
+                                            SystemImage("checkmark").symbolSize(13.0).foregroundColor(t.accent);
+                                        } else {
+                                            Text("Use").size(12.5).foregroundColor(t.accent);
+                                        }
+                                    }.center().frame(60.0, 28.0).cornerRadius(6.0).background(if (ui.overHash(key)) t.line else 0x00000000)
+                                     .idHash(key).onTapGesture { out.send(Act.Layout(n)); };
+                                }
+                            }
+                        }
+                        group(mut ui, t, "A key that is held", wide) {
+                            row(mut ui, t, "Repeats after", wide, false) {
+                                FormatText($"{c.first} ms").size(12.0).foregroundColor(t.soft);
+                                slide(mut ui, t, "repeat-first", c.first, 150, 1000, 50, (v) => Act.First(v), out);
+                            }
+                            row(mut ui, t, "Then every", wide, false) {
+                                FormatText($"{c.every} ms").size(12.0).foregroundColor(t.soft);
+                                slide(mut ui, t, "repeat-every", c.every, 10, 150, 5, (v) => Act.Every(v), out);
+                            }
+                            row(mut ui, t, "Try it here", wide, true) { TextField("Hold a key", mut typed).id("try").width(230.0).scaleEffect(0.8); }
+                        }
+                    }
+                    POINTER => {
+                        group(mut ui, t, "", wide) {
+                            row(mut ui, t, "Speed", wide, false) {
+                                FormatText($"{c.speed} %").size(12.0).foregroundColor(t.soft);
+                                slide(mut ui, t, "speed", c.speed, 25, 300, 25, (v) => Act.Speed(v), out);
+                            }
+                            row(mut ui, t, "The page follows the fingers", wide, true) { toggle(mut ui, t, "natural", c.natural, Act.Natural, out); }
+                        }
+                        Text("The speed is a mouse's. A tablet, as virtual machines have one, says itself where the pointer is.")
+                            .size(12.0).foregroundColor(t.soft).maxWidth(wide);
+                    }
+                    NETWORK => {
+                        group(mut ui, t, "Addresses", wide) {
+                            if (s.facts.networks.length == 0) {
+                                fact(mut ui, t, "This computer has no address on a network.", "", wide, true);
+                            }
+                            for (i in 0..s.facts.networks.length) {
+                                let a = borrow s.facts.networks[i];
+                                fact(mut ui, t, a.network.view(), a.text.view(), wide, i + 1 == s.facts.networks.length);
+                            }
+                        }
+                    }
+                    DISK => {
+                        group(mut ui, t, "CosmoOS disk", wide) {
+                            VStack {
+                                ZStack {
+                                    Capsule().fill(t.field).frame(wide - 28.0, 10.0).absolute(Alignment.Leading, 0.0, 0.0);
+                                    Capsule().fill(t.accent).frame(((wide - 28.0) * s.facts.diskPart).max(10.0), 10.0).absolute(Alignment.Leading, 0.0, 0.0);
+                                }.frame(wide - 28.0, 10.0);
+                                FormatText($"{s.facts.diskFree} of {s.facts.disk} are free").size(12.5).foregroundColor(t.soft);
+                            }.spacing(9.0).leading().padding(14.0);
+                        }
+                    }
+                    _ => {
+                        group(mut ui, t, "", wide) {
+                            fact(mut ui, t, "System", s.facts.system.view(), wide, false);
+                            fact(mut ui, t, "Kernel", s.facts.kernel.view(), wide, false);
+                            fact(mut ui, t, "Name on the network", s.facts.machine.view(), wide, false);
+                            fact(mut ui, t, "Running for", s.facts.up.view(), wide, true);
+                        }
+                        group(mut ui, t, "Machine", wide) {
+                            fact(mut ui, t, "Processor", s.facts.processor.view(), wide, false);
+                            row(mut ui, t, "Processors", wide, false) { FormatText($"{s.facts.count}").size(13.0).foregroundColor(t.soft); }
+                            row(mut ui, t, "Memory", wide, true) {
+                                FormatText($"{s.facts.ram}, of which {s.facts.ramUsed} are in use").size(13.0).foregroundColor(t.soft);
+                            }
+                        }
+                    }
+                }
+            }.spacing(16.0).leading().padding(24.0);
+        }.id("page").frame(size.w - SIDE, size.h).background(if (t.dark) t.page else 0xF7F9FBFF);
+    }.spacing(0.0);
+    s.typed = typed;
+}
+
+@builder fn lookPage(ui: borrow mut Ui, c: Choices, t: Theme, wide: f32, out: borrow Outbox<Act>) {
+    group(mut ui, t, "Colours", wide) {
+        row(mut ui, t, "Look", wide, false) {
+            choices(mut ui, t, "look", ["Light", "Dark", "Dark in the evening"][..], c.look, (n) => Act.Look(n), out);
+        }
+        row(mut ui, t, "Colour of what is chosen", wide, true) {
+            for (i in 0..ACCENTS.length) {
+                let color = ACCENTS[i];
+                ZStack {
+                    Circle().fill(color).frame(20.0, 20.0);
+                    if (color == c.accent) {
+                        SystemImage("checkmark").symbolSize(10.0).foregroundColor(0xFFFFFFFF);
+                    }
+                }.frame(24.0, 24.0).idHash(hashId("accent") ^ color).onTapGesture { out.send(Act.Accent(color)); };
+            }
+        }
+    }
+    group(mut ui, t, "Dock", wide) {
+        row(mut ui, t, "Size", wide, true) { slide(mut ui, t, "dock-size", c.icon, 28, 80, 4, (v) => Act.Icon(v), out); }
+    }
+}

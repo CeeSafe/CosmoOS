@@ -1,0 +1,568 @@
+// folder.cee - What Files does with folders and files: reads, names, copies, moves and removes them, and keeps what was
+// thrown away. Nothing here draws.
+
+import cosmo_wire;
+
+/// What a file is, as far as its picture and its name tell.
+@derive(Equal)
+enum Sort {
+    Folder,
+    Text,
+    Picture,
+    Sound,
+    Film,
+    Archive,
+    Program,
+    Device,
+    Broken, // a link to nothing
+    Other,
+}
+
+struct Item {
+    name: String;
+    sort: Sort;
+    link: bool;
+    size: u64;
+    modified: i64; // seconds since 1970, UTC
+    permissions: u32;
+    chosen: bool;
+}
+
+@derive(Equal)
+enum Order {
+    Name,
+    Size,
+    Time,
+}
+
+const TEXTS: [StringView; 34] = [
+    "txt", "md", "c", "h", "cee", "toml", "json", "py", "sh", "log", "conf", "ini", "xml", "html", "css", "js", "ts", "rs",
+    "go", "java", "mk", "csv", "yml", "yaml", "diff", "patch", "cpp", "hpp", "s", "sql", "tex", "lock", "desktop", "svg",
+];
+const PICTURES: [StringView; 7] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "ppm"];
+const SOUNDS: [StringView; 5] = ["wav", "mp3", "ogg", "flac", "opus"];
+const FILMS: [StringView; 4] = ["mp4", "mkv", "webm", "avi"];
+const ARCHIVES: [StringView; 10] = ["tar", "gz", "tgz", "xz", "zip", "zst", "bz2", "img", "iso", "deb"];
+/// Names without a dot that are text all the same.
+const PLAIN_NAMES: [StringView; 6] = ["makefile", "readme", "license", "copying", "dockerfile", "changelog"];
+
+/// The part of a name after its last dot; empty where there is none.
+fn endingOf(name: StringView) -> StringView {
+    let at = name.lastIndexOf(".") ?? 0;
+    return if (at == 0) "" else name[at + 1..];
+}
+
+fn isOneOf(names: Slice<StringView>, name: StringView) -> bool {
+    for (n in names) {
+        if (n.equalsIgnoreAsciiCase(name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn sortOf(name: StringView, kind: FileKind, permissions: u32) -> Sort {
+    match (kind) {
+        FileKind.Directory => { return Sort.Folder; }
+        FileKind.File => {}
+        FileKind.SymbolicLink => { return Sort.Broken; }
+        _ => { return Sort.Device; }
+    }
+    let e = endingOf(name);
+    if (isOneOf(TEXTS[..], e) && (permissions & 0o111) == 0) {
+        return Sort.Text;
+    }
+    if (isOneOf(PICTURES[..], e)) {
+        return Sort.Picture;
+    }
+    if (isOneOf(SOUNDS[..], e)) {
+        return Sort.Sound;
+    }
+    if (isOneOf(FILMS[..], e)) {
+        return Sort.Film;
+    }
+    if (isOneOf(ARCHIVES[..], e)) {
+        return Sort.Archive;
+    }
+    if ((permissions & 0o111) != 0) {
+        return Sort.Program;
+    }
+    return if (isOneOf(PLAIN_NAMES[..], name)) Sort.Text else Sort.Other;
+}
+
+fn kindText(i: borrow Item) -> StringView => match (i.sort) {
+    Sort.Folder => "Folder",
+    Sort.Text => "Text",
+    Sort.Picture => "Picture",
+    Sort.Sound => "Sound",
+    Sort.Film => "Film",
+    Sort.Archive => "Archive",
+    Sort.Program => "Program",
+    Sort.Device => "Device",
+    Sort.Broken => "Link to nothing",
+    Sort.Other => "File",
+};
+
+fn joined(place: StringView, name: StringView) -> String {
+    var path = String.from(place);
+    if (!place.endsWith("/")) {
+        path.append("/");
+    }
+    path.append(name);
+    return path;
+}
+
+/// The folder that a path is in, and its last name.
+fn aboveOf(path: StringView) -> StringView {
+    let at = path.lastIndexOf("/") ?? { return "/"; };
+    return if (at == 0) "/" else path[..at];
+}
+
+fn nameOf(path: StringView) -> StringView {
+    let at = path.lastIndexOf("/") ?? { return path; };
+    return path[at + 1..];
+}
+
+/// What is at `path`, itself and not what a link there names. Null where there is nothing.
+fn itemAt(path: StringView) -> Item? {
+    let Ok(own) = File.linkStatus(path) else { return null; };
+    let link = own.kind is FileKind.SymbolicLink;
+    let shown = if (!link) own else match (File.status(path)) {
+        Ok(s) => s,
+        Err(_) => own,
+    };
+    let name = nameOf(path);
+    return Some(Item {
+        name: String.from(name), sort: sortOf(name, shown.kind, shown.permissions), link: link, size: shown.size,
+        modified: shown.modified.seconds, permissions: shown.permissions & 0o7777, chosen: false,
+    });
+}
+
+/// The files of a folder. A name that is not UTF-8 is left out, and counted.
+fn readFolder(path: StringView, hidden: bool, left: borrow mut usize) -> Result<Vector<Item>, IoError> {
+    var items = Vector<Item>.create();
+    left = 0;
+    for (entry in Directory.entries(path)?.view()) {
+        let name = entry.name.view().toUtf8() ?? {
+            left += 1;
+            continue;
+        };
+        if (name == "." || name == ".." || (!hidden && name.startsWith("."))) {
+            continue;
+        }
+        if (itemAt(joined(path, name).view()) is Some(i)) {
+            items.push(i);
+        }
+    }
+    return Ok(items);
+}
+
+/// What `sortBy` asks: folders first, then the order asked for, and the names where that is equal. Numbers in names
+/// count as numbers: "part 9" is before "part 10".
+fn compareItems(a: borrow Item, b: borrow Item, order: Order, turned: bool) -> i32 {
+    let first = a.sort == Sort.Folder;
+    if (first != (b.sort == Sort.Folder)) {
+        return if (first) -1 else 1;
+    }
+    let turn = if (turned) -1 else 1;
+    if (order == Order.Size && !first && a.size != b.size) {
+        return if (a.size < b.size) -turn else turn;
+    }
+    if (order == Order.Time && a.modified != b.modified) {
+        return if (a.modified > b.modified) -turn else turn; // the newest first
+    }
+    let c = compareNames(a.name.bytes(), b.name.bytes());
+    return if (order == Order.Name) c * turn else c;
+}
+
+fn compareNames(a: Slice<u8>, b: Slice<u8>) -> i32 {
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < a.length && j < b.length) {
+        if (isDigit(a[i]) && isDigit(b[j])) {
+            let from = i;
+            while (i < a.length && a[i] == '0') {
+                i += 1;
+            }
+            let fromB = j;
+            while (j < b.length && b[j] == '0') {
+                j += 1;
+            }
+            let start = i;
+            while (i < a.length && isDigit(a[i])) {
+                i += 1;
+            }
+            let startB = j;
+            while (j < b.length && isDigit(b[j])) {
+                j += 1;
+            }
+            if (i - start != j - startB) {
+                return if (i - start < j - startB) -1 else 1;
+            }
+            for (k in 0..i - start) {
+                if (a[start + k] != b[startB + k]) {
+                    return if (a[start + k] < b[startB + k]) -1 else 1;
+                }
+            }
+            if (start - from != startB - fromB) {
+                return if (start - from < startB - fromB) -1 else 1;
+            }
+            continue;
+        }
+        let x = small(a[i]);
+        let y = small(b[j]);
+        if (x != y) {
+            return if (x < y) -1 else 1;
+        }
+        i += 1;
+        j += 1;
+    }
+    if (a.length - i != b.length - j) {
+        return if (a.length - i < b.length - j) -1 else 1;
+    }
+    // Only the case of letters is another.
+    for (k in 0..a.length.min(b.length)) {
+        if (a[k] != b[k]) {
+            return if (a[k] < b[k]) -1 else 1;
+        }
+    }
+    return 0;
+}
+
+fn isDigit(b: u8) -> bool => b >= '0' && b <= '9';
+fn small(b: u8) -> u8 => if (b >= 'A' && b <= 'Z') b + 32 else b;
+
+fn sizeText(size: u64) -> String {
+    var s = String.create();
+    if (size < 1000) {
+        let _ = s.format($"{size} bytes");
+        return s;
+    }
+    var v = round<f64>(size);
+    let units: [StringView; 5] = ["kB", "MB", "GB", "TB", "PB"];
+    var u: usize = 0;
+    v /= 1000.0;
+    while (v >= 999.5 && u + 1 < units.length) {
+        v /= 1000.0;
+        u += 1;
+    }
+    let unit = units[u];
+    if (v < 9.95) {
+        let _ = s.format($"{v:.1} {unit}");
+    } else {
+        let _ = s.format($"{v:.0} {unit}");
+    }
+    return s;
+}
+
+/// "28 Dec 2026, 10:24", in the person's time zone.
+fn timeText(seconds: i64) -> String {
+    let at = UnixTime { seconds: seconds, nanoseconds: 0 }.local() ?? { return String.from(""); };
+    let d = at.date();
+    let t = at.time();
+    let months: [StringView; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let day = d.day();
+    let month = months[(d.month() as usize - 1).min(11)];
+    let year = d.year();
+    let hour = t.hour();
+    let minute = t.minute();
+    var s = String.create();
+    let _ = s.format($"{day} {month} {year}, {hour:02}:{minute:02}");
+    return s;
+}
+
+/// "rwxr-xr-x"
+fn permissionText(p: u32) -> String {
+    var s = String.from("");
+    for (i in 0..9u32) {
+        let on = (p >> (8 - i) & 1) != 0;
+        s.append(if (!on) "-" else if (i % 3 == 0) "r" else if (i % 3 == 1) "w" else "x");
+    }
+    return s;
+}
+
+/// Why a name can't be given; null where it can.
+fn wrongName(name: StringView) -> StringView? {
+    if (name.length == 0) {
+        return Some("A name needs at least one letter.");
+    }
+    if (name == "." || name == "..") {
+        return Some("This name is the system's own.");
+    }
+    if (name.indexOf("/") is Some(_)) {
+        return Some("A name can't have a slash.");
+    }
+    return if (name.length > 255) Some("The name is too long.") else null;
+}
+
+fn exists(path: StringView) -> bool => File.linkStatus(path) is Ok(_);
+
+/// `name`, or where a folder has that already, "name 2", with the ending where it was.
+fn freeName(place: StringView, name: StringView) -> String {
+    if (!exists(joined(place, name).view())) {
+        return String.from(name);
+    }
+    var cut = name.lastIndexOf(".") ?? name.length;
+    if (cut == 0) {
+        cut = name.length;
+    }
+    var n: u32 = 2;
+    loop {
+        var s = String.from(name[..cut]);
+        s.append(" ");
+        let _ = s.format($"{n}");
+        s.append(name[cut..]);
+        if (!exists(joined(place, s.view()).view())) {
+            return s;
+        }
+        n += 1;
+    }
+}
+
+/// How far a copy is, for whoever waits; and whether that one no longer does.
+struct Progress {
+    files: AtomicU64;
+    bytes: AtomicU64;
+    stop: AtomicU32;
+
+    fn create() -> Progress => Progress { files: AtomicU64.create(0), bytes: AtomicU64.create(0), stop: AtomicU32.create(0) };
+
+    fn tell(borrow this, files: u64, bytes: u64) -> Result<void, IoError> {
+        let _ = this.files.fetchAdd(files);
+        let _ = this.bytes.fetchAdd(bytes);
+        return if (this.stop.load() != 0) Err(IoError.ConnectionAborted) else Ok(); // nobody waits for it
+    }
+}
+
+/// Copies what is at `from` to `to`, where nothing may be. A link is copied as the link it is.
+fn copyTree(from: StringView, to: StringView, p: borrow Progress, depth: usize) -> Result<void, IoError> {
+    let own = File.linkStatus(from)?;
+    p.tell(1, 0)?;
+    match (own.kind) {
+        FileKind.SymbolicLink => {
+            File.createSymbolicLink(File.readSymbolicLink(from)?.view(), to)?;
+            return Ok();
+        }
+        FileKind.Directory => {
+            if (depth == 0) {
+                return Err(IoError.InvalidInput);
+            }
+            Directory.create(to)?;
+            for (entry in Directory.entries(from)?.view()) {
+                let name = entry.name.view().toUtf8() ?? { return Err(IoError.InvalidInput); };
+                if (name != "." && name != "..") {
+                    copyTree(joined(from, name).view(), joined(to, name).view(), p, depth - 1)?;
+                }
+            }
+        }
+        FileKind.File => {
+            var source = File.openRegular(from)?;
+            var target = File.createNew(to)?;
+            var chunk = Vector<u8>.create();
+            chunk.resize(262144, 0);
+            loop {
+                let n = source.read(mut chunk.viewMut())?;
+                if (n == 0) {
+                    break;
+                }
+                target.write(chunk.view()[0..n])?;
+                p.tell(0, n as u64)?;
+            }
+            target.syncData()?;
+        }
+        _ => { return Err(IoError.InvalidInput); } // a device or a pipe is no thing to copy
+    }
+    File.setPermissions(to, own.permissions & 0o777)?;
+    let _ = File.setTimes(to, FileTime.Keep, FileTime.At(own.modified), false);
+    return Ok();
+}
+
+/// Removes what is at `path`, and what is in it. A link goes, never what it names.
+fn removeTree(path: StringView, p: borrow Progress, depth: usize) -> Result<void, IoError> {
+    let own = File.linkStatus(path)?;
+    p.tell(1, 0)?;
+    if (!(own.kind is FileKind.Directory)) {
+        return File.remove(path);
+    }
+    if (depth == 0) {
+        return Err(IoError.InvalidInput);
+    }
+    for (entry in Directory.entries(path)?.view()) {
+        let name = entry.name.view().toUtf8() ?? { return Err(IoError.InvalidInput); };
+        if (name != "." && name != "..") {
+            removeTree(joined(path, name).view(), p, depth - 1)?;
+        }
+    }
+    return Directory.remove(path);
+}
+
+/// Whether `path` is `place` or lies in it.
+fn within(path: StringView, place: StringView) -> bool =>
+    path == place || (path.startsWith(place) && (place.endsWith("/") || path[place.length..].startsWith("/")));
+
+/// To another place: by its name alone where the disk is the same, else by a copy that is whole before the old one goes.
+fn moveTree(from: StringView, to: StringView, p: borrow Progress) -> Result<void, IoError> {
+    if (exists(to)) {
+        return Err(IoError.AlreadyExists);
+    }
+    if (File.rename(from, to) is Ok(_)) {
+        return Ok();
+    }
+    if (!mayChange(aboveOf(from))) {
+        return Err(IoError.PermissionDenied); // it could not go from there, so nothing is copied
+    }
+    if (copyTree(from, to, p, DEPTH) is Err(e)) {
+        let nobody = Progress.create(); // what is half there goes, also when the person has stopped it
+        let _ = removeTree(to, borrow nobody, DEPTH);
+        return Err(e);
+    }
+    return removeTree(from, p, DEPTH);
+}
+
+/// How deep folders may lie in each other: a deeper one is refused, and nothing else.
+const DEPTH: usize = 200;
+
+/// The person's trash, as other desktops lay it out: files/, and info/ with where each was.
+fn trashPlace() -> String {
+    var path = String.from("");
+    if (Environment.variable("XDG_DATA_HOME") is Some(place)) {
+        path.append(place);
+    } else {
+        path.append(Environment.variable("HOME") ?? "/root");
+        path.append("/.local/share");
+    }
+    path.append("/Trash");
+    return path;
+}
+
+fn makeFolders(path: StringView) {
+    let at = path.lastIndexOf("/") ?? { return; };
+    if (at > 0 && !exists(path[..at])) {
+        makeFolders(path[..at]);
+    }
+    let _ = Directory.create(path);
+}
+
+fn throwAway(path: StringView, p: borrow Progress) -> Result<void, IoError> {
+    let place = trashPlace();
+    let files = joined(place.view(), "files");
+    let info = joined(place.view(), "info");
+    makeFolders(files.view());
+    makeFolders(info.view());
+    if (within(place.view(), path)) {
+        return Err(IoError.InvalidInput); // the trash can't go into itself
+    }
+    let name = freeName(files.view(), nameOf(path));
+    var note = joined(info.view(), name.view());
+    note.append(".trashinfo");
+    var text = String.from("[Trash Info]\nPath=");
+    for (b in path.bytes()) {
+        let plain = isDigit(b) || (small(b) >= 'a' && small(b) <= 'z') || b == '/' || b == '.' || b == '-' || b == '_' || b == '~';
+        if (plain) {
+            var one = [b];
+            text.append(StringView.fromUtf8(one[..]) ?? "");
+        } else {
+            let _ = text.format($"%{b:02X}");
+        }
+    }
+    let now = Clock.localNow();
+    let d = now.date();
+    let t = now.time();
+    let year = d.year();
+    let month = d.month();
+    let day = d.day();
+    let hour = t.hour();
+    let minute = t.minute();
+    let second = t.second();
+    let _ = text.format($"\nDeletionDate={year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}\n");
+    // The note first: a file in the trash that nobody can say where it was is worse than a note without a file.
+    var file = File.create(note.view())?;
+    file.write(text.bytes())?;
+    if (moveTree(path, joined(files.view(), name.view()).view(), p) is Err(e)) {
+        if (!exists(joined(files.view(), name.view()).view())) {
+            let _ = File.remove(note.view()); // else some of it could not go from its place, and its copy is whole
+        }
+        return Err(e);
+    }
+    return Ok();
+}
+
+/// Where a file of the trash was, from its note.
+fn cameFrom(name: StringView) -> String? {
+    let place = trashPlace();
+    var note = joined(joined(place.view(), "info").view(), name);
+    note.append(".trashinfo");
+    let bytes = wholeFile(note.view(), 65536) ?? { return null; };
+    let text = StringView.fromUtf8(bytes.view()) ?? { return null; };
+    for (line in text.split("\n")) {
+        if (!line.startsWith("Path=")) {
+            continue;
+        }
+        let b = line[5..].bytes();
+        var path = Vector<u8>.create();
+        var i: usize = 0;
+        while (i < b.length) {
+            if (b[i] == '%' && i + 2 < b.length) {
+                let v = hexOf(b[i + 1]) * 16 + hexOf(b[i + 2]);
+                path.push(truncate<u8>(v));
+                i += 3;
+            } else {
+                path.push(b[i]);
+                i += 1;
+            }
+        }
+        let whole = StringView.fromUtf8(path.view()) ?? { return null; };
+        return if (whole.startsWith("/")) Some(String.from(whole)) else null;
+    }
+    return null;
+}
+
+fn hexOf(b: u8) -> u32 {
+    let c = small(b);
+    return if (isDigit(c)) (c - '0') as u32 else if (c >= 'a' && c <= 'f') (c - 'a') as u32 + 10 else 0;
+}
+
+/// Puts a file of the trash back where it was, or beside what is there now.
+fn putBack(path: StringView, p: borrow Progress) -> Result<void, IoError> {
+    let name = nameOf(path);
+    let was = cameFrom(name) ?? { return Err(IoError.NotFound); };
+    let place = aboveOf(was.view());
+    makeFolders(place);
+    moveTree(path, joined(place, freeName(place, nameOf(was.view())).view()).view(), p)?;
+    forget(name);
+    return Ok();
+}
+
+/// The note of a file that is no longer in the trash.
+fn forget(name: StringView) {
+    let place = trashPlace();
+    var note = joined(joined(place.view(), "info").view(), name);
+    note.append(".trashinfo");
+    let _ = File.remove(note.view());
+}
+
+/// The first `most` bytes of a file. Null when it can't be read.
+fn wholeFile(path: StringView, most: usize) -> Vector<u8>? {
+    let Ok(opened) = File.openRegular(path) else { return null; };
+    var file = opened;
+    var bytes = Vector<u8>.create();
+    var chunk = [0u8; 16384];
+    while (bytes.length < most) {
+        let Ok(n) = file.read(mut chunk[..]) else { return null; };
+        if (n == 0) {
+            break;
+        }
+        bytes.extend(chunk[0..n.min(most - bytes.length)]);
+    }
+    return Some(bytes);
+}
+
+/// What an error means to a person.
+fn meaning(e: IoError) -> StringView => match (e) {
+    IoError.PermissionDenied => "you may not change this place",
+    IoError.NotFound => "it is no longer there",
+    IoError.AlreadyExists => "something of that name is there",
+    IoError.StorageFull => "the disk is full",
+    IoError.InvalidInput => "this can't be done with it",
+    _ => e.message(),
+};

@@ -1,0 +1,90 @@
+// open.cee - Which program opens a file: the .desktop files that say so (MimeType), by the ending of the name.
+
+const ENDINGS: [StringView; 24] = [
+    "txt", "md", "html", "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "pdf", "wav", "mp3", "ogg", "flac", "mp4", "mkv",
+    "webm", "zip", "tar", "json", "xml", "csv", "c",
+];
+const KINDS: [StringView; 24] = [
+    "text/plain", "text/markdown", "text/html", "image/png", "image/jpeg", "image/jpeg", "image/gif", "image/bmp", "image/webp",
+    "image/svg+xml", "application/pdf", "audio/x-wav", "audio/mpeg", "audio/ogg", "audio/flac", "video/mp4", "video/x-matroska",
+    "video/webm", "application/zip", "application/x-tar", "application/json", "application/xml", "text/csv", "text/x-csrc",
+];
+
+fn mimeOf(name: StringView) -> StringView {
+    let e = endingOf(name);
+    for (i in 0..ENDINGS.length) {
+        if (ENDINGS[i].equalsIgnoreAsciiCase(e)) {
+            return KINDS[i];
+        }
+    }
+    return "";
+}
+
+/// The shell's words that open `path`, which they take as "$1". Null when no program says that it can.
+fn opener(path: StringView) -> String? {
+    let kind = mimeOf(nameOf(path));
+    if (kind.length == 0) {
+        return null;
+    }
+    let place = Environment.variable("COSMO_DESKTOP_APPLICATIONS") ?? "/usr/share/applications";
+    let Ok(names) = Directory.list(place) else { return null; };
+    var sorted = names;
+    sorted.sortBy((a, b) => a.view().compare(b.view()));
+    for (name in sorted.view()) {
+        if (!name.view().endsWith(".desktop")) {
+            continue;
+        }
+        let bytes = wholeFile(joined(place, name.view()).view(), 262144) ?? { continue; };
+        if (openerIn(StringView.fromUtf8(bytes.view()) ?? "", kind) is Some(words)) {
+            return Some(words);
+        }
+    }
+    return null;
+}
+
+fn openerIn(text: StringView, kind: StringView) -> String? {
+    var run: StringView = "";
+    var fits = false;
+    var ours = false;
+    for (line in text.split("\n")) {
+        if (line.startsWith("[")) {
+            ours = line.trim() == "[Desktop Entry]";
+        } else if (ours && line.startsWith("Exec=")) {
+            run = line[5..].trim();
+        } else if (ours && line.startsWith("MimeType=")) {
+            for (one in line[9..].split(";")) {
+                fits = fits || one.trim() == kind;
+            }
+        }
+    }
+    if (!fits || run.length == 0) {
+        return null;
+    }
+    // %f, %F, %u and %U stand for the file; %% for a percent sign; the others for what we don't give.
+    var words = String.from("exec ");
+    var i: usize = 0;
+    var given = false;
+    while (i < run.length) {
+        let b = run.bytes()[i];
+        if (b == '%' && i + 1 < run.length) {
+            let what = run.bytes()[i + 1];
+            if (what == 'f' || what == 'F' || what == 'u' || what == 'U') {
+                words.append("\"$1\"");
+                given = true;
+            } else if (what == '%') {
+                words.append("%");
+            }
+            i += 2;
+            continue;
+        }
+        let from = i;
+        while (i < run.length && (run.bytes()[i] != '%' || i == from)) {
+            i += 1;
+        }
+        words.append(run[from..i]);
+    }
+    if (!given) {
+        words.append(" \"$1\"");
+    }
+    return Some(words);
+}

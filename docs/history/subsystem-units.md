@@ -5647,6 +5647,11 @@ See the [history index](README.md).
   - `make test-display`, check h; `tests/host/test_screen.c`; `screentest`.
   - Backlog DRV-16, its first part, and DRV-37 narrowed. Report:
     `docs/audit/2026-12-28-screen-any-report.md`.
+- **Files and Settings** (2026-12-28, `desktop-apps`):
+  - `desktop/files` and `desktop/settings`, in the package `desktop`: folders, copies and a trash; the desktop's
+    look, the keyboard, the pointer, and what the machine is.
+  - `make test-desktop`, steps c and d; `make test-desktop-host`.
+  - Backlog DRV-16 narrowed. Report: `docs/audit/2026-12-28-desktop-apps-report.md`.
 - **A desktop** (2026-12-28, `desktop`):
   - `desktop/`, the package `desktop`: `cosmo-desktop`, a Wayland server in CeeSafe that draws
     a menu bar, a dock and windows with CeeUI, by the processor; a Terminal.

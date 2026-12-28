@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """all.py - the desktop's programs built for this computer and tested on it (make test-desktop-host;
-docs/desktop/testing.md): the tests of each package of desktop/ (ceesafec test), and then the desktop and its
-Terminal, drawn into memory, by clients and pictures (the other files here). The test files run at the same time."""
+docs/desktop/testing.md): the tests of each package of desktop/ (ceesafec test), and then the desktop and its three
+programs, drawn into memory, by clients and pictures (the other files here). The four test files run at the same time."""
 import argparse
 import os
 import shutil
@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DESKTOP = HERE.parent.parent / "desktop"
-PROGRAMS = {"session": "cosmo-desktop", "terminal": "cosmo-terminal"}
+PROGRAMS = {"session": "cosmo-desktop", "terminal": "cosmo-terminal", "files": "cosmo-files", "settings": "cosmo-settings"}
 T0 = time.monotonic()
 
 
@@ -48,7 +48,7 @@ def main():
             return 1
     desktop, faces = built["cosmo-desktop"], str(fonts)
     tests = [["desktop_test.py", desktop, faces]]
-    tests += [[f"{name}_test.py", built[f"cosmo-{name}"], desktop, faces] for name in ("terminal",)]
+    tests += [[f"{name}_test.py", built[f"cosmo-{name}"], desktop, faces] for name in ("terminal", "files", "settings")]
     with ThreadPoolExecutor(min(len(tests), os.cpu_count() or 1)) as pool:
         good = all(list(pool.map(lambda t: run(t[0], [sys.executable, str(HERE / t[0]), *t[1:]]), tests))) and good
     print(f"test-desktop-host: {'PASS' if good else 'FAIL'} in {time.monotonic() - T0:.1f}s")

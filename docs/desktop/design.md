@@ -60,9 +60,9 @@ a layout that is wrong is wrong for everyone and is seen.
 
 ## What was chosen
 
-`~/.config/cosmo/desktop.conf` is a file of `name=value` lines. The layout menu writes it
-whole, in the place of the old one, and an editor does as well: the desktop and its programs look once
-a second whether it is another one. A value that is not one is the usual
+`~/.config/cosmo/desktop.conf` is a file of `name=value` lines. Settings writes it whole, in the
+place of the old one, and the desktop and its programs look once a second whether it is another one.
+There is no other channel between them: an editor does as well. A value that is not one is the usual
 one.
 
 ## The programs
@@ -74,6 +74,11 @@ CeeUI in frames of their own and in their order, since a frame takes one of each
 The Terminal is a terminal of its own (`term.cee`): what `TERM=xterm-256color` promises, 5000 lines
 kept, and long lines broken anew when the window changes its width. A program that writes without end
 is read between frames, for a bounded time, so the window goes on hearing the person.
+
+Files does its work on folders in `folder.cee`, which draws nothing and is tested alone. Copies are made
+under a name of their own and then take their place; a move across disks copies and then removes, and
+first asks whether it may remove. Deleting moves to `~/.local/share/Trash`, in the form that other
+desktops use, and only the trash deletes for good, after a question.
 
 ## Not there
 

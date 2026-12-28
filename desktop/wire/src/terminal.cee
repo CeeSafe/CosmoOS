@@ -1,4 +1,4 @@
-// terminal.cee - What the desktop's programs ask of the system beside the wire: a pseudo-terminal.
+// terminal.cee - What the desktop's programs ask of the system beside the wire: a pseudo-terminal, and a directory's rights.
 
 @header("sys/syscall.h", "unistd.h")
 extern "C" {
@@ -7,6 +7,8 @@ extern "C" {
     fn execl(path: *CChar, name: *CChar, ...) -> i32;
     @cvalue("SYS_ioctl")
     const SYS_IOCTL: i64;
+    @cvalue("SYS_faccessat")
+    const SYS_FACCESSAT: i64;
     @cvalue("SYS_openat")
     const SYS_OPENAT: i64;
 }
@@ -85,4 +87,14 @@ public fn becomeShell(path: CStr, shell: CStr, name: CStr, line: CStr?) {
             let _ = execl(shell.ptr(), name.ptr(), 0 as *CChar);
         }
     }
+}
+
+/// Whether this process may make and remove names in the directory `place`: false too where the disk can only be read.
+///
+/// Safety: a path that ends in a zero byte.
+public fn mayChange(place: StringView) -> bool {
+    var path = String.from(place);
+    path.append("\0");
+    let name = CStr.fromBytesWithNul(path.bytes()) ?? { return false; };
+    return unsafe { syscall(SYS_FACCESSAT, AT_FDCWD, name.ptr(), 2i64) } == 0;
 }

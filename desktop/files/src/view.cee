@@ -1,0 +1,487 @@
+// view.cee - The window of Files, drawn by CeeUI: the column of places, the bar with the path, the files, and what is
+// told of one of them.
+
+import ceeui;
+import cosmo_look;
+
+const SIDE: f32 = 178.0;
+const BAR: f32 = 46.0;
+const FOOT: f32 = 26.0;
+const ASIDE: f32 = 230.0;
+const CELL_W: f32 = 108.0;
+const CELL_H: f32 = 94.0;
+const ROW: f32 = 28.0;
+
+fn symbolOf(sort: Sort) -> StringView => match (sort) {
+    Sort.Folder => "folder.fill",
+    Sort.Text => "doc.text.fill",
+    Sort.Picture => "photo",
+    Sort.Sound => "music.note",
+    Sort.Film => "film",
+    Sort.Archive => "doc.zipper",
+    Sort.Program => "gearshape.fill",
+    Sort.Device => "cpu",
+    Sort.Broken => "questionmark.circle",
+    Sort.Other => "doc.fill",
+};
+
+fn colorOf(sort: Sort, t: Theme) -> u32 => match (sort) {
+    Sort.Folder => 0x35A7C4FF,
+    Sort.Picture => 0xE08A5BFF,
+    Sort.Sound | Sort.Film => 0xA06BD6FF,
+    Sort.Program => 0x5B7FE0FF,
+    _ => if (t.dark) 0x9DB0C2FF else 0x8FA0B2FF,
+};
+
+/// Text on one line, however long.
+fn line(size: f32, color: u32) -> TextStyle => TextStyle.of().size(size).color(color).wrap(TextWrap.None);
+
+/// How much of a line a character takes: two for those of East Asia, as wide as two letters.
+fn widthOf(c: u32) -> usize => if (c >= 0x1100 && (c < 0x1200 || (c >= 0x2e80 && c < 0xa4d0) || (c >= 0xac00 && c < 0xd7a4) ||
+    (c >= 0xf900 && c < 0xfb00) || (c >= 0xfe30 && c < 0xfe70) || (c >= 0xff00 && c < 0xff61) || c >= 0x1f000)) 2 else 1;
+
+/// `name` in no more than about `most` letters, with the middle left out: its beginning and its ending tell the most.
+fn shortened(name: StringView, most: usize) -> String {
+    var all: usize = 0;
+    for (c in name.chars()) {
+        all += widthOf(c.value);
+    }
+    if (all <= most || most < 6) {
+        return String.from(name);
+    }
+    let last = most / 3;
+    let first = most - last - 1;
+    var s = String.from("");
+    var at: usize = 0;
+    var cut = false;
+    for (c in name.chars()) {
+        let w = widthOf(c.value);
+        if (at + w <= first || at >= all - last) {
+            s.append(name[c.offset..c.offset + c.length]);
+        } else if (!cut) {
+            s.append("…");
+            cut = true;
+        }
+        at += w;
+    }
+    return s;
+}
+
+/// A name under a picture: on two lines where one is too short, broken after a space or a mark when there is one.
+fn twoLines(name: StringView, most: usize) -> String {
+    var wide: usize = 0;
+    var place: usize = 0; // bytes that fit on the first line, and up to the last good place in it
+    var good: usize = 0;
+    var all: usize = 0;
+    for (c in name.chars()) {
+        all += widthOf(c.value);
+        if (all <= most) {
+            wide += c.length;
+            place = wide;
+            if (c.value == ' ' || c.value == '-' || c.value == '_' || c.value == '.') {
+                good = place;
+            }
+        }
+    }
+    if (all <= most) {
+        return String.from(name);
+    }
+    let end = if (good * 2 > place) good else place;
+    var s = String.from(name[..end]);
+    s.append("\n");
+    s.append(shortened(name[end..], most).view());
+    return s;
+}
+
+@builder fn tool(ui: borrow mut Ui, t: Theme, symbol: StringView, name: StringView, on: bool, lit: bool, act: Act, out: borrow Outbox<Act>) {
+    let key = hashId(name);
+    let over = ui.overHash(key) && on;
+    HStack {
+        SystemImage(symbol).symbolSize(15.0).foregroundColor(if (!on) t.line | 0x40 else if (lit) t.accent else t.soft);
+    }.center().frame(28.0, 26.0).cornerRadius(6.0).background(if (over) t.line else 0x00000000).help(name).accessibilityLabel(name)
+     .idHash(key).onTapGesture { if (on) { out.send(act); } };
+}
+
+@builder fn sideColumn(ui: borrow mut Ui, f: borrow Files, t: Theme, height: f32, out: borrow Outbox<Act>) {
+    VStack {
+        for (i in 0..f.places.length) {
+            let p = borrow f.places[i];
+            if (p.title) {
+                Text(shortened(p.name.view(), 17).view()).size(11.0).bold().foregroundColor(t.soft).paddingX(10.0).paddingTop(if (i == 0) 4.0 else 14.0).paddingBottom(3.0);
+            } else {
+                let here = p.path.view() == f.place.view();
+                let key = hashId("place") ^ truncate<u32>(i).wrappingMul(2654435761);
+                HStack {
+                    SystemImage(p.symbol.view()).symbolSize(15.0).foregroundColor(if (here) t.onAccent else t.accent);
+                    Text(shortened(p.name.view(), 17).view()).size(13.0).foregroundColor(if (here) t.onAccent else t.ink);
+                }.spacing(8.0).paddingX(10.0).frame(SIDE - 24.0, 28.0).cornerRadius(7.0)
+                 .background(if (here) t.accent else if (ui.overHash(key)) t.line else 0x00000000)
+                 .idHash(key).onTapGesture { out.send(Act.Go(i)); };
+            }
+        }
+    }.spacing(1.0).leading().alignTop().paddingX(12.0).paddingY(10.0).frame(SIDE, height).background(t.side);
+}
+
+/// The folders of the path, each to go to. When there is no room for all, the first are left out.
+@builder fn pathBar(ui: borrow mut Ui, f: borrow Files, t: Theme, wide: f32, out: borrow Outbox<Act>) {
+    let path = f.place.view();
+    let trash = f.trash.view();
+    HStack {
+        if (path == trash) {
+            Text("Trash").size(14.0).bold().foregroundColor(t.ink);
+        } else {
+            var parts: usize = 0;
+            for (b in path.bytes()) {
+                parts += if (b == '/') 1usize else 0;
+            }
+            // About 8 dots a letter, from the end on.
+            var start: usize = 0;
+            while (round<f32>(path.length - start) * 8.0 + round<f32>(parts) * 24.0 + (if (start == 0) 100.0f32 else 0.0) > wide) {
+                let rest = path[start + 1..];
+                let next = rest.indexOf("/") ?? { break; };
+                start = start + 1 + next;
+                parts -= 1;
+            }
+            if (start == 0) {
+                crumb(mut ui, t, "CosmoOS disk", 0, path == "/", out);
+            }
+            var at = start;
+            while (at < path.length && path.length > 1) {
+                let end = if (path[at + 1..].indexOf("/") is Some(n)) at + 1 + n else path.length;
+                SystemImage("chevron.right").symbolSize(9.0).foregroundColor(t.soft);
+                crumb(mut ui, t, path[at + 1..end], end, end == path.length, out);
+                at = end;
+            }
+        }
+    }.spacing(3.0).width(wide).clipped();
+}
+
+@builder fn crumb(ui: borrow mut Ui, t: Theme, name: StringView, end: usize, last: bool, out: borrow Outbox<Act>) {
+    let key = hashId("crumb") ^ truncate<u32>(end + 7).wrappingMul(2654435761);
+    HStack {
+        if (last) {
+            Text(shortened(name, 40).view()).font(line(13.5, t.ink).bold());
+        } else {
+            Text(shortened(name, 40).view()).font(line(13.5, t.soft));
+        }
+    }.paddingX(5.0).height(24.0).cornerRadius(6.0).background(if (!last && ui.overHash(key)) t.line else 0x00000000)
+     .idHash(key).onTapGesture { if (!last) { out.send(Act.Part(end)); } };
+}
+
+/// One line of the menu; `on` is false for what can't be done now.
+@builder fn choice(ui: borrow mut Ui, t: Theme, name: StringView, keys: StringView, on: bool, act: Act, out: borrow Outbox<Act>) {
+    let key = hashId(name) ^ 0x3e11;
+    let over = ui.overHash(key) && on;
+    HStack {
+        Text(name).size(13.0).foregroundColor(if (over) t.onAccent else if (on) t.ink else t.soft);
+        Spacer();
+        Text(keys).size(12.0).foregroundColor(if (over) t.onAccent else t.soft);
+    }.paddingX(10.0).height(25.0).width(212.0).cornerRadius(6.0).background(if (over) t.accent else 0x00000000).opacity(if (on) 1.0 else 0.55)
+     .idHash(key).onTapGesture { if (on) { out.send(Act.MenuGone); out.send(act); } };
+}
+
+@builder fn rule(ui: borrow mut Ui, t: Theme) {
+    HStack { Rectangle().fill(t.line).frame(200.0, 1.0); }.paddingX(6.0).paddingY(4.0);
+}
+
+/// The menu of the files that are chosen, or of the folder where no file is.
+@builder fn menuView(ui: borrow mut Ui, f: borrow Files, t: Theme, out: borrow Outbox<Act>) {
+    let size = ui.screenSize();
+    let trash = f.inTrash();
+    let one = f.chosenCount() == 1;
+    let some = f.shown.length > 0;
+    let lines = if (f.menu == 1) (if (trash) 2.0f32 else 6.0) else if (trash) 3.0 else 4.0;
+    let x = f.menuX.min(size.w - 228.0);
+    let y = f.menuY.min(size.h - lines * 26.0 - 32.0).max(4.0);
+    HStack {}.frame(size.w, size.h).id("shade").onTapGesture { out.send(Act.MenuGone); }.absolute(Alignment.TopLeading, 0.0, 0.0);
+    VStack {
+        if (f.menu == 1 && trash) {
+            choice(mut ui, t, "Put back", "", true, Act.PutBack, out);
+            rule(mut ui, t);
+            choice(mut ui, t, "Delete for good…", "Del", true, Act.Ask(2), out);
+        } else if (f.menu == 1) {
+            choice(mut ui, t, "Open", "Enter", one, Act.Open, out);
+            choice(mut ui, t, "Rename", "F2", one, Act.Rename, out);
+            choice(mut ui, t, "About the file", "Space", one, Act.Info, out);
+            rule(mut ui, t);
+            choice(mut ui, t, "Copy", "Ctrl C", true, Act.Copy, out);
+            choice(mut ui, t, "Cut", "Ctrl X", true, Act.Cut, out);
+            rule(mut ui, t);
+            choice(mut ui, t, "Move to trash", "Del", true, Act.Trash, out);
+        } else {
+            if (trash) {
+                choice(mut ui, t, "Empty the trash…", "", some && f.place.view() == f.trash.view(), Act.Ask(1), out);
+            } else {
+                choice(mut ui, t, "New folder", "Ctrl N", true, Act.NewFolder, out);
+                choice(mut ui, t, "Paste", "Ctrl V", f.clip.length > 0, Act.Paste, out);
+            }
+            rule(mut ui, t);
+            choice(mut ui, t, "Choose all", "Ctrl A", some, Act.SelectAll, out);
+            choice(mut ui, t, if (f.hidden) "Hide hidden files" else "Show hidden files", "Ctrl H", true, Act.Hidden, out);
+        }
+    }.spacing(1.0).padding(6.0).background(t.panel | 0xff).border(t.rim, 1.0).cornerRadius(11.0).shadow(ShadowSize.Lg).id("menu")
+     .absolute(Alignment.TopLeading, x, y);
+}
+
+/// The name of a file, or the field to type it.
+@builder fn nameView(ui: borrow mut Ui, name: StringView, field: borrow mut FieldText, naming: bool, chosen: bool, t: Theme, wide: f32, centre: bool, out: borrow Outbox<Act>) {
+    if (naming) {
+        TextField("Name", mut field).id("rename").onSubmit { out.send(Act.NameDone); }.width(wide * 1.3).scaleEffect(0.76);
+    } else if (centre) {
+        HStack {
+            Text(twoLines(name, 14).view()).font(TextStyle.of().size(12.0).leading(15.0)).multilineTextAlignment(TextAlign.Center).foregroundColor(if (chosen) t.onAccent else t.ink);
+        }.center().paddingX(5.0).paddingY(1.0).cornerRadius(5.0).background(if (chosen) t.accent else 0x00000000);
+    } else {
+        HStack { Text(shortened(name, saturatingTruncate<usize>(wide / 6.9)).view()).size(13.0).foregroundColor(if (chosen) t.onAccent else t.ink); }.width(wide).clipped();
+    }
+}
+
+@builder fn iconCell(ui: borrow mut Ui, f: borrow Files, field: borrow mut FieldText, k: usize, t: Theme, out: borrow Outbox<Act>) {
+    let item = borrow f.items[f.shown[k]];
+    let chosen = item.chosen;
+    let key = hashId("file") ^ truncate<u32>(f.shown[k]).wrappingMul(2654435761);
+    if (ui.secondaryPressedOn(key)) {
+        out.send(Act.Second(k));
+        out.send(Act.Menu(true, ui.pointer().position.x, ui.pointer().position.y));
+    }
+    VStack {
+        ZStack {
+            SystemImage(symbolOf(item.sort)).symbolSize(44.0).foregroundColor(colorOf(item.sort, t));
+            if (item.link) {
+                SystemImage("link").symbolSize(12.0).foregroundColor(t.ink).absolute(Alignment.BottomTrailing, 0.0, 0.0).allowsHitTesting(false);
+            }
+        }.frame(58.0, 52.0).cornerRadius(9.0).background(if (chosen) t.line else 0x00000000);
+        nameView(mut ui, item.name.view(), mut field, f.naming && chosen, chosen, t, CELL_W - 8.0, true, out);
+    }.spacing(3.0).center().frame(CELL_W, CELL_H).idHash(key)
+     .onTapGesture { out.send(Act.Tap(k)); };
+}
+
+@builder fn rowCell(ui: borrow mut Ui, f: borrow Files, field: borrow mut FieldText, k: usize, t: Theme, wide: f32, out: borrow Outbox<Act>) {
+    let item = borrow f.items[f.shown[k]];
+    let chosen = item.chosen;
+    let key = hashId("file") ^ truncate<u32>(f.shown[k]).wrappingMul(2654435761);
+    if (ui.secondaryPressedOn(key)) {
+        out.send(Act.Second(k));
+        out.send(Act.Menu(true, ui.pointer().position.x, ui.pointer().position.y));
+    }
+    let size = if (item.sort == Sort.Folder) String.from("") else sizeText(item.size);
+    let time = timeText(item.modified);
+    let quiet = if (chosen) t.onAccent else t.soft;
+    HStack {
+        SystemImage(symbolOf(item.sort)).symbolSize(15.0).foregroundColor(if (chosen) t.onAccent else colorOf(item.sort, t));
+        nameView(mut ui, item.name.view(), mut field, f.naming && chosen, chosen, t, wide - 292.0, false, out);
+        HStack { Spacer(); Text(size.view()).size(12.0).foregroundColor(quiet); }.width(74.0);
+        HStack { Text(time.view()).size(12.0).foregroundColor(quiet); }.paddingLeading(18.0).width(150.0);
+    }.spacing(8.0).paddingX(10.0).frame(wide - 16.0, ROW).cornerRadius(6.0)
+     .background(if (chosen) t.accent else if (k % 2 == 1) (t.line & 0xffffff00) | 9 else 0x00000000).idHash(key)
+     .onTapGesture { out.send(Act.Tap(k)); };
+}
+
+@builder fn heading(ui: borrow mut Ui, f: borrow Files, t: Theme, name: StringView, order: Order, wide: f32, end: bool, out: borrow Outbox<Act>) {
+    let on = f.order == order;
+    HStack {
+        if (end) { Spacer(); }
+        Text(name).size(11.5).foregroundColor(if (on) t.ink else t.soft);
+        if (on) {
+            SystemImage(if (f.turned) "chevron.up" else "chevron.down").symbolSize(8.0).foregroundColor(t.soft);
+        }
+    }.spacing(4.0).frame(wide, 24.0).idHash(hashId(name) ^ 77).onTapGesture { out.send(Act.Sort(order)); };
+}
+
+/// What is told of the file that is chosen, and what is in it.
+@builder fn aside(ui: borrow mut Ui, f: borrow Files, t: Theme, height: f32) {
+    VStack {
+        if (f.onlyChosen() is Some(i)) {
+            let item = borrow f.items[i];
+            let size = sizeText(item.size);
+            let time = timeText(item.modified);
+            let may = permissionText(item.permissions);
+            if (f.picture.length > 0) {
+                Image(1).frame(f.pictureW, f.pictureH).cornerRadius(6.0).clipped();
+            } else {
+                SystemImage(symbolOf(item.sort)).symbolSize(64.0).foregroundColor(colorOf(item.sort, t)).frame(ASIDE - 32.0, 84.0);
+            }
+            Text(twoLines(item.name.view(), 24).view()).size(14.0).bold().foregroundColor(t.ink).maxWidth(ASIDE - 32.0);
+            fact(mut ui, t, "Kind", kindText(item));
+            if (item.sort != Sort.Folder) {
+                fact(mut ui, t, "Size", size.view());
+            }
+            fact(mut ui, t, "Changed", time.view());
+            fact(mut ui, t, "Rights", may.view());
+            if (f.text.length > 0) {
+                VStack {
+                    Text(f.text.view()).monospaced().size(10.5).foregroundColor(t.ink);
+                }.leading().alignTop().padding(8.0).width(ASIDE - 32.0).maxHeight((height - 270.0).max(40.0)).clipped().background(t.field).cornerRadius(6.0);
+            }
+        } else {
+            Text("Choose one file to see what it is.").size(12.5).foregroundColor(t.soft).maxWidth(ASIDE - 32.0);
+        }
+    }.spacing(8.0).leading().alignTop().padding(16.0).frame(ASIDE, height).background(t.side);
+}
+
+@builder fn fact(ui: borrow mut Ui, t: Theme, name: StringView, value: StringView) {
+    HStack {
+        HStack { Text(name).size(12.0).foregroundColor(t.soft); }.width(64.0);
+        Text(value).size(12.0).foregroundColor(t.ink);
+    };
+}
+
+@builder fn pill(ui: borrow mut Ui, name: StringView, ink: u32, back: u32, act: Act, out: borrow Outbox<Act>) {
+    let key = hashId(name) ^ 0x51;
+    HStack { Text(name).size(12.5).foregroundColor(ink); }.center().paddingX(14.0).height(28.0).cornerRadius(7.0).background(back)
+        .opacity(if (ui.pressedOn(key)) 0.75 else 1.0).idHash(key).onTapGesture { out.send(act); };
+}
+
+@builder fn filesView(ui: borrow mut Ui, f: borrow mut Files, t: Theme, out: borrow Outbox<Act>) {
+    let size = ui.screenSize();
+    let body = size.h;
+    let asideOn = f.info && size.w > SIDE + ASIDE + 240.0;
+    let wide = size.w - SIDE - (if (asideOn) ASIDE else 0.0);
+    let noted = f.note.length > 0;
+    let busy = f.job != null;
+    let extra = (if (noted) 34.0f32 else 0.0) + (if (busy) 34.0f32 else 0.0);
+    let trash = f.inTrash();
+    let list = !f.icons;
+    let room = body - BAR - FOOT - extra - (if (list) 24.0f32 else 0.0);
+    let columns = saturatingTruncate<usize>(((wide - 20.0) / CELL_W).max(1.0));
+    f.columns = columns;
+    let count = f.shown.length;
+    if (f.scroll) {
+        f.scroll = false;
+        if (list) {
+            let top = round<f32>(f.at) * ROW;
+            ui.scrollIntoView("files", top, top + ROW + 8.0);
+        } else {
+            let top = round<f32>(f.at / columns) * CELL_H;
+            ui.scrollIntoView("files", top, top + CELL_H + 16.0);
+        }
+    }
+    if (f.nameNew && f.naming) {
+        f.nameNew = false;
+        ui.setFocus(hashId("rename"));
+        f.nameAll = true;
+    } else if (f.naming && ui.focused() != hashId("rename")) {
+        out.send(Act.NameDone); // a press elsewhere
+    }
+    if (ui.secondaryPressedOn(hashId("files")) || ui.secondaryPressedOn(hashId("empty"))) {
+        out.send(Act.Menu(false, ui.pointer().position.x, ui.pointer().position.y)); // a file under it says so after this
+    }
+    var field = replace(mut f.name, FieldText.empty());
+    var query = replace(mut f.query, FieldText.empty());
+    HStack {
+        sideColumn(mut ui, f, t, body, out);
+        VStack {
+            HStack {
+                tool(mut ui, t, "chevron.left", "Back", f.behind.length > 0, false, Act.Back, out);
+                tool(mut ui, t, "chevron.right", "Forward", f.ahead.length > 0, false, Act.Forward, out);
+                pathBar(mut ui, f, t, (wide - 392.0).max(80.0), out);
+                Spacer();
+                if (!trash) {
+                    tool(mut ui, t, "folder.badge.plus", "New folder", true, false, Act.NewFolder, out);
+                }
+                tool(mut ui, t, "square.grid.2x2", "Pictures", true, !list, Act.Icons(true), out);
+                tool(mut ui, t, "list.bullet", "List", true, list, Act.Icons(false), out);
+                tool(mut ui, t, "info.circle", "About the file", true, f.info, Act.Info, out);
+                TextField("Search", mut query).id("search").width(170.0).scaleEffect(0.76);
+            }.spacing(4.0).paddingX(10.0).frame(wide, BAR);
+            if (noted) {
+                HStack {
+                    SystemImage("exclamationmark.triangle.fill").symbolSize(13.0).foregroundColor(0xD9862FFF);
+                    Text(shortened(f.note.view(), 80).view()).size(12.5).foregroundColor(t.ink);
+                    Spacer();
+                    tool(mut ui, t, "xmark", "Close this", true, false, Act.QuietNote, out);
+                }.spacing(8.0).paddingX(14.0).frame(wide, 34.0).background(t.field);
+            }
+            if (borrow f.job is Some(job)) {
+                let files = job.progress.get().files.load();
+                let bytes = sizeText(job.progress.get().bytes.load());
+                let what: StringView = match (job.work) {
+                    Work.Copy => "Copying",
+                    Work.Move => "Moving",
+                    Work.Trash => "To the trash",
+                    Work.PutBack => "Putting back",
+                    Work.Delete => "Deleting",
+                };
+                let much = bytes.view();
+                HStack {
+                    ProgressView();
+                    FormatText($"{what}: {files} files, {much}").size(12.5).foregroundColor(t.ink);
+                    Spacer();
+                    pill(mut ui, "Stop", t.ink, t.line, Act.StopWork, out);
+                }.spacing(8.0).paddingX(14.0).frame(wide, 34.0).background(t.field);
+            }
+            if (list) {
+                HStack {
+                    heading(mut ui, f, t, "Name", Order.Name, wide - 316.0 + 23.0, false, out);
+                    heading(mut ui, f, t, "Size", Order.Size, 74.0, true, out);
+                    heading(mut ui, f, t, "Changed", Order.Time, 130.0, false, out);
+                }.spacing(8.0).paddingX(18.0).frame(wide, 24.0);
+            }
+            if (f.fault.length > 0 || count == 0) {
+                VStack {
+                    HStack {}.frame(1.0, (room * 0.32).max(4.0));
+                    SystemImage(if (f.fault.length > 0) "lock.fill" else if (trash) "trash" else "folder").symbolSize(40.0).foregroundColor(t.line | 0x50);
+                    if (f.fault.length > 0) {
+                        FormatText($"This folder can't be read: {f.fault}.").size(13.0).foregroundColor(t.soft);
+                    } else {
+                        Text(if (f.asked.length > 0) "No name has this." else if (trash) "The trash is empty." else "Nothing is in this folder.")
+                            .size(13.0).foregroundColor(t.soft);
+                    }
+                }.spacing(10.0).center().frame(wide, room).id("empty").onTapGesture { out.send(Act.TapNothing); };
+            } else {
+                ScrollView {
+                    if (list) {
+                        LazyVStack(count, ROW) {
+                            for (k in ui.lazyFirst()..ui.lazyEnd()) {
+                                rowCell(mut ui, f, mut field, k, t, wide, out);
+                            }
+                        }.spacing(0.0).padding(8.0);
+                    } else {
+                        LazyVGrid(count, GridColumns.fixed(truncate<u32>(columns), CELL_W), CELL_H) {
+                            for (k in ui.lazyFirst()..ui.lazyEnd()) {
+                                iconCell(mut ui, f, mut field, k, t, out);
+                            }
+                        }.spacing(0.0).padding(8.0);
+                    }
+                }.id("files").frame(wide, room).onTapGesture { out.send(Act.TapNothing); };
+            }
+            HStack {
+                let chosen = f.chosenCount();
+                let free = sizeText(f.free);
+                let much = free.view();
+                if (chosen > 0) {
+                    FormatText($"{chosen} of {count} chosen, {much} free").size(11.5).foregroundColor(t.soft);
+                } else {
+                    FormatText($"{count} files, {much} free").size(11.5).foregroundColor(t.soft);
+                }
+                Spacer();
+                if (f.left > 0) {
+                    FormatText($"{f.left} names can't be shown").size(11.5).foregroundColor(t.soft);
+                }
+            }.paddingX(16.0).frame(wide, FOOT);
+        }.spacing(0.0).leading().alignTop().frame(wide, body).background(t.page);
+        if (asideOn) {
+            aside(mut ui, f, t, body);
+        }
+    }.spacing(0.0);
+    f.name = field;
+    f.query = query;
+    if (f.menu != 0) {
+        menuView(mut ui, f, t, out);
+    }
+    if (f.asking != 0) {
+        VStack {
+            HStack {}.frame(1.0, (size.h * 0.3).max(4.0));
+            VStack {
+                Text(if (f.asking == 1) "Empty the trash?" else "Delete this for good?").size(15.0).bold().foregroundColor(t.ink);
+                Text("What is deleted from the trash can't be put back.").size(12.5).foregroundColor(t.soft);
+                HStack {
+                    Spacer();
+                    pill(mut ui, "Keep it", t.ink, t.line, Act.Ask(0), out);
+                    pill(mut ui, "Delete", 0xFFFFFFFF, 0xD0435DFF, if (f.asking == 1) Act.Empty else Act.Delete, out);
+                }.spacing(8.0).paddingTop(8.0).width(300.0);
+            }.spacing(8.0).leading().padding(18.0).background(t.card).border(t.rim, 1.0).cornerRadius(12.0).shadow(ShadowSize.Xl);
+        }.center().frame(size.w, size.h).background(0x00000040).id("asking").onTapGesture { out.send(Act.Ask(0)); }
+         .absolute(Alignment.TopLeading, 0.0, 0.0);
+    }
+}

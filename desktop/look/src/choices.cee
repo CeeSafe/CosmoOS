@@ -1,6 +1,6 @@
 // choices.cee - What the person chose for the desktop, and the colours that follow from it.
 //
-// It is a file of lines, "name=value", in the person's own directory: an editor writes it, and the desktop and its
+// It is a file of lines, "name=value", in the person's own directory: Settings writes it, and the desktop and its
 // programs read it again when it has changed.
 
 import ceeui;
@@ -34,7 +34,7 @@ public struct Theme {
     };
 }
 
-/// The colours to choose from for what is chosen; the first is the desktop's own.
+/// The colours that Settings offers for what is chosen; the first is the desktop's own.
 public const ACCENTS: [u32; 6] = [0x0E9FA8FF, 0x4B74E0FF, 0x8E5BD0FF, 0xD9577FFF, 0xD97B2FFF, 0x3C9A5FFF];
 /// The layouts of keys by the names that the file has, in the order of cosmo_keys.
 public const LAYOUT_CODES: [StringView; 4] = ["us", "gb", "de", "fr"];
@@ -95,7 +95,7 @@ public struct Choices {
     }
 
     public fn text(borrow this) -> String {
-        var s = String.from("# What was chosen for the desktop.\n");
+        var s = String.from("# What Settings keeps for the desktop.\n");
         let look: StringView = if (this.look == 1) "dark" else if (this.look == 2) "evening" else "light";
         let accent = this.accent >> 8;
         let keys = LAYOUT_CODES[(this.layout as usize).min(LAYOUT_CODES.length - 1)];

@@ -7,9 +7,10 @@ serves. Then, by what QEMU's screen shows and by what the serial console says of
 
   a. `cosmo-desktop`, started on the console, draws its menu bar, its dock and what is behind them;
   b. a press on the dock opens the Terminal, whose window comes up, and a command that is typed into it runs;
-  c. the search (Super+Space) opens another one by its name;
-  d. Super+W closes the window that is in front, and its program ends;
-  e. the desktop ends (Super+Shift+Q) once its windows have closed, the console's text is back on the screen, and no program of the desktop's is left.
+  c. Settings opens from the search (Super+Space), and the colours chosen there are kept in the person's file and seen;
+  d. Files opens from the dock;
+  e. Super+W closes the window that is in front, and its program ends;
+  f. the desktop ends (Super+Shift+Q) once its windows have closed, the console's text is back on the screen, and no program of the desktop's is left.
 
 It reports how long the desktop took to its first picture and its memory; neither is a limit.
 """
@@ -101,16 +102,16 @@ def typed(text):
     return [names.get(c, c) for c in text]
 
 
-PROGRAMS = ("cosmo-desktop", "cosmo-terminal")
+PROGRAMS = ("cosmo-desktop", "cosmo-files", "cosmo-settings", "cosmo-terminal")
 
 
 def programs(b, tag):
-    """The desktop's programs that run: name -> pids. (The console's own shell has no loops.)"""
+    """The desktop's programs that run: name -> pid. (The console's own shell has no loops.)"""
     out = b.run("sh -c 'for p in %s; do echo %s $p $(pidof $p); done'" % (" ".join(PROGRAMS), tag))
     said = [line.split() for line in out.splitlines() if line.startswith(f"{tag} cosmo-")]
-    if [w[1] for w in said] != list(PROGRAMS):
+    if [w[1] for w in said] != list(PROGRAMS) or any(len(w) > 3 for w in said):
         raise Fail(f"the desktop's programs could not be listed: {out[-600:]!r}")
-    return {w[1]: [int(p) for p in w[2:]] for w in said if len(w) > 2}
+    return {w[1]: int(w[2]) for w in said if len(w) == 3}
 
 
 def check(args, results):
@@ -136,14 +137,14 @@ def check(args, results):
         # a. The first picture. The console goes on taking commands while the desktop has the screen.
         began = time.monotonic()
         b.run("cosmo-desktop > /tmp/desktop.log 2>&1 &")
-        icons = s.until(lambda s: len(s.dock()) >= 2 and s.dock(), "the dock with its two pictures", 90.0)
+        icons = s.until(lambda s: len(s.dock()) >= 4 and s.dock(), "the dock with its four pictures", 90.0)
         took = time.monotonic() - began
         if s.at(4, 4) == s.at(4, 60) or s.at(4, 60) == s.at(4, h // 2):
             raise Fail(f"no menu bar over the picture behind it: {s.at(4, 4)}, {s.at(4, 60)}, {s.at(4, h // 2)}")
         results.append(f"a. pkg install desktop ({files} files); its first picture {took:.1f} s after the command, on a {args.size} screen")
 
-        # b. The Terminal, first in the dock.
-        s.click(*icons[0])
+        # b. The Terminal, third in the dock after Files and Settings.
+        s.click(*icons[2])
         terminal = s.until(lambda s: s.front(), "the Terminal's window")
         time.sleep(1.5)   # its shell's prompt
         press(sock, *typed("echo from-the-terminal > /tmp/typed\n"))
@@ -158,28 +159,40 @@ def check(args, results):
             raise Fail(f"the desktop's programs that run: {running}")
         results.append("b. a press on the dock opened the Terminal, and the command typed into it ran")
 
-        # c. Another, by its name.
+        # c. Settings, by its name; then Dark, which is second of three at the top right of its first page.
+        light = s.look().at(4, 4)
         s.keys("meta_l", "spc")
         time.sleep(0.5)
-        press(sock, *typed("term\n"))
-        s.until(lambda s: s.front() not in (None, terminal), "another Terminal's window")
+        press(sock, *typed("settings\n"))
+        x, y = s.until(lambda s: s.front() not in (None, terminal) and s.front(), "Settings' window")
+        time.sleep(1.0)
+        for dx in range(500, 545, 15):
+            s.click(x - 14 + dx, y - 14 + 134)
+            if "look=dark" in b.run("sh -c 'cat ~/.config/cosmo/desktop.conf 2>/dev/null'"):
+                break
+        out = b.run("sh -c 'cat ~/.config/cosmo/desktop.conf; ls -la ~/.config /root'")
+        need(out, r"^look=dark$", "the colours that were chosen, in the person's file")
+        s.until(lambda s: s.at(4, 4) != light, "a dark menu bar")
+        results.append("c. Super+Space, a name and Enter opened Settings; Dark was kept in ~/.config/cosmo/desktop.conf, and is seen")
+
+        # d. Files.
+        s.click(*icons[0])
+        s.until(lambda s: s.front() not in (None, (x, y)), "Files' window")
         running = programs(b, "two")
-        if len(running["cosmo-terminal"]) != 2:
+        if set(running) != {"cosmo-desktop", "cosmo-terminal", "cosmo-files", "cosmo-settings"}:
             raise Fail(f"the desktop's programs that run: {running}")
-        out = b.run("grep -H VmRSS " + " ".join(f"/proc/{p[0]}/status" for p in running.values()))
-        memory = {n: int(need(out, rf"/proc/{p[0]}/status:VmRSS:\s+(\d+) kB", f"{n}'s memory").group(1)) // 1024
-                  for n, p in running.items()}
-        results.append("c. Super+Space, a name and Enter opened another; resident memory, MiB: " +
-                       ", ".join(f"{n} {m}" for n, m in sorted(memory.items())))
+        out = b.run("grep -H VmRSS " + " ".join(f"/proc/{p}/status" for p in running.values()))
+        memory = {n: int(need(out, rf"/proc/{p}/status:VmRSS:\s+(\d+) kB", f"{n}'s memory").group(1)) // 1024 for n, p in running.items()}
+        results.append("d. Files opened from the dock; resident memory, MiB: " + ", ".join(f"{n} {m}" for n, m in sorted(memory.items())))
 
-        # d. The one in front goes.
+        # e. The one in front goes.
         s.keys("meta_l", "w")
-        s.until(lambda s: s.front() == terminal, "the first Terminal in front again after Super+W", 20.0)
-        if len(programs(b, "three")["cosmo-terminal"]) != 1:
-            raise Fail("the Terminal runs on after its window was closed")
-        results.append("d. Super+W closed it, and its program ended")
+        s.until(lambda s: s.front() == (x, y), "Settings in front again after Super+W", 20.0)
+        if "cosmo-files" in programs(b, "three"):
+            raise Fail("Files runs on after its window was closed")
+        results.append("e. Super+W closed Files, and its program ended")
 
-        # e. The end of it.
+        # f. The end of it.
         s.keys("meta_l", "shift", "q")
         scale = cell_scale(b.text(), w, h)
         lines = screen_until(sock, shot, load_face(), w, h, scale, lambda ls: any("cosmo-desktop" in ln for ln in ls), 30.0)
@@ -193,7 +206,7 @@ def check(args, results):
         if left:
             raise Fail(f"still running after the desktop's end: {left}")
         said = b.run("cat /tmp/desktop.log").replace("cat /tmp/desktop.log", "")
-        results.append("e. Super+Shift+Q ended the desktop and every program of it, and the console's text was back on the screen")
+        results.append("f. Super+Shift+Q ended the desktop and every program of it, and the console's text was back on the screen")
         if "panic" in said:
             raise Fail(f"the desktop said: {said[-800:]!r}")
         rc = b.finish()
