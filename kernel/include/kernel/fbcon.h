@@ -1,13 +1,8 @@
 /*
- * fbcon.h - The framebuffer console sink (kernel/core/fbcon.c).
- *
- * fbcon_init() maps the framebuffer the loader reported (boot protocol
- * v6), shows the newest screenful of the log ring, and registers a
- * console sink. A machine without a framebuffer keeps the serial console
- * and nothing here reports an error.
- *
- * The geometry and cursor accessors exist for the self-test, which reads
- * pixels back to check what was drawn; nothing else should need them.
+ * fbcon.h - The framebuffer console sink (kernel/core/fbcon.c). fbcon_init() maps the framebuffer the loader reported
+ * (boot protocol v6), shows the newest screenful of the log ring, and registers a console sink. A machine without a
+ * framebuffer keeps the serial console and nothing here reports an error. The geometry and cursor accessors exist for
+ * the self-test, which reads pixels back to check what was drawn, and for /dev/display.
  */
 
 #ifndef KERNEL_FBCON_H
@@ -61,9 +56,9 @@ uint32_t fbcon_switches(void);
 /*
  * A display driver's memory for the console (the virtio-gpu unit). The
  * driver keeps the struct alive while attached. 32-bit pixels only. The
- * device shows the memory only when the driver flushes it: the sink
- * records what it drew, the driver takes that band with fbcon_take_damage
- * from a thread and flushes it. In panic mode the sink calls panic_flush
+ * device shows the memory only when the driver flushes it: the sink records
+ * what it drew, the driver's thread takes that band (display_take_damage,
+ * below) and flushes it. In panic mode the sink calls panic_flush
  * itself, with the band, after each write: from panic context, with no
  * lock, interrupts in any state and no thread to hand to. It returns
  * whether the band reached the device; when not (a flush already running
@@ -98,6 +93,10 @@ void fbcon_detach(const struct fbcon_surface *s);
 /* The pixel rows [y0, y1) drawn on `s` since the last call, cleared;
  * false when there are none (or `s` is not attached). Thread context. */
 bool fbcon_take_damage(const struct fbcon_surface *s, uint32_t *y0, uint32_t *y1);
+/* The three as a display driver calls them (display.cee): `s` is the console's, or the program's that has /dev/display. */
+int display_attach(const struct fbcon_surface *s);
+void display_detach(const struct fbcon_surface *s);
+bool display_take_damage(const struct fbcon_surface *s, uint32_t *y0, uint32_t *y1);
 
 /* fbrules.cee, for fbcon.c: the screen's log floor (ERROR; 0 with `verbose`);
  * `n` bytes of the log without the lines below `floor`, in place, and their

@@ -19,7 +19,7 @@ adapters' driver registers.
 | Class driver | `struct usb_driver` with a `struct usb_id` table: `USB_ID_CLASS` matches an interface's class/subclass/protocol, `USB_ID_VENDOR` the device's `idVendor`/`idProduct` |
 | Storage | interface `08/06/50` or `08/02/50` (disc drives, whose commands are 12 bytes at the least); registers a `struct blkdev` under the prefix `sd` (`sda`), `dev` = the controller. A CD or DVD drive with a disc in it is one that cannot be written |
 | Keyboard | interface `03/01/01` (HID, boot protocol, keyboard); no device of its own -- characters go to the console tty through `tty_input`, or every report to `/dev/input` while a program holds it |
-| Mouse | interface `03/01/02`, or `03/00/00` whose report descriptor has a mouse in it; its motion, buttons and wheel go to `/dev/input`. A device may have both. `03/xx/xx` with neither is bound and not driven, with a line |
+| Mouse | interface `03/01/02`, or `03/00/00` whose report descriptor has a mouse in it; its motion, or the place that a tablet says, its buttons and its wheel go to `/dev/input`. A device may have both. `03/xx/xx` with neither is bound and not driven, with a line |
 | Network adapter | interface `02/06/00` (CDC Ethernet); registers a `struct netif` named the first free `ethN`, configured like any other |
 | Hub | interface `09/00/xx`; enumerates the devices on its ports as children of itself |
 | Interrupt | one MSI-X vector (entry 0) on CPU 0; single-message MSI when the function has no MSI-X; no INTx |

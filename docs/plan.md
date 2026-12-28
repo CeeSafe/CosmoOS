@@ -716,8 +716,8 @@ Sources: inventory §§1.3, 1.4, 2.11, 3 and 8 and [device design](kernel/device
   display driver, GPU drivers, Wi-Fi and Bluetooth when suitable hardware and a
   bounded initial use case are available. The framebuffer console already exists,
   and since the virtio-gpu unit (2026-10-14) a 2D virtio-gpu driver gives it the
-  display's own size and follows a resize (Parallels Desktop); there is still no
-  display interface for programs, cursor or 3D
+  display's own size and follows a resize (Parallels Desktop). Since 2026-12-28 a
+  program can have that screen (`/dev/display`); there is no 3D
   ([report](audit/2026-10-14-virtio-gpu-report.md)). *2026-10-20: open; [backlog](backlog.md) DRV-16.*
 
 ## 14. Packaging, platform tooling and async I/O

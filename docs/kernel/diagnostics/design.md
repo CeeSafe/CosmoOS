@@ -139,7 +139,7 @@ it).
 
 Such a surface is not scanned out as it is written. The sink records the
 pixel rows it drew as one band, and the driver's thread takes it
-(`fbcon_take_damage`) and flushes it. In panic mode no thread runs, so
+(`fbcon_take_damage`, by way of `/dev/display`, below) and flushes it. In panic mode no thread runs, so
 the sink calls the surface's `panic_flush` with the band after each
 write. It returns whether the band reached the device; when not (a flush
 already running below it, or a dead device) the band is merged back, so
@@ -151,6 +151,38 @@ not drawn while the surface was), which gets the surface's screen the
 same way, or to no screen console. The boot
 framebuffer is uncached and scanned out directly; a surface is
 write-back memory the device reads.
+
+**A program's screen** (`/dev/display`, `kernel-services/input/display.cee`).
+A display driver does not call the three functions above but
+`display_attach`, `display_detach` and `display_take_damage`, which are the
+same while no program has the screen. A program that opens the device
+(`PRIV_SYS_ADMIN`; one at a time) has the screen there is, the boot
+framebuffer or the driver's surface, and the console goes on in a *cover*:
+memory of the same shape that nobody sees, attached as any surface is. Its
+`panic_flush` copies the rows a panic drew from the cover onto the screen and
+has the driver flush them, so a panic is seen over the program's picture.
+
+- A read says the shape: width, height, bytes per row, where red, green and
+  blue are, and a count of the screen's changes.
+- A write is a place and pixels: a byte offset and what goes there, or a
+  rectangle and its rows. Writing rather than mapping tells the driver which
+  rows to flush, and lets it free a frame: every use of the screen's memory is
+  under one mutex, and once `display_attach` has returned nothing writes to
+  the frame before.
+- The driver's next frame (a virtual machine's window is resized) gets a cover
+  of its own shape. It is black until the program draws, and the program is
+  told by an event on `/dev/input`. When the driver goes, the program has the
+  boot framebuffer, or, with none, a screen that refuses its writes
+  (`ENODEV`) until a driver comes.
+- With no memory for a cover the driver's call fails, as with none for a text
+  buffer: driver and program keep the frame they have. With no memory to give
+  the console its surface back at the last close, the console goes on in the
+  cover, and the next program takes the screen from there.
+
+`/dev/input` (`input.cee`) is the other half: keys, a mouse's motion, a
+tablet's places and the screen's changes, eight bytes each, for one program,
+which waits for them with poll. `userland/system/screentest.cee` uses both as a
+desktop does.
 
 The drawing loops are aligned to 512 bytes (`FBCON_DRAW_ALIGN`), so none
 crosses a page. They are 124 to 457 bytes, and the 256 they had before

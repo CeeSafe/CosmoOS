@@ -5,21 +5,27 @@
 // While one does, the event is queued for it and the console sees nothing: the person at the machine is typing into
 // that program's guest, not at the shell.
 //
-// A read returns whole events, as many as are queued and fit, and 0 when none is (it never blocks: the reader polls
-// from a thread of its own). An event is eight bytes (uapi/cosmo/input.h):
+// A read returns whole events, as many as are queued and fit, and 0 when none is: it never blocks. A reader that has
+// nothing else to do waits with poll, which says that the device is readable while an event is queued. An event is eight
+// bytes:
 //
 //   kind 1, a key:      byte 1 the key's USB HID usage (page 7: 0x04 'a' ... 0xe7 right GUI), byte 2 1 down, 0 up
 //   kind 2, a pointer:  byte 1 the buttons held (bit 0 left, 1 right, 2 middle), byte 3 the wheel (i8),
 //                       bytes 4-5 and 6-7 the motion (i16, little-endian; x right, y down). The wheel is positive
 //                       away from the person
+//   kind 4, a pointer that tells a place, as virtual machines offer one: as kind 2, with bytes 4-5 and 6-7 the place
+//                       (u16, little-endian), from 0 at the screen's left and top edge to 65535 at its right and bottom
+//   kind 3, the screen: /dev/display's shape is another one, or its screen is new and black (display.cee)
 //
 // The queue holds QUEUE events; one that finds it full is dropped and counted. Interrupt context puts, thread context
 // takes, under one IRQ-safe lock. One opener at a time (EBUSY); the root of PRIV_SYS_ADMIN only, as /dev/blkctl.
 
-@header("kernel/cred.h", "kernel/errno.h", "kernel/spinlock.h", "kernel/string.h", "kernel/vfs.h")
+@header("kernel/cred.h", "kernel/errno.h", "kernel/spinlock.h", "kernel/string.h", "kernel/vfs.h",
+    "kernel/wait.h")
 extern "C" {
     struct credentials;
     struct vnode;
+    struct waitqueue;
     struct file {
         priv: *mut void;
     }
@@ -29,7 +35,13 @@ extern "C" {
         release: extern "C" fn(*mut vnode, *mut file);
         read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
         write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
+        ready: extern "C" fn(*mut vnode, *mut file) -> u32;
+        poll_wq: extern "C" fn(*mut vnode, *mut file, u32) -> *mut waitqueue;
+        set_nonblock: extern "C" fn(*mut vnode, *mut file, i32) -> i32;
     }
+    fn file_set_nonblock(f: *mut file, on: i32) -> i32;
+    fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
+    fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
     fn cred_current() -> *credentials;
     fn cred_has(c: *credentials, priv: u32) -> bool;
     fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
@@ -41,10 +53,18 @@ extern "C" {
     const PRIV_SYS_ADMIN: u32 = 2;
 }
 
+@header("uapi/cosmo/syscall.h")
+extern "C" {
+    @cvalue("COSMO_IO_READABLE")
+    const COSMO_IO_READABLE: u32 = 1;
+}
+
 const EVENT: usize = 8;
 const QUEUE: usize = 512;
 const KIND_KEY: u8 = 1;
 const KIND_POINTER: u8 = 2;
+const KIND_SCREEN: u8 = 3;
+const KIND_PLACE: u8 = 4;
 /// rw-------
 const MODE: u32 = 0x180;
 
@@ -64,7 +84,16 @@ static mut OPS: chrdev_ops = chrdev_ops {
     release: release,
     read_file: readFile,
     write_file: writeFile,
+    ready: ready,
+    poll_wq: pollQueue,
+    set_nonblock: setNonblock,
 };
+
+/// Whoever waits for an event.
+static mut QUEUED: waitqueue = waitqueue {};
+
+/// Safety: QUEUED lives as long as the kernel.
+unsafe fn queued() -> *mut waitqueue => borrow mut QUEUED as *mut waitqueue;
 
 /// Queue one event when a program holds the device: whether it did.
 /// Safety: any context; takes the IRQ-safe lock.
@@ -87,11 +116,21 @@ unsafe fn put(e: [u8; 8]) -> bool {
     return true;
 }
 
+/// One event, and whoever waits for it.
+/// Safety: as put.
+unsafe fn tell(e: [u8; 8]) -> bool {
+    if (!put(e)) {
+        return false;
+    }
+    let _ = waitqueue_wake_all(queued());
+    return true;
+}
+
 /// A key went down or up (its HID usage): true when /dev/input took it, false when the console should have it.
 /// Safety: any context.
 @export("input_key")
 unsafe fn inputKey(usage: u8, down: bool) -> bool {
-    return put([KIND_KEY, usage, if (down) 1 else 0, 0, 0, 0, 0, 0]);
+    return tell([KIND_KEY, usage, if (down) 1 else 0, 0, 0, 0, 0, 0]);
 }
 
 /// The pointer moved, or its buttons or wheel changed: true when /dev/input took it (else nobody wants it).
@@ -109,11 +148,26 @@ unsafe fn inputPointer(buttons: u8, dx: i16, dy: i16, wheel: i8) -> bool {
         MOVED[4] += if (buttons != 0) 1 else 0;
         spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
     }
-    return put([
+    return tell([
         KIND_POINTER, buttons, 0, truncate<u8>(wheel), truncate<u8>(x), truncate<u8>(
             x >> 8,
         ), truncate<u8>(y), truncate<u8>(y >> 8),
     ]);
+}
+
+/// The pointer is at a place, `x` and `y` of the whole way across the screen: as inputPointer.
+/// Safety: any context.
+@export("input_pointer_at")
+unsafe fn pointerAt(buttons: u8, x: u16, y: u16, wheel: i8) -> bool => tell([
+    KIND_PLACE, buttons, 0, truncate<u8>(wheel), truncate<u8>(x), truncate<u8>(x >> 8), truncate<u8>(y),
+    truncate<u8>(y >> 8),
+]);
+
+/// The screen that a program draws on is another one (display.cee).
+/// Safety: any context.
+@export("input_screen_changed")
+unsafe fn screenChanged() {
+    let _ = tell([KIND_SCREEN, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 /// Whether a program has /dev/input open, and so the keys: a glance, for the console's key repeat.
@@ -250,6 +304,34 @@ unsafe fn readFile(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: 
     return truncate<i64>(n * EVENT);
 }
 
+/// Readable while an event is queued.
+/// Safety: the ops table's.
+@export("input_ready")
+unsafe fn ready(vn: *mut vnode, f: *mut file) -> u32 {
+    let _ = vn;
+    let _ = f;
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    let any = COUNT > 0;
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    return if (any) COSMO_IO_READABLE else 0;
+}
+
+/// Safety: the ops table's.
+@export("input_poll_queue")
+unsafe fn pollQueue(vn: *mut vnode, f: *mut file, events: u32) -> *mut waitqueue {
+    let _ = vn;
+    let _ = f;
+    let _ = events;
+    return queued();
+}
+
+/// Safety: `f` is open.
+@export("input_set_nonblock")
+unsafe fn setNonblock(vn: *mut vnode, f: *mut file, on: i32) -> i32 {
+    let _ = vn;
+    return file_set_nonblock(f, on);
+}
+
 /// Nothing is written to the keyboard.
 /// Safety: as read.
 @export("input_write_file")
@@ -266,6 +348,7 @@ unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usi
 /// Safety: called once the ramfs root exists.
 @export("input_dev_init")
 unsafe fn devInit() {
+    waitqueue_init(queued(), "input\0".ptr as *CChar);
     let rc = ramfs_mkchr(
         "/dev/input\0".ptr as *CChar, MODE, borrow mut OPS as *mut chrdev_ops as *chrdev_ops, 0 as *mut void,
         borrow mut NODE as *mut *mut vnode,

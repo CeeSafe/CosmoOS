@@ -576,6 +576,6 @@ bool fbcon_take_damage(const struct fbcon_surface *s, uint32_t *y0, uint32_t *y1
 
 /* Module ABI exports (docs/kernel/module/api.md): the display drivers'. */
 #include <kernel/module.h>
-EXPORT_SYMBOL(fbcon_attach);
-EXPORT_SYMBOL(fbcon_detach);
-EXPORT_SYMBOL(fbcon_take_damage);
+EXPORT_SYMBOL(display_attach);
+EXPORT_SYMBOL(display_detach);
+EXPORT_SYMBOL(display_take_damage);

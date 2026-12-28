@@ -415,9 +415,14 @@ else in the descriptor only counts towards where those are and how long the
 longest report is. It is untrusted input: a descriptor that does not walk to
 its end, nests more than four deep, or has a report of more than 256 bytes or
 more than sixteen of them is refused whole. A boot mouse whose descriptor is
-of no use is asked for the boot protocol instead; any other is not driven. Nor
-is a pointer whose X is a place rather than a distance: a tablet's or a touch
-screen's report means nothing to anyone who takes it for a mouse's.
+of no use is asked for the boot protocol instead; any other is not driven.
+
+**A place rather than a distance.** A virtual machine offers a tablet, whose X
+and Y are places, so that its pointer is where the host's is. Such a pointer is
+driven when its descriptor says how far each goes (the logical least and most);
+`/dev/input` is told the place as a part of the whole way, 0 to 65535, so a
+program needs to know nothing of the device. Touch screens and drawing tablets
+have a usage page of their own (digitizers) and are not driven.
 
 **Who hears.** A report goes first to `/dev/input`
 (`kernel-services/input/input.cee`), which takes it while a program holds the

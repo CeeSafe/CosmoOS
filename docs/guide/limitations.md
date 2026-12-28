@@ -14,7 +14,8 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   SATA disks are not seen ([Tested platforms](platforms.md)). Out of scope for 1.0
   ([roadmap](../roadmap-1.0.md)): GPU and display beyond a text console (on
   the firmware's framebuffer, or a virtio-gpu adapter at the display's
-  own size: no 3D, cursor or display interface for programs), CPU and memory
+  own size: no 3D; one program at a time can have the screen, and no
+  desktop comes with the system), CPU and memory
   hotplug (PCIe disks can be added and removed since v1.0.11), NUMA, more than 64 CPUs, huge pages, live migration,
   RAID-Z, eBPF, and the Intel VMX backend on hardware.
 - **Randomness from the weakest source last.** The pool seeds from the
