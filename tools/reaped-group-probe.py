@@ -54,7 +54,7 @@ def main() -> int:
         if boot.exists():
             shutil.copy(boot, work)
         said = boot.read_text(errors="replace") if boot.exists() else ""
-        r = re.search(r"^SELFTEST: process-reaped \.\.\. (ok|FAIL.*)", said, re.M)
+        r = re.search(r"^SELFTEST: process-reaped +\.\.\. (ok|FAIL.*)", said, re.M)
         ok = r is not None and ("found[0] != p" in r.group(1) if a.old else r.group(1).startswith("ok"))
         print(f"PROBE: {'PASS' if ok else 'FAIL'} arch={a.arch} mode={mode}: {r.group(1)[:160] if r else 'no verdict'} ({work})")
         return 0 if ok else 1
