@@ -174,7 +174,7 @@ def check(args, results):
                 break
         out = b.run("sh -c 'cat ~/.config/cosmo/desktop.conf; ls -la ~/.config /root'")
         need(out, r"^look=dark$", "the colours that were chosen, in the person's file")
-        s.until(lambda s: s.at(4, 4) != light, "a dark menu bar")
+        dark = s.until(lambda s: s.at(4, 4) != light and s.at(4, 4), "a dark menu bar")
         results.append("c. Super+Space, a name and Enter opened Settings; Dark was kept in ~/.config/cosmo/desktop.conf, and is seen")
 
         # d. Files.
@@ -248,7 +248,7 @@ def check(args, results):
         need(b.run(login + "; cat /tmp/login.log"), r"^after-it$", "a login shell without the desktop")
         b.run("sh -c 'echo start=yes >> ~/.config/cosmo/desktop.conf'")
         b.run(login + " &")
-        s.until(lambda s: len(s.dock()) >= 4, "the desktop with a login shell", 60.0)
+        s.until(lambda s: s.at(4, 4) == dark and s.at(4, h // 2) != dark, "the desktop with a login shell", 60.0)
         if "after-it" in b.run("cat /tmp/login.log | grep -v cat"):
             raise Fail("the login shell did not wait for the desktop")
         s.keys("meta_l", "shift", "q")
