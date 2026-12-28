@@ -128,6 +128,9 @@ fn accentOf(c: u32) -> usize? {
     return null;
 }
 
+/// A key's character where no letter is waited for, as with Control held: an accent alone, or what it is.
+public fn unaccented(c: u32) -> u32 => if (accentOf(c) is Some(i)) ALONE[i] else c;
+
 /// Puts an accent on the letter typed after it.
 public struct Accents {
     waiting: u32;
@@ -399,6 +402,7 @@ const TYPES: StringView = """
     assert(a.typed('U', false) == 'Ü' as u32 && a.typed(0x300, false) == 0 && a.typed(0x300, false) == '`');
     assert(a.typed(0x300, false) == 0 && a.typed(0x301, false) == 0 && a.typed('A', false) == 'Á' as u32); // the last one counts
     assert(a.typed(0x301, false) == 0 && a.typed('q', false) == 'q' && a.typed('a', false) == 'a');
+    assert(unaccented(0x302) == '^' && unaccented('c') == 'c');
     for (i in 0..BARE.length) {
         var n: usize = 0;
         for (_ in WITH[i].chars()) {

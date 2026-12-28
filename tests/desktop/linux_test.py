@@ -6,6 +6,7 @@
 LXWIN is tests/linux/lxwin.c built. In CosmoOS tests/boot/desktop_test.py starts it from the launcher.
 """
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -48,6 +49,11 @@ def check_launcher(d):
     d.key(SUPER, SPACE)
     d.type("newc\n")
     wait(lambda: (d.dir / "ran").exists(), "the new program")
+    # The person's own file of a name counts, not the machine's: here Settings', whose name nothing else has.
+    (own / "settings.desktop").write_text(f"[Desktop Entry]\nName=Settings\nExec=touch {d.dir}/mine\n")
+    d.key(SUPER, SPACE)
+    d.type("setti\n")
+    wait(lambda: (d.dir / "mine").exists(), "the person's own Settings")
 
 
 def check_menu(d):
@@ -57,6 +63,7 @@ def check_menu(d):
         "one": "[Desktop Entry]\nType=Application\nName=One's\nName[de]=Eins\nExec=lxwin --new %U\n[Desktop Action x]\nExec=no\nName=No\n",
         "two": "[Desktop Entry]\nName=Two\nExec=two\nStartupWMClass=Zwei\n",
         "top": "[Desktop Entry]\nName=Top\nExec=top\nTerminal=true\n",
+        "odd": "[Desktop Entry]\nName=Odd\nExec=sh -c \"it's $HOME; id\" %f\n",
         "hid": "[Desktop Entry]\nName=Hid\nExec=hid\nNoDisplay=true\n",
     }
     (root / "usr/share/applications").mkdir(parents=True)
@@ -72,12 +79,15 @@ def check_menu(d):
         assert p.returncode == 0, p.stderr
         return p.stdout, sorted(f.name for f in menu.iterdir())
 
-    same(offered(), (f"2 programs of {root} are in the launcher.\n", ["linux-one.desktop", "linux-two.desktop", "mine.desktop"]), "at first")
+    same(offered(), (f"3 programs of {root} are in the launcher.\n", ["linux-odd.desktop", "linux-one.desktop", "linux-two.desktop", "mine.desktop"]), "at first")
     same((menu / "linux-one.desktop").read_text(), "[Desktop Entry]\nType=Application\nName=One's\n"
          f"Exec=linux-run {root} lxwin --new\nStartupWMClass=one\nX-Linux-Root={root}\n", "one of them")
+    # What a shell would read reaches one in the folder, not the launcher's.
+    line = next(x for x in (menu / "linux-odd.desktop").read_text().split("\n") if x.startswith("Exec="))
+    same(shlex.split(line[5:]), ["linux-run", str(root), "/bin/sh", "-c", "exec sh -c \"it's $HOME; id\""], "the odd one")
     same("StartupWMClass=Zwei" in (menu / "linux-two.desktop").read_text(), True, "its own name")
     (root / "usr/share/applications/two.desktop").unlink()
-    same(offered()[1], ["linux-one.desktop", "mine.desktop"], "after one has gone")
+    same(offered()[1], ["linux-odd.desktop", "linux-one.desktop", "mine.desktop"], "after one has gone")
     for wrong in (["/"], ["/no/such/folder"], [], ["--menu"], ["--other", str(root)]):
         assert subprocess.run(["sh", str(RUN), *wrong], capture_output=True).returncode != 0, wrong
 

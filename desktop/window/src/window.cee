@@ -727,7 +727,9 @@ impl Window {
         let plain = this.keys.plain(key);
         if (this.raw) {
             var meant = this.keys.typed(key, this.held & (0xffffffff ^ (ALT | CONTROL)));
-            if (modifierOf(key) == 0 && (this.held & CONTROL) == 0) {
+            if ((this.held & CONTROL) != 0) {
+                meant = unaccented(meant);
+            } else if (modifierOf(key) == 0) {
                 meant = this.accents.typed(meant, again);
             }
             this.strokes.push(Stroke { number: key, character: meant, plain: plain, held: this.held });

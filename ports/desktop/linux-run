@@ -64,6 +64,11 @@ if [ $what = menu ]; then
             /^Exec=/ { run = substr($0, 6); gsub(/ *%[a-zA-Z]/, "", run) }
             END {
                 if (no || name == "" || run == "") exit 1
+                # The launcher gives the line to a shell here. What such a one would read in it is for one in the folder.
+                if (run ~ /[^A-Za-z0-9 _.,:=@+\/-]/) {
+                    gsub(/\047/, "\047\\\047\047", run)
+                    run = "/bin/sh -c \047exec " run "\047"
+                }
                 printf "[Desktop Entry]\nType=Application\n%s\nExec=linux-run %s %s\nStartupWMClass=%s\nX-Linux-Root=%s\n", name, root, run, id, root
             }' "$f" > "$menu/linux-$id.new" && mv "$menu/linux-$id.new" "$menu/linux-$id" && n=$((n + 1))
         rm -f "$menu/linux-$id.new"

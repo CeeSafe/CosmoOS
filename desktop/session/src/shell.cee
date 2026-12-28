@@ -137,8 +137,9 @@ struct ShellState {
             this.appsAt[i] = at;
         }
         if (other) {
-            this.apps = findApps(places[0].view());
-            addApps(places[1].view(), mut this.apps);
+            this.apps.clear();
+            addApps(places[0].view(), places[1].view(), mut this.apps);
+            addApps(places[1].view(), "", mut this.apps);
             this.findStrays();
         }
     }

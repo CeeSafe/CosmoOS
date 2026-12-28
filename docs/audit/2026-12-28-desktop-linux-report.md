@@ -14,7 +14,8 @@ After:
 - `linux-run FOLDER COMMAND` runs a command of a Linux distribution whose files are in a folder. It mounts the
   machine's `/dev`, `/proc`, `/sys` and `/tmp` there once, and gives the command a small environment that has the
   toolkits take Wayland. `--menu` offers the folder's programs in the launcher, and `--end` takes the mounts away.
-- The launcher reads `~/.local/share/applications` beside `/usr/share/applications`, and again when either has changed.
+- The launcher reads `~/.local/share/applications` beside `/usr/share/applications`, and again when either has changed. A
+  file of one's own stands for the machine's of the same name.
 - ´, `, ^ and ¨ wait for the letter that they go on, in CosmoOS's programs too.
 - A switch in Settings starts the desktop with a login at the console.
 
@@ -23,7 +24,8 @@ After:
 ## How it is done
 
 `linux-run` is a shell script of the desktop's package; BusyBox gains its `chroot`. It is no container: what runs there
-is root and sees the machine's devices and processes. `/etc/profile` starts the desktop where the terminal is
+is root and sees the machine's devices and processes. What a program's file has in its `Exec` for a shell to read is given
+to one in the folder, not to the one that the launcher starts programs with. `/etc/profile` starts the desktop where the terminal is
 `/dev/console` and `desktop.conf` says `start=yes`, before the welcome, and the shell goes on after it.
 
 ## Tests

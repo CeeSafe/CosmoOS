@@ -1,17 +1,10 @@
 // apps.cee - The programs that the dock and the launcher offer: the .desktop files of /usr/share/applications, and the
-// person's own in ~/.local/share/applications, as other desktops keep them, with three keys of our own: X-Cosmo-Symbol, a picture's name, X-Cosmo-Colors, its two colours, and
-// X-Cosmo-Dock, whether the dock always has it.
+// person's own in ~/.local/share/applications, as other desktops keep them, with three keys of our own: X-Cosmo-Symbol, a
+// picture's name, X-Cosmo-Colors, its two colours, and X-Cosmo-Dock, whether the dock always has it.
 
 import cosmo_look;
 
 const APPLICATIONS: StringView = "/usr/share/applications";
-
-/// Reads them, in the order of their names in the directory, those for the dock first.
-fn findApps(directory: StringView) -> Vector<App> {
-    var apps = Vector<App>.create();
-    addApps(directory, mut apps);
-    return apps;
-}
 
 /// Where a person's own are.
 fn ownApplications() -> String {
@@ -26,13 +19,17 @@ fn ownApplications() -> String {
     return path;
 }
 
-/// Those of one more directory, after the ones that are there.
-fn addApps(directory: StringView, apps: borrow mut Vector<App>) {
+/// Those of one more directory, in the order of their names there, those for the dock first. A file that `before`, a
+/// directory that counts more, has too is left out: the person's own stands for the machine's, and may hide it.
+fn addApps(directory: StringView, before: StringView, apps: borrow mut Vector<App>) {
     var names = Vector<String>.create();
     if (Directory.list(directory) is Ok(entries)) {
         for (e in entries.view()) {
             let name = e.view();
-            if (name.endsWith(".desktop")) {
+            var other = String.from(before);
+            other.append("/");
+            other.append(name);
+            if (name.endsWith(".desktop") && (before.length == 0 || !(File.modified(other.view()) is Ok(_)))) {
                 names.push(String.from(name));
             }
         }
