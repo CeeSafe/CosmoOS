@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove that a guest's bad MSR value stopped the host (backlog VIRT-16).
+"""Prove that a guest's bad MSR value stopped the host (backlog VIRT-16; --star: VIRT-21).
 
 The VMX backend loads the guest's SYSCALL MSRs, KERNEL_GS_BASE and TSC_AUX into the CPU before each entry. A value the
 CPU refuses was a #GP in the kernel. QEMU's nested virtualization is AMD's, whose VMLOAD refuses nothing, so this probe
@@ -10,7 +10,7 @@ Both modes build a throwaway worktree of --tree and boot it once. The fixed mode
 self-test fails. --old reverses the fix commit's change to the kernel (the test stays), and passes when the kernel
 panics with a #GP before hv-guest-msr ends.
 
-    tools/guest-msr-probe.py [--old] [--tree HEAD] [--dir 'D:\\CosmoOS\\hyperv'] [--name CosmoOS-C1] [--cpus 2]
+    tools/guest-msr-probe.py [--star] [--old] [--tree HEAD] [--dir 'D:\\CosmoOS\\hyperv'] [--name CosmoOS-C1] [--cpus 2]
 
 Logs stay under out/guest-msr-probe/<mode>. Exit 0: proven; 1: not.
 """
@@ -28,19 +28,23 @@ ROOT = fixprobe.ROOT
 SUBJECT = "hv: MSR and XCR0 values the CPU refuses are the guest's #GP"
 SOURCES = ["kernel-services/virtualization/msr.cee", "kernel/arch/x86_64/vmx.c", "kernel/arch/x86_64/svm.c",
            "kernel/include/arch/hv_backend.h"]
+STAR_SUBJECT = "hv: a STAR that an Intel CPU refuses is the guest's #GP too"
+STAR_SOURCES = ["kernel-services/virtualization/msr.cee", "kernel/arch/x86_64/vmx.c"]
 PANIC = "KERNEL PANIC: unhandled exception 13 (#GP general protection)"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--old", action="store_true")
+    parser.add_argument("--star", action="store_true", help="VIRT-21's fix, not VIRT-16's")
     parser.add_argument("--tree", default="HEAD", help="commit with the proof and fix")
     parser.add_argument("--dir", default="C:\\cosmoos-hyperv", help="hyperv-vmx-run.sh's --dir")
     parser.add_argument("--name", default="CosmoOS-VMX", help="hyperv-vmx-run.sh's --name")
     parser.add_argument("--cpus", default="2")
     args = parser.parse_args()
 
-    mode = "old" if args.old else "fixed"
+    subject, sources = (STAR_SUBJECT, STAR_SOURCES) if args.star else (SUBJECT, SOURCES)
+    mode = ("star-" if args.star else "") + ("old" if args.old else "fixed")
     work = ROOT / "out" / "guest-msr-probe" / mode
     work.mkdir(parents=True, exist_ok=True)
     if any(work.iterdir()):
@@ -50,10 +54,10 @@ def main():
     subprocess.run(["git", "-C", str(ROOT), "worktree", "add", "--detach", str(tree), args.tree], check=True)
     try:
         if args.old:
-            sha = fixprobe.fix_commit(args.tree, SUBJECT)
-            patch = subprocess.check_output(["git", "-C", str(ROOT), "show", "--format=", sha, "--"] + SOURCES)
+            sha = fixprobe.fix_commit(args.tree, subject)
+            patch = subprocess.check_output(["git", "-C", str(ROOT), "show", "--format=", sha, "--"] + sources)
             if not patch.strip():
-                raise RuntimeError(f"fix commit {sha} changes none of {SOURCES}")
+                raise RuntimeError(f"fix commit {sha} changes none of {sources}")
             subprocess.run(["git", "-C", str(tree), "apply", "-R", "--index"], input=patch, check=True)
         result = work / "run.result"
         with result.open("w") as output:
@@ -71,7 +75,8 @@ def main():
         if args.old:
             proof = rc != 0 and before and PANIC in log and not passed and not failed
         else:
-            proof = rc == 0 and passed and not failed and "SELFTEST: PASS" in log and "KERNEL PANIC" not in log
+            proof = (rc == 0 and passed and not failed and "SELFTEST: PASS" in log and "KERNEL PANIC" not in log
+                     and "skipped: no backend" not in log)
         print(f"PROBE: {'PASS' if proof else 'FAIL'} arch=x86_64 mode={mode} ({work})")
         if not proof:
             print(f"  hyperv-vmx-run exit={rc}; logs={result},{serial}")
