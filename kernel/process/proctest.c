@@ -362,14 +362,10 @@ bool selftest_signal_fault(const char **reason)
     return run_signal_probe("signal-fault", reason);
 }
 
-/*
- * A pid whose status has been collected must not be findable, even
- * while the object behind it is still alive -- which is the state
- * between the reap and the last reference going. From user mode that
- * window is a race (CI lost it once on `kill(pid, 0)` after `waitpid`,
- * and 200 tries in a row never lost it on the development machine); the
- * kernel can simply hold the reference and look.
- */
+/* A pid whose status has been collected must not be findable, even while the object behind it is still alive -- which is
+ * the state between the reap and the last reference going. From user mode that window is a race (CI lost it once on
+ * `kill(pid, 0)` after `waitpid`, and 200 tries in a row never lost it on the development machine); the kernel can
+ * simply hold the reference and look. */
 bool selftest_process_reaped(const char **reason)
 {
     const void *image;
