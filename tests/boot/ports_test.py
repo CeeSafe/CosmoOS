@@ -110,7 +110,7 @@ install_test.TARGET_MIB = 512   # every port installed, and what steps m and e u
 # one of them, fails the test (z). The base system's are reported, not judged.
 PORT_PROGRAMS = {"nano", "curl", "git", "git-remote-https", "git-remote-http", "ssh", "scp", "sftp", "ssh-keygen",
                  "sshd", "sshd-session", "sshd-auth", "ceesshd", "sqlite3", "valkey-server", "valkey-cli",
-                 "valkey-benchmark", "tmux", "tmux: server", "tmux: client", "openssl", "python3", "make",
+                 "valkey-benchmark", "tmux", "tmux: server", "tmux: client", "openssl", "python3", "perl", "make",
                  "ceesafec", "ceesafec2", "work", "work-static", "work2"}
 
 
@@ -417,6 +417,25 @@ def stage_python(b, results, www, server, untrusted):
     need(out, r"^42$", "python3 -c")
     results.append(f"y. pkg install python ({count} files; {ver}): files, SQLite, programs, threads, processes, 50 asyncio "
                    "clients, HTTPS; a certificate from another CA refused")
+
+
+def stage_perl(b, results, www, server):
+    """l: the interpreter and its library, tests/perlport/check.pl."""
+    shutil.copy(os.path.join(ROOT, "tests", "perlport", "check.pl"), www)
+    out = b.status("pkg install perl", "inst")
+    need(out, r"^inst=0$", "pkg install perl")
+    count = need(out, r"^pkg: installing perl-5\.40\.2 \((\d+) files?\)$", "perl installed").group(1)
+    out = b.status(f"curl -fsS https://10.0.2.2:{server.port}/check.pl -o /tmp/check.pl && perl /tmp/check.pl", "pl")
+    need(out, r"^pl=0$", "check.pl")
+    need(out, r"^perl: 5\.40\.2$", "its version")
+    for part in ("text", "files", "processes", "network"):
+        need(out, rf"^{part} ok$", f"check.pl: {part}")
+    out = b.status("cd /tmp && printf 'use Test::More tests => 2; ok(1); is(6 * 7, 42);\\n' > two.t && prove --nocolor two.t && "
+                   "perl -MConfig -e 'print qq($Config{cc} $Config{ar}\\n)'", "prove")
+    need(out, r"^prove=0$", "prove")
+    need(out, r"^All tests successful\.$", "prove's word")
+    need(out, r"^cc ar$", "the compiler perl names")
+    results.append(f"l. pkg install perl ({count} files): text, files, processes, a server and 20 clients; prove")
 
 
 def stage_tmux(work, b, results, port):
@@ -1004,6 +1023,7 @@ def stage_ports(args, results, inst):
         stage_valkey(b, results)
         stage_openssl(b, results, server)
         stage_python(b, results, www, server, untrusted)
+        stage_perl(b, results, www, server)
         stage_make(args, b, results, www, server)
         stage_ceesafec(args, b, results, www, server)
         stage_build(args, b, results, www, server)

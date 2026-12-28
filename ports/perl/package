@@ -1,0 +1,36 @@
+# perl: the package (ports/perl/README.md; docs/pkg/design.md, "Cross-built ports").
+# Paths are in the staged install perl.mk makes, and are installed at the same path.
+name: perl
+version: 5.40.2
+summary: the Perl programming language and its standard library
+file: usr/bin/perl 0755
+file: usr/bin/corelist 0755
+file: usr/bin/cpan 0755
+file: usr/bin/enc2xs 0755
+file: usr/bin/encguess 0755
+file: usr/bin/h2ph 0755
+file: usr/bin/h2xs 0755
+file: usr/bin/instmodsh 0755
+file: usr/bin/json_pp 0755
+file: usr/bin/libnetcfg 0755
+file: usr/bin/perlbug 0755
+file: usr/bin/perldoc 0755
+file: usr/bin/perlivp 0755
+file: usr/bin/perlthanks 0755
+file: usr/bin/piconv 0755
+file: usr/bin/pl2pm 0755
+file: usr/bin/pod2html 0755
+file: usr/bin/pod2man 0755
+file: usr/bin/pod2text 0755
+file: usr/bin/pod2usage 0755
+file: usr/bin/podchecker 0755
+file: usr/bin/prove 0755
+file: usr/bin/ptar 0755
+file: usr/bin/ptardiff 0755
+file: usr/bin/ptargrep 0755
+file: usr/bin/shasum 0755
+file: usr/bin/splain 0755
+file: usr/bin/streamzip 0755
+file: usr/bin/xsubpp 0755
+file: usr/bin/zipdetails 0755
+file: usr/lib/perl5/ 0644
