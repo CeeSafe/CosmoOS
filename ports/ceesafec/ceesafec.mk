@@ -8,8 +8,8 @@
 # The version that builds CosmoOS (scripts/cee-gen.py's CEESAFEC_VERSION; ci's is a
 # binary, of another digest): they move together, and test-ports compares
 # what the two make of the kernel's own sources.
-CSC_VERSION := 0.95.69
-CSC_SHA256  := 627d1c175bb80d919f18f92edf8417599150eaedf422717867ef4f720f180596
+CSC_VERSION := 0.95.132
+CSC_SHA256  := 915ee1af4033103c1ea3696da86d109d75d252da1feb1ad2cfe56604b917e8a3
 CSC_FILE    := ceesafec-$(CSC_VERSION)-seed.tar.gz
 CSC_URL     := https://github.com/CeeSafe/CeeSafe/releases/download/v$(CSC_VERSION)/$(CSC_FILE)
 CSC_TAR     := $(PORTS_CACHE)/$(CSC_FILE)
