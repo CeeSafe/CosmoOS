@@ -65,10 +65,6 @@ static inline unsigned bio_segments(const struct bio *bio) { return bio->nr_vecs
 void bio_segment(const struct bio *bio, unsigned i, struct bio_vec *out);
 
 #define BLK_TIMEOUT_NS (30ull * 1000000000ull)   /* default request timeout */
-/* How often the timeout thread walks the in-flight lists. Also the
- * resolution of the scan-count age it keeps beside the timestamp one,
- * which is what stays live when a counter is not common across CPUs. */
-#define BLK_TIMEOUT_SCAN_NS (500ull * 1000000ull)
 
 struct blkdev_ops {
     /* Take ownership of the bio until bio_complete(). Returns 0 or a
@@ -132,7 +128,8 @@ struct blkdev {
     uint32_t submitting;             /* blk_submit calls inside ops->submit right now */
     struct list_node pending;        /* bios the driver refused with -EAGAIN, resubmitted in order */
     struct list_node inflight;       /* bios the driver holds, oldest first */
-    spinlock_t qlock;                /* the pending and in-flight lists */
+    void *drains;                    /* the drains of `pending` at work now, one for each thread or interrupt in one */
+    spinlock_t qlock;                /* the pending and in-flight lists, and `drains` */
     uint64_t requeued;               /* bios that waited in `pending` */
     uint64_t redrained;              /* refusals retried at once because the driver held nothing that could wake the queue */
     uint64_t deferred;               /* bios parked because the device was recovering from a timeout */

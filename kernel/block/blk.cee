@@ -2,7 +2,7 @@
 // CeeSafe: roadmap 2.0 SA7. The registry of block devices, the checks every bio passes, the pending queue of bios a
 // driver refused for the moment, the in-flight list and the thread that times its requests out, resets,
 // unregistration's barrier, BIO_PREFLUSH and BIO_FUA as sequences of flushes, the synchronous helpers and the lookups.
-// tests/host/test_blk.c holds it to the digest of the C it replaced.
+// tests/host/test_blk.c holds it to a digest: the C's, until the drain stopped nesting in itself (2026-12-28).
 //
 // struct blkdev and struct bio stay C (blk.h): every driver fills them. The fields this file changes atomically
 // (`gone`, `recovering`, `submitting`, the completion counters) are reached as atomics through their addresses. The
@@ -61,6 +61,7 @@ extern "C" {
         submitting: u32;
         pending: list_node;
         inflight: list_node;
+        drains: *mut void;
         qlock: spinlock_t;
         requeued: u64;
         redrained: u64;
@@ -91,6 +92,10 @@ extern "C" {
     struct blk_test_driver_hooks {
         driver: *CChar;
     }
+    struct percpu {
+        current: *mut thread;
+        irq_depth: u32;
+    }
 
     @constant
     fn COSMO_CONFIG_DEBUG() -> bool;
@@ -102,6 +107,7 @@ extern "C" {
     fn clock_now_ns() -> u64;
     fn clock_delta_ns(now: u64, stamp: u64) -> u64;
     fn raw_cpu_id() -> u32;
+    fn raw_this_cpu() -> *mut percpu;
     fn arch_cpu_relax();
     fn sched_yield();
     fn dma_mappable(dev: *mut device, va: *void, len: usize) -> bool;
@@ -136,6 +142,8 @@ const BIO_FUA: u32 = 2;
 /// The layer's own bio flag: the timeout thread has reported the bio.
 const BIO_TIMED_OUT: u32 = 0x40000000;
 const BLK_TIMEOUT_NS: u64 = 30000000000;
+/// How often the timeout thread walks the in-flight lists. Also the resolution of the scan-count age it keeps beside the
+/// timestamp one, which is what stays live when a counter is not common across CPUs.
 const BLK_TIMEOUT_SCAN_NS: u64 = 500000000;
 const BLKDEV_NAME_MAX: usize = 16;
 const PAGE_SIZE: usize = 4096;
@@ -331,6 +339,7 @@ unsafe fn registerLocked(bd: *mut blkdev) {
     }
     List.init(pendingOf(bd));
     List.init(inflightOf(bd));
+    d.drains = 0 as *mut void;
     spinlock_init(borrow mut Ptr.toBorrowMut(bd).qlock as *mut spinlock_t, "blk-pending\0".ptr as *CChar);
     List.pushBack(blkdevs(), linkOf(bd));
     COUNT += 1;
@@ -811,7 +820,7 @@ unsafe fn unregister(bd: *mut blkdev) {
         if (node.isNull()) {
             break;
         }
-        bioComplete(bioOfLink(node), -ENODEV);
+        completeOne(bioOfLink(node), -ENODEV);
     }
     announceRemoved(bd);
     if (DEBUG) {
@@ -874,18 +883,95 @@ unsafe fn submit(b: *mut bio) -> i32 {
 /// completion is still due and, the bio queued before the check, it is what the completion finds. Found by the USB
 /// storage driver, which refuses every bio while one exchange is in flight.
 ///
-/// A completion may be the one to resubmit, on any CPU, while a thread removes the device or resets it. So each round is
-/// inside `enter` and `leave`: what this took off the queue is in the driver or back on the queue before the remover
+/// A completion may be the one to resubmit, on any CPU, while a thread removes the device or resets it. So a drain is
+/// inside `enter` and `leave`: what it took off the queue is in the driver or back on the queue before the remover
 /// goes on, and after that nothing here reaches the driver. What still waits is blk_unregister's to complete.
+///
+/// A drain goes round, and never nests in itself. A driver may complete a bio inside its submit (a flush, by a disk with
+/// no write cache), and that completion drains too: one bio inside another, it would take a piece of the stack for
+/// every bio that waits, and nothing bounds those. So a drain is on the device's `drains` while it works, and one
+/// that starts inside it, in the same thread or the same interrupt, only tells it to look again. A drain elsewhere
+/// (another CPU's, or an interrupt's over this one) works beside it: the queue never waits for a thread to run again.
 /// Safety: the caller holds a reference to `bd`, or a bio of it.
 unsafe fn drainPending(bd: *mut blkdev) {
-    while (enter(bd)) {
-        let more = drainOne(bd);
-        leave(bd);
-        if (!more) {
-            return;
+    if (!enter(bd)) {
+        return;
+    }
+    var mine = Drain { next: 0 as *mut Drain, thread: 0 as *mut thread, interrupt: false, again: false };
+    let me = borrow mut mine as *mut Drain;
+    if (drainBegin(bd, me)) {
+        while (true) {
+            // An unregister waits for this drain, and fails what is left.
+            let more = gone(bd).loadWith(LoadOrdering.SequentiallyConsistent) == 0 && drainOne(bd);
+            if (!more && drainEnd(bd, me)) {
+                break;
+            }
         }
     }
+    leave(bd);
+}
+
+/// A drain at work, on its own stack and on its device's `drains`: whose it is, and whether a completion inside it
+/// found that it was.
+struct Drain {
+    next: *mut Drain;
+    thread: *mut thread;
+    interrupt: bool;
+    again: bool;
+}
+
+/// Puts `me` on the device's drains. False when there is nothing for it to do: this thread, or this interrupt, is in a
+/// drain of the device already, which is told to go round again; or nothing waits.
+/// Safety: inside `enter` and `leave`; `me` lives until drainEnd has answered true.
+unsafe fn drainBegin(bd: *mut blkdev, me: *mut Drain) -> bool {
+    let s = qlock(bd); // interrupts are off: this CPU stays this thread's
+    let cpu = Ptr.toBorrow(raw_this_cpu() as *percpu);
+    let d = Ptr.toBorrowMut(bd);
+    let m = Ptr.toBorrowMut(me);
+    m.thread = cpu.current;
+    m.interrupt = cpu.irq_depth != 0;
+    var at = d.drains as *mut Drain;
+    while (!at.isNull()) {
+        let other = Ptr.toBorrowMut(at);
+        if (other.thread == m.thread && other.interrupt == m.interrupt) {
+            other.again = true;
+            qunlock(bd, s);
+            return false;
+        }
+        at = other.next;
+    }
+    let waiting = !List.isEmpty(pendingOf(bd) as *list_node);
+    if (waiting) {
+        m.next = d.drains as *mut Drain;
+        d.drains = me as *mut void;
+    }
+    qunlock(bd, s);
+    return waiting;
+}
+
+/// Takes `me` off the device's drains, unless a completion inside it asked for another round: then false.
+/// Safety: `me` is on `bd`'s drains.
+unsafe fn drainEnd(bd: *mut blkdev, me: *mut Drain) -> bool {
+    let s = qlock(bd);
+    let m = Ptr.toBorrowMut(me);
+    if (m.again) {
+        m.again = false;
+        qunlock(bd, s);
+        return false;
+    }
+    let d = Ptr.toBorrowMut(bd);
+    if (d.drains as *mut Drain == me) {
+        d.drains = m.next as *mut void;
+    } else {
+        var before = d.drains as *mut Drain;
+        while (Ptr.toBorrow(before as *Drain).next != me) {
+            before = Ptr.toBorrow(before as *Drain).next;
+        }
+        let b = Ptr.toBorrowMut(before);
+        b.next = m.next;
+    }
+    qunlock(bd, s);
+    return true;
 }
 
 /// One round of the drain: the first waiting bio to the driver. False when there is nothing more to do now.
@@ -917,7 +1003,7 @@ unsafe fn drainOne(bd: *mut blkdev) -> bool {
         return idle; // nobody left to wake the queue: try again now
     }
     if (rc != 0) {
-        bioComplete(b, rc); // the driver never owned it
+        completeOne(b, rc); // the driver never owned it; the next round is this drain's
     }
     return true;
 }
@@ -1186,6 +1272,14 @@ unsafe fn submitChecked(bd: *mut blkdev, b: *mut bio) -> i32 {
 @export("bio_complete")
 unsafe fn bioComplete(b: *mut bio, status: i32) {
     let bd = Ptr.toBorrow(b as *bio).dev;
+    completeOne(b, status);
+    drainPending(bd); // a slot is free: the next waiting bio goes in
+}
+
+/// The completion itself: counted, and its done run. Nothing that waits is resubmitted, which is the caller's to do.
+/// Safety: as bioComplete.
+unsafe fn completeOne(b: *mut bio, status: i32) {
+    let bd = Ptr.toBorrow(b as *bio).dev;
     inflightRemove(bd, b);
     let d = Ptr.toBorrowMut(bd);
     if (Ptr.toBorrow(b as *bio).issue_cpu == raw_cpu_id()) { // a statistic: local vs remote completion, for the bench
@@ -1211,7 +1305,6 @@ unsafe fn bioComplete(b: *mut bio, status: i32) {
     }
     let done = Ptr.toBorrow(b as *bio).done;
     done(b);
-    drainPending(bd); // a slot is free: the next waiting bio goes in
 }
 
 // ---- The synchronous helpers ----
