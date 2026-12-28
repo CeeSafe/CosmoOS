@@ -5623,4 +5623,6 @@ See the [history index](README.md).
     CeeSafe, to the same bytes as `tools/pkgbuild.py`'s. The `ports` package: hello, the
     fortunes, libdemo, zlib and sqlite.
   - `make test-ports`, step p; `tests/host/test_pkgpack.py`, `test_ports_tree.py`.
+  - A process that was waited for is in no group and no user's any more (SMP-13):
+    `tools/reaped-group-probe.py`.
   - Report: `docs/audit/2026-12-24-pkg-build-report.md`.

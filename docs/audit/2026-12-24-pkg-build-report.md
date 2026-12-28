@@ -42,6 +42,13 @@ port with `program:` and no `build:` had its test skipped, which now follows the
 `= 1.0.0` did not take version 1.0, as `pkg` does; and a change of `pkg/build.sh` alone did not
 remake the boot archive. Step p has a port for each of the first three.
 
+One of GitHub's boots failed in `lxns`: `kill(-1, 0)` found a process that `wait4` had told of
+just before. Such a process stays on the kernel's list until the last reference to it goes.
+The lookup by number passes over it since 2026-09; the walks by group and by user did not, so
+`kill(-group, 0)` had this fault before the unit. They do now (SMP-13). The self-test
+`process-reaped` holds the reference and looks, and `tools/reaped-group-probe.py` shows that
+it fails with the walks as they were.
+
 ## Validation
 
 - Whole boots with four CPUs under QEMU: x86-64 292 s, ARM64 287 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.
