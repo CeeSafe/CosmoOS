@@ -24,11 +24,20 @@ chosen by the nearest edge between two letters, so that a line's last place can 
 does to folders is apart from what it draws, and tested alone. Settings tells the desktop nothing: it writes the file that
 the desktop looks at.
 
+## What the review found
+
+The pull request's review found eight faults, each fixed with a check that fails on the version before: a copy that failed
+because another program had taken the name removed that program's file; a link in the trash led to files outside it, which
+could be deleted for good; what lies in a folder of the trash was put back by its own name alone; the trash was not emptied
+of hidden files; Files started on a folder named from where it was could not put back what it threw away; keys went on
+to the files while the question of deletion waited; a pointer's speed below its line's end ended Settings; and text copied
+in a field reached no other program.
+
 ## Validation
 
 - `make test-desktop` on x86-64 and AArch64, with two more steps (Settings by its name, a choice that is kept and seen;
   Files from the dock): pass.
-- `make test-desktop-host`: 8 checks of Files and 9 of its folders alone, 4 of Settings: pass.
+- `make test-desktop-host`: 11 checks of Files and 10 of its folders alone, 5 of Settings: pass.
 - Resident memory in that test: Files 20 MiB, Settings 10.
 
 ## Limits

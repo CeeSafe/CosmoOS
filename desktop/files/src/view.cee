@@ -478,7 +478,7 @@ fn twoLines(name: StringView, most: usize) -> String {
                 HStack {
                     Spacer();
                     pill(mut ui, "Keep it", t.ink, t.line, Act.Ask(0), out);
-                    pill(mut ui, "Delete", 0xFFFFFFFF, 0xD0435DFF, if (f.asking == 1) Act.Empty else Act.Delete, out);
+                    pill(mut ui, "Delete", 0xFFFFFFFF, 0xD0435DFF, Act.Delete, out);
                 }.spacing(8.0).paddingTop(8.0).width(300.0);
             }.spacing(8.0).leading().padding(18.0).background(t.card).border(t.rim, 1.0).cornerRadius(12.0).shadow(ShadowSize.Xl);
         }.center().frame(size.w, size.h).background(0x00000040).id("asking").onTapGesture { out.send(Act.Ask(0)); }

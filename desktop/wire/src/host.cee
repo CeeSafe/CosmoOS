@@ -16,6 +16,8 @@ extern "C" {
     const SYS_PIPE2: i64;
     @cvalue("SYS_mmap")
     const SYS_MMAP: i64;
+    @cvalue("SYS_getcwd")
+    const SYS_GETCWD: i64;
     @cvalue("SYS_munmap")
     const SYS_MUNMAP: i64;
     @cvalue("SYS_accept4")
@@ -239,6 +241,16 @@ public fn waitFor(list: borrow mut Vector<Waited>, thousandths: i32) {
     let most = thousandths.max(0) as i64;
     let time = [most / 1000, most % 1000 * 1000000];
     let _ = unsafe { syscall(SYS_PPOLL, list.viewMut().ptr, n, time[..].ptr, 0i64, 0i64) };
+}
+
+/// This process's directory; "/" when the system does not say.
+///
+/// Safety: the system writes into this frame's own memory, no more than it has, and ends the text with a zero.
+public fn currentDirectory() -> String {
+    var path = [0u8; 4096];
+    let n = unsafe { syscall(SYS_GETCWD, path[..].ptr, path.length) };
+    let text = if (n > 1) StringView.fromUtf8(path[0..truncate<usize>(n) - 1]) else null;
+    return String.from(if (text is Some(t) && t.startsWith("/")) t else "/");
 }
 
 /// Safety: the system reads the text's own memory.

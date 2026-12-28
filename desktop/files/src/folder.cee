@@ -343,13 +343,50 @@ struct Progress {
     }
 }
 
-/// Copies what is at `from` to `to`, where nothing may be. A link is copied as the link it is.
-fn copyTree(from: StringView, to: StringView, p: borrow Progress, depth: usize) -> Result<void, IoError> {
+/// A path from the root on, without "." and ".." in it: what a folder is named by here, so that where it lies can be read
+/// from its name.
+fn wholePath(path: StringView, from: StringView) -> String {
+    var names = Vector<StringView>.create();
+    for (part in [if (path.startsWith("/")) "" else from, path]) {
+        for (name in part.split("/")) {
+            if (name == "..") {
+                let _ = names.pop();
+            } else if (name.length > 0 && name != ".") {
+                names.push(name);
+            }
+        }
+    }
+    var whole = String.from(if (names.length == 0) "/" else "");
+    for (n in names.view()) {
+        whole.append("/");
+        whole.append(n);
+    }
+    return whole;
+}
+
+/// Copies what is at `from` to `to`, where nothing may be. What is half there when it fails goes again, also when the
+/// person has stopped it; but only what this copy made: another program may have come first with the name.
+fn copyNew(from: StringView, to: StringView, p: borrow Progress) -> Result<void, IoError> {
+    var made = false;
+    if (copyTree(from, to, p, DEPTH, mut made) is Err(e)) {
+        if (made) {
+            let nobody = Progress.create();
+            let _ = removeTree(to, borrow nobody, DEPTH);
+        }
+        return Err(e);
+    }
+    return Ok();
+}
+
+/// Copies what is at `from` to `to`, where nothing may be. A link is copied as the link it is. `made` is true once
+/// something is at `to` that was not there before.
+fn copyTree(from: StringView, to: StringView, p: borrow Progress, depth: usize, made: borrow mut bool) -> Result<void, IoError> {
     let own = File.linkStatus(from)?;
     p.tell(1, 0)?;
     match (own.kind) {
         FileKind.SymbolicLink => {
             File.createSymbolicLink(File.readSymbolicLink(from)?.view(), to)?;
+            made = true;
             return Ok();
         }
         FileKind.Directory => {
@@ -357,16 +394,19 @@ fn copyTree(from: StringView, to: StringView, p: borrow Progress, depth: usize) 
                 return Err(IoError.InvalidInput);
             }
             Directory.create(to)?;
+            made = true;
+            var inside = false;
             for (entry in Directory.entries(from)?.view()) {
                 let name = entry.name.view().toUtf8() ?? { return Err(IoError.InvalidInput); };
                 if (name != "." && name != "..") {
-                    copyTree(joined(from, name).view(), joined(to, name).view(), p, depth - 1)?;
+                    copyTree(joined(from, name).view(), joined(to, name).view(), p, depth - 1, mut inside)?;
                 }
             }
         }
         FileKind.File => {
             var source = File.openRegular(from)?;
             var target = File.createNew(to)?;
+            made = true;
             var chunk = Vector<u8>.create();
             chunk.resize(262144, 0);
             loop {
@@ -422,11 +462,7 @@ fn moveTree(from: StringView, to: StringView, p: borrow Progress) -> Result<void
     if (!mayChange(aboveOf(from))) {
         return Err(IoError.PermissionDenied); // it could not go from there, so nothing is copied
     }
-    if (copyTree(from, to, p, DEPTH) is Err(e)) {
-        let nobody = Progress.create(); // what is half there goes, also when the person has stopped it
-        let _ = removeTree(to, borrow nobody, DEPTH);
-        return Err(e);
-    }
+    copyNew(from, to, p)?;
     return removeTree(from, p, DEPTH);
 }
 
@@ -533,15 +569,67 @@ fn hexOf(b: u8) -> u32 {
     return if (isDigit(c)) (c - '0') as u32 else if (c >= 'a' && c <= 'f') (c - 'a') as u32 + 10 else 0;
 }
 
-/// Puts a file of the trash back where it was, or beside what is there now.
+/// The name that a file of the trash, or what it is in, was thrown away under. Null for a path that is not in the trash:
+/// one with a link on its way leads out of it, whatever its name says.
+fn trashedName(path: StringView) -> StringView? {
+    let files = joined(trashPlace().view(), "files");
+    if (path == files.view() || !within(path, files.view())) {
+        return null;
+    }
+    let inside = path[files.length + 1..];
+    var at = path.length;
+    loop {
+        at = path[..at].lastIndexOf("/") ?? { return null; };
+        if (at <= files.length) {
+            break;
+        }
+        if (!(File.linkStatus(path[..at]) is Ok(s) && s.kind is FileKind.Directory)) {
+            return null;
+        }
+    }
+    let end = inside.indexOf("/") ?? inside.length;
+    return Some(inside[..end]);
+}
+
+/// Puts a file of the trash back where it was, or beside what is there now. One that lies in a folder that was thrown away
+/// goes back into where that folder was.
 fn putBack(path: StringView, p: borrow Progress) -> Result<void, IoError> {
-    let name = nameOf(path);
-    let was = cameFrom(name) ?? { return Err(IoError.NotFound); };
+    let name = trashedName(path) ?? { return Err(IoError.InvalidInput); };
+    let own = nameOf(path);
+    var was = cameFrom(name) ?? { return Err(IoError.NotFound); };
+    let files = joined(trashPlace().view(), "files");
+    let rest = path[files.length + 1 + name.length..]; // "" for what was thrown away itself, or "/…" in it
+    was.append(rest);
     let place = aboveOf(was.view());
     makeFolders(place);
     moveTree(path, joined(place, freeName(place, nameOf(was.view())).view()).view(), p)?;
-    forget(name);
+    if (rest.length == 0) {
+        forget(own);
+    }
     return Ok();
+}
+
+/// Removes a file of the trash for good.
+fn deleteTrashed(path: StringView, p: borrow Progress) -> Result<void, IoError> {
+    let name = trashedName(path) ?? { return Err(IoError.InvalidInput); };
+    removeTree(path, p, DEPTH)?;
+    if (joined(joined(trashPlace().view(), "files").view(), name).view() == path) {
+        forget(name);
+    }
+    return Ok();
+}
+
+/// All that is in the trash, hidden files too. A name that is not UTF-8 can't be asked about by its name, and stays.
+fn allTrashed() -> Vector<String> {
+    let files = joined(trashPlace().view(), "files");
+    var paths = Vector<String>.create();
+    var left: usize = 0;
+    if (readFolder(files.view(), true, mut left) is Ok(items)) {
+        for (i in items.view()) {
+            paths.push(joined(files.view(), i.name.view()));
+        }
+    }
+    return paths;
 }
 
 /// The note of a file that is no longer in the trash.

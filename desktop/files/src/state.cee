@@ -49,7 +49,6 @@ enum Act {
     Trash,
     PutBack,
     Delete,
-    Empty,
     NewFolder,
     SelectAll,
     Info,
@@ -95,6 +94,7 @@ struct Files {
     job: Job?;
     info: bool;
     asking: u32;
+    doomed: Vector<String>; // the files that the question is about
     menu: u32;            // 1 for a menu of files, 2 for the folder's, 0 for none
     menuX: f32;
     menuY: f32;
@@ -121,7 +121,7 @@ impl Files {
             hidden: false, icons: true, left: 0, fault: String.from(""), behind: Vector<String>.create(),
             ahead: Vector<String>.create(), places: Vector<Place>.create(), query: FieldText.empty(), asked: String.from(""),
             at: 0, from: 0, tapped: 0, tappedAt: 0, naming: false, name: FieldText.empty(), nameNew: false, nameAll: false,
-            clip: Vector<String>.create(), cut: false, note: String.from(""), job: null, info: false, asking: 0, menu: 0, menuX: 0.0, menuY: 0.0, changed: null, look: 0, free: 0,
+            clip: Vector<String>.create(), cut: false, note: String.from(""), job: null, info: false, asking: 0, doomed: Vector<String>.create(), menu: 0, menuX: 0.0, menuY: 0.0, changed: null, look: 0, free: 0,
             columns: 1, scroll: false, trash: joined(trashPlace().view(), "files"), picture: String.from(""), pictureW: 0.0,
             pictureH: 0.0, text: String.from(""), beside: String.from(""), begun: String.from(""), begunAt: 0, open: String.from(""),
         };
@@ -321,7 +321,9 @@ impl Files {
         }
         let i = this.shown[k];
         let path = joined(this.place.view(), this.items[i].name.view());
-        if (this.items[i].sort == Sort.Folder) {
+        if (this.items[i].sort == Sort.Folder && this.items[i].link && this.inTrash()) {
+            this.note = String.from("This is a link to a folder that is not in the trash.");
+        } else if (this.items[i].sort == Sort.Folder) {
             this.go(path.view());
         } else if (!this.inTrash()) {
             this.open = path;
@@ -497,24 +499,14 @@ impl Files {
                 let paths = this.chosenPaths();
                 this.start(Work.PutBack, paths, "");
             }
-            Act.Ask(what) => { this.asking = if (this.inTrash()) what else 0; }
+            Act.Ask(what) => {
+                // What is asked about is what is deleted, whatever is chosen, or comes into the trash, meanwhile.
+                this.doomed = if (!this.inTrash() || what == 0) Vector<String>.create() else if (what == 1) allTrashed() else this.chosenPaths();
+                this.asking = if (this.doomed.length > 0) what else 0;
+            }
             Act.Delete => {
                 this.asking = 0;
-                if (!this.inTrash()) {
-                    return;
-                }
-                let paths = this.chosenPaths();
-                this.start(Work.Delete, paths, "");
-            }
-            Act.Empty => {
-                this.asking = 0;
-                if (this.place.view() != this.trash.view()) {
-                    return;
-                }
-                var paths = Vector<String>.create();
-                for (entry in this.items.view()) {
-                    paths.push(joined(this.trash.view(), entry.name.view()));
-                }
+                let paths = replace(mut this.doomed, Vector<String>.create());
                 this.start(Work.Delete, paths, "");
             }
             Act.NewFolder => {
@@ -587,6 +579,12 @@ impl Files {
 
     /// A key that no text field has. False for one that means nothing here.
     fn key(borrow mut this, key: Key?, character: u32, held: u32) -> bool {
+        if (this.asking != 0) {
+            if (key is Some(k) && k is Key.Escape) {
+                this.act(Act.Ask(0), 0);
+            }
+            return true; // a question waits for its answer, and nothing under it hears a key
+        }
         let command = (held & (4 | 64)) != 0;
         let step = if (this.icons) this.columns else 1usize;
         let most = this.shown.length;
@@ -621,9 +619,8 @@ impl Files {
                     return true;
                 }
                 Key.Escape => {
-                    if (this.menu != 0 || this.asking != 0) {
+                    if (this.menu != 0) {
                         this.menu = 0;
-                        this.asking = 0;
                         return true;
                     }
                     this.chooseNone();
@@ -725,19 +722,10 @@ fn one(work: Work, path: StringView, place: StringView, p: borrow Progress) -> R
             if (work is Work.Move) {
                 return moveTree(path, to.view(), p);
             }
-            if (copyTree(path, to.view(), p, DEPTH) is Err(e)) {
-                let nobody = Progress.create(); // what is half there goes, also when the person has stopped it
-                let _ = removeTree(to.view(), borrow nobody, DEPTH);
-                return Err(e);
-            }
-            return Ok();
+            return copyNew(path, to.view(), p);
         }
         Work.Trash => { return throwAway(path, p); }
         Work.PutBack => { return putBack(path, p); }
-        Work.Delete => {
-            removeTree(path, p, DEPTH)?;
-            forget(nameOf(path));
-            return Ok();
-        }
+        Work.Delete => { return deleteTrashed(path, p); }
     }
 }

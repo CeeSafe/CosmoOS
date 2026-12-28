@@ -51,6 +51,9 @@ fn main() -> i32 {
         board.ui.setDarkMode(theme.dark);
         let out = Outbox<Act>.create();
         next = board.frame(mut feed, theme.page, mut parts, 1000, (ui) => { settingsView(mut ui, mut shown, theme, borrow out); });
+        if (feed.copied.length > 0) {
+            window.copy(feed.copied.view());
+        }
         while (out.take() is Some(act)) {
             var c = shown.choices;
             match (act) {

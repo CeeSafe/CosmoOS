@@ -12,7 +12,8 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from desktop_test import RIGHT, checks_of, run, same  # noqa: E402
+from desktop_test import GREEN, RIGHT, checks_of, run, same  # noqa: E402
+from wl import Window  # noqa: E402
 
 FILES = ""
 CONTROL, SHIFT, ENTER, ESCAPE, F2, DELETE, HOME, END, BACKSPACE = 29, 42, 28, 1, 60, 111, 102, 107, 14
@@ -167,6 +168,106 @@ def check_trash(d):
     d.press(616, 325)
     wait(lambda: names(trash / "files") == [] and names(trash / "info") == [], "deleted")
     same(names(home), ["a.txt", "c.txt"], "the others")
+
+
+def trashed(home, *names):
+    """Files in the trash, thrown away from home."""
+    trash = home / ".local/share/Trash"
+    for name in names:
+        (trash / "info").mkdir(parents=True, exist_ok=True)
+        (trash / "files" / name).parent.mkdir(parents=True, exist_ok=True)
+        (trash / "files" / name).write_text(name)
+        (trash / "info" / f"{name.split('/')[0]}.trashinfo").write_text(f"[Trash Info]\nPath={home}/{name.split('/')[0]}\n")
+    return trash
+
+
+def in_trash(trash):
+    return sorted(p.name for p in (trash / "files").iterdir())
+
+
+def check_question(d):
+    """What is asked about is what is deleted, whatever is pressed meanwhile; and the trash is emptied of hidden files too."""
+    home = files(d, "outside/", "outside/keep.txt")
+    trash = trashed(home, "a.txt", "b.txt", ".hidden")
+    (trash / "files" / "z").symlink_to(home / "outside")
+    d.press(150, 201)
+    settle(d)
+    d.press(*cell(1))  # a.txt: the link to a folder is before it
+    d.key(DELETE)
+    settle(d)
+    for keys in ((106,), (END,), (CONTROL, A), (ENTER,), (BACKSPACE,), (F2,), (CONTROL, X)):
+        d.key(*keys)
+    settle(d)
+    same(in_trash(trash), [".hidden", "a.txt", "b.txt", "z"], "before the answer")
+    d.press(616, 325)
+    wait(lambda: in_trash(trash) == [".hidden", "b.txt", "z"], "the one that was asked about")
+    settle(d)
+    # The link is not a way out of the trash, from where files outside it could be deleted.
+    d.press(*cell(0))
+    d.press(*cell(0))
+    settle(d)
+    d.key(CONTROL, A)
+    d.key(DELETE)
+    settle(d)
+    d.key(ESCAPE)
+    settle(d)
+    d.press(700, 500, RIGHT)
+    settle(d)
+    d.press(730, 518)
+    settle(d)
+    d.press(616, 325)
+    wait(lambda: in_trash(trash) == [], "an empty trash")
+    same(list((trash / "info").iterdir()), [], "its notes")
+    same(names(home / "outside"), ["keep.txt"], "what the link named")
+
+
+def check_start(d):
+    """Started on a folder that is named from where the program is, it throws away and puts back as from anywhere."""
+    home = d.dir / "home"
+    (home / "sub").mkdir(parents=True)
+    (home / "sub" / "a.txt").write_text("a")
+    d.start("sh", "-c", 'cd "$HOME/sub" && exec "$0" ../sub/.', FILES, HOME=str(home))
+    wait(lambda: drawn(d), "the window")
+    settle(d)
+    d.press(*cell(0))
+    d.key(DELETE)
+    wait(lambda: names(home / "sub") == [], "thrown away")
+    settle(d)
+    d.press(150, 201)
+    settle(d)
+    x, y = cell(0)
+    d.press(x, y, RIGHT)
+    settle(d)
+    d.press(x + 60, y + 18)
+    wait(lambda: names(home / "sub") == ["a.txt"], "put back")
+
+
+def check_text(d):
+    """Text that is copied in the field of a name, or cut, is there for other programs."""
+    files(d, "one.txt")
+    d.press(*cell(0))
+    d.key(F2)
+    for keys, want in (((CONTROL, C), "three"), ((CONTROL, X), "four")):
+        d.key(CONTROL, A)
+        d.type(want)
+        d.key(CONTROL, A)
+        d.key(*keys)
+        settle(d)
+        c = d.client()
+        device = c.bind("wl_data_device_manager").get_data_device(c.wl_seat)
+        w = Window(c, 60, 40, GREEN)
+        c.sync()
+        offer = c.take(device, "selection")[-1][0]
+        assert offer, "nothing was copied"
+        r, end = os.pipe()
+        offer.receive("text/plain;charset=utf-8", end)
+        os.close(end)
+        c.sync()
+        same(os.read(r, 100).decode(), want, "what was copied")
+        w.top.destroy()
+        c.close()
+        d.do("move 3 300")
+        settle(d)
 
 
 def check_search(d):

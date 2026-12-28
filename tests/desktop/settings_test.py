@@ -98,6 +98,17 @@ def check_pointer(d):
     same([e[1:] for e in client.take(pointer, "axis")], [[0, -15]], "the wheel, turned round")
 
 
+def check_ends(d):
+    """Values that the file may have and no line here reaches are shown at its end, and stay until one is chosen."""
+    (d.dir / "choices").write_text("pointer-speed=20\nrepeat-after=100\nrepeat-every=10\ndock=32\n")
+    p = settings(d)
+    for page in (1, 2, 0):
+        d.press(X + 90, Y + 28 + 32 * page)
+        settle(d)
+        assert p.poll() is None, f"page {page}: it ended"
+    same(kept(d)["pointer-speed"], "20", "the file")
+
+
 def check_file(d):
     """A file with nonsense in it, or none, is the usual; one that another program writes is followed."""
     path = d.dir / "choices"
