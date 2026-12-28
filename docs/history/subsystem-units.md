@@ -5617,3 +5617,10 @@ See the [history index](README.md).
   - `make test-ports`, step e: a program, five of CosmoOS's sources to the same C as the
     build's, and the compiler built on the system by `cc`.
   - Report: `docs/audit/2026-12-24-ceesafec-package-report.md`.
+- **Packages built on the system** (2026-12-24, `pkg-build`):
+  - `pkg build` and `pkg keygen`: a port's recipe with its sources' SHA-256, patches and
+    scripts, built by the user `pkgbuild` without privileges and packed by `pkgpack`, in
+    CeeSafe, to the same bytes as `tools/pkgbuild.py`'s. The `ports` package: hello, the
+    fortunes, libdemo, zlib and sqlite.
+  - `make test-ports`, step p; `tests/host/test_pkgpack.py`, `test_ports_tree.py`.
+  - Report: `docs/audit/2026-12-24-pkg-build-report.md`.

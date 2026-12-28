@@ -189,5 +189,6 @@ struct tar_reader {
 
 void tar_open(struct tar_reader *r, const uint8_t *buf, size_t len);
 int tar_next(struct tar_reader *r, struct tar_member *m, char *err, size_t errlen);   /* 1 member, 0 end, -1 bad */
-
+/* build.cee: `pkg build` or `pkg keygen` with its arguments; -1 for too many. */
+int pkg_build(char **argv);
 #endif /* PKG_H */

@@ -1,0 +1,876 @@
+// pkgpack.cee - What `pkg build` packs with (docs/pkg/design.md, "Built on the system"): a staged install into a signed
+// package, byte for byte as tools/pkgbuild.py makes one, and the key that signs it. A whole user program in CeeSafe
+// (docs/build/ceesafe.md, "User programs"); /usr/lib/pkg/build runs it.
+//
+//   pkgpack pack KEY PACKAGE ROOT OUT   the files that PACKAGE names, under ROOT, into the package OUT, signed with KEY
+//   pkgpack keygen KEY PUB              a new key: its secret half into KEY, which must not be there, for its owner
+//                                       alone; the public one into PUB
+//
+// PACKAGE has the lines of a port's `package` file: name, version, summary, depends (any number), and `file: PATH MODE`,
+// here in the order of their paths, each a regular file. ROOT is trusted not to change meanwhile: whoever built what is
+// in it has no process left and owns none of it (/usr/lib/pkg/build).
+
+@header("cosmo/syscall.h")
+extern "C" {
+    struct cosmo_stat {
+        ino: u64;
+        @cname("type") kind: u32;
+        size: u64;
+    }
+    @cvalue("sizeof(struct cosmo_stat) == 56")
+    const STAT_FITS: bool = true;
+    @cvalue("COSMO_DT_REG")
+    const REGULAR: u32 = 1;
+    @cvalue("COSMO_O_RDONLY | COSMO_O_NOFOLLOW")
+    const O_READ: i32 = 0x20000;
+    @cvalue("COSMO_O_WRONLY | COSMO_O_CREAT | COSMO_O_EXCL")
+    const O_MAKE: i32 = 0xc1;
+    const COSMO_ENOENT: i32 = 2;
+    fn cosmo_open(path: *CChar, flags: i32, mode: u32) -> isize;
+    fn cosmo_read(h: i32, buf: *mut void, len: usize) -> isize;
+    fn cosmo_write(h: i32, buf: *void, len: usize) -> isize;
+    fn cosmo_close(h: i32) -> isize;
+    fn cosmo_lstat(path: *CChar, st: *mut cosmo_stat) -> isize;
+    fn cosmo_unlink(path: *CChar) -> isize;
+    fn cosmo_rename(from: *CChar, to: *CChar) -> isize;
+    fn cosmo_getrandom(buf: *mut void, len: usize) -> isize;
+}
+
+@header("stdlib.h")
+extern "C" {
+    fn malloc(len: usize) -> *mut void;
+}
+
+@header("string.h")
+extern "C" {
+    @effects()
+    fn strlen(s: *CChar) -> usize;
+    fn strerror(err: i32) -> *mut CChar;
+}
+
+@header("kernel/crypto.h")
+extern "C" {
+    fn sha512(data: *void, len: usize, out: *mut u8);
+}
+
+// ed25519sign.cee, linked beside this
+extern "C" {
+    fn ed25519_public(seed: *u8, pub_: *mut u8);
+    fn ed25519_sign(seed: *u8, message: *mut u8, len: usize, sig: *mut u8);
+}
+
+const NAME_MOST: usize = 63; // pkg.h's bounds, less the NUL
+const VERSION_MOST: usize = 31;
+const SUMMARY_MOST: usize = 127;
+const SONAME_MOST: usize = 63;
+const PATH_MOST: usize = 100; // a ustar name
+const LIBS: usize = 32;
+const FILES: usize = 4096;
+const PACKAGE_MOST: usize = 67108864; // PKG_PACKAGE_LIMIT, 64 MiB
+const BLOCK: usize = 512;
+const TRAILER: usize = 88;        // COSMOSIG (kernel/modsig.h)
+const TEXT_ROOM: usize = 1048576; // PACKAGE itself
+const LINE_ROOM: usize = 280;     // a manifest's line: a path, a mode, a size and a digest
+const NL: u8 = 0x0a;
+const SLASH: u8 = 0x2f;
+const HEX: StringView = "0123456789abcdef";
+
+// --- messages ---
+
+/// Safety: `s` is a NUL-terminated string.
+unsafe fn string(s: *CChar) -> Slice<static, u8> => Slice.fromRaw(s as *u8, strlen(s));
+
+/// Safety: writes the bytes it is given.
+unsafe fn say(s: Slice<u8>) {
+    if (s.length != 0) {
+        let _ = cosmo_write(2, borrow s[0] as *u8 as *void, s.length);
+    }
+}
+
+/// "pkg build: WHAT: WHY", and false.
+/// Safety: writes the bytes it is given.
+unsafe fn refuse(what: Slice<u8>, why: StringView) -> bool {
+    say("pkg build: ".bytes());
+    say(what);
+    say(": ".bytes());
+    say(why.bytes());
+    say("\n".bytes());
+    return false;
+}
+
+/// The same with a system call's error, `rc` being what it returned.
+/// Safety: `rc` is negative.
+unsafe fn failed(what: Slice<u8>, rc: isize) -> bool {
+    say("pkg build: ".bytes());
+    say(what);
+    say(": ".bytes());
+    say(string(strerror(truncate<i32>(-rc)) as *CChar));
+    say("\n".bytes());
+    return false;
+}
+
+// --- bytes ---
+
+// Bytes are put together in a room, and counted; a count of OVER is a room that was too small.
+const OVER: usize = 0xffffffffffffffff;
+
+fn put(room: SliceMut<u8>, n: borrow mut usize, s: Slice<u8>) {
+    if (n > room.length || s.length > room.length - n) {
+        n = OVER;
+        return;
+    }
+    room[n..n + s.length].copyFrom(s);
+    n += s.length;
+}
+
+fn putByte(room: SliceMut<u8>, n: borrow mut usize, c: u8) {
+    let one = [c];
+    put(room, n, one[..]);
+}
+
+fn putNumber(room: SliceMut<u8>, n: borrow mut usize, value: u64, radix: u64, least: usize) {
+    var digits: [u8; 24] = [0x30; 24];
+    var left = value;
+    var i: usize = 24;
+    while (i > 0 && (left != 0 || 24 - i < least)) {
+        i -= 1;
+        digits[i] = 0x30 + truncate<u8>(left % radix);
+        left /= radix;
+    }
+    put(room, n, digits[i..]);
+}
+
+fn putHex(room: SliceMut<u8>, n: borrow mut usize, s: Slice<u8>) {
+    for (c in s) {
+        putByte(room, n, HEX.bytes()[(c >> 4) as usize]);
+        putByte(room, n, HEX.bytes()[(c & 15) as usize]);
+    }
+}
+
+fn same(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (i in 0..a.length) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether `a` comes before `b`.
+fn before(a: Slice<u8>, b: Slice<u8>) -> bool {
+    let n = if (a.length < b.length) a.length else b.length;
+    for (i in 0..n) {
+        if (a[i] != b[i]) {
+            return a[i] < b[i];
+        }
+    }
+    return a.length < b.length;
+}
+
+fn blank(c: u8) -> bool => c == 0x20 || (c >= 0x09 && c <= 0x0d);
+
+fn trimmed(s: Slice<u8>) -> Slice<u8> {
+    var from: usize = 0;
+    var to = s.length;
+    while (from < to && blank(s[from])) {
+        from += 1;
+    }
+    while (to > from && blank(s[to - 1])) {
+        to -= 1;
+    }
+    return s[from..to];
+}
+
+fn small(c: u8) -> bool => (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39);
+
+fn nameFits(s: Slice<u8>) -> bool {
+    if (s.length == 0 || s.length > NAME_MOST || !small(s[0])) {
+        return false;
+    }
+    for (c in s) {
+        if (!small(c) && c != 0x2b && c != 0x2e && c != 0x5f && c != 0x2d) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// "1.2.3" or "1.2.3-4".
+fn versionFits(s: Slice<u8>) -> bool {
+    if (s.length == 0 || s.length > VERSION_MOST) {
+        return false;
+    }
+    var digit = false; // the last one was
+    var revised = false;
+    for (c in s) {
+        if (c >= 0x30 && c <= 0x39) {
+            digit = true;
+        } else if (digit && !revised && (c == 0x2e || c == 0x2d)) {
+            revised = c == 0x2d;
+            digit = false;
+        } else {
+            return false;
+        }
+    }
+    return digit;
+}
+
+/// Printable ASCII, which a manifest is.
+fn plain(s: Slice<u8>) -> bool {
+    for (c in s) {
+        if (c < 0x20 || c > 0x7e) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn startsWith(s: Slice<u8>, w: StringView) -> bool => s.length >= w.length && same(s[..w.length], w.bytes());
+
+/// A path that a package may install: relative, no empty part, no "." or "..", and not under what no package owns.
+fn pathFits(s: Slice<u8>) -> bool {
+    if (s.length == 0 || s.length > PATH_MOST || !plain(s) || startsWith(s, "boot/") || startsWith(s, "dev/") ||
+        startsWith(s, "tmp/") || startsWith(s, "mnt/")) {
+        return false;
+    }
+    var from: usize = 0;
+    for (i in 0..s.length + 1) {
+        if (i == s.length || s[i] == SLASH) {
+            let part = s[from..i];
+            if (part.length == 0 || same(part, ".".bytes()) || same(part, "..".bytes())) {
+                return false;
+            }
+            from = i + 1;
+        } else if (s[i] == 0x20) {
+            return false; // the manifest's lines are split at spaces
+        }
+    }
+    return true;
+}
+
+// --- libraries: what an ELF file is called and what it wants ---
+
+/// The names of the libraries that are given or wanted, one after the other.
+struct Libraries {
+    names: [u8; 2048]; // LIBS of SONAME_MOST and a zero
+    count: usize;
+}
+
+fn library(l: borrow Libraries, i: usize) -> Slice<u8> {
+    let row = l.names[i * 64..i * 64 + 64];
+    var n: usize = 0;
+    while (n < 64 && row[n] != 0) {
+        n += 1;
+    }
+    return row[..n];
+}
+
+fn has(l: borrow Libraries, name: Slice<u8>) -> bool {
+    for (i in 0..l.count) {
+        if (same(library(l, i), name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// False when it is no name for one, or there are too many.
+fn keep(l: borrow mut Libraries, name: Slice<u8>) -> bool {
+    if (has(l, name)) {
+        return true;
+    }
+    if (l.count == LIBS || name.length == 0 || name.length > SONAME_MOST || !plain(name) || !name.contains(
+        ".so".bytes(),
+    )) {
+        return false;
+    }
+    for (c in name) {
+        if (c == 0x20 || c == SLASH) {
+            return false;
+        }
+    }
+    l.names[l.count * 64..l.count * 64 + name.length].copyFrom(name);
+    l.count += 1;
+    return true;
+}
+
+fn word(d: Slice<u8>, at: u64, bytes: usize) -> u64 {
+    var v: u64 = 0;
+    if (at > d.length as u64 || (d.length as u64) - at < bytes as u64) {
+        return 0;
+    }
+    var i = bytes;
+    while (i > 0) {
+        i -= 1;
+        v = (v << 8) | d[truncate<usize>(at) + i] as u64;
+    }
+    return v;
+}
+
+const NOWHERE: u64 = 0xffffffffffffffff;
+
+/// Where in the file the address `va` is, by the loadable segments.
+fn place(d: Slice<u8>, headers: u64, count: u64, va: u64) -> u64 {
+    for (i in 0..count) {
+        let h = headers + i * 56;
+        let from = word(d, h + 16, 8);
+        if (word(d, h, 4) == 1 && va >= from && va - from < word(d, h + 32, 8)) {
+            return word(d, h + 8, 8).wrappingAdd(va - from);
+        }
+    }
+    return NOWHERE;
+}
+
+/// The dynamic section's names of `d`, if it is a 64-bit little-endian ELF file with one. False when a name does not do.
+fn libraries(d: Slice<u8>, given: borrow mut Libraries, wanted: borrow mut Libraries) -> bool {
+    if (d.length < 64 || word(d, 0, 4) != 0x464c457f || d[4] != 2 || d[5] != 1) {
+        return true;
+    }
+    let length = d.length as u64;
+    let headers = word(d, 32, 8);
+    let count = word(d, 56, 2);
+    if (word(d, 54, 2) != 56 || headers > length || count * 56 > length - headers) {
+        return true;
+    }
+    for (i in 0..count) {
+        let h = headers + i * 56;
+        if (word(d, h, 4) != 2) {
+            continue;
+        }
+        let from = word(d, h + 8, 8);
+        let size = word(d, h + 32, 8);
+        if (from > length || size > length - from) {
+            return false;
+        }
+        var end: u64 = 0; // of the entries that count
+        var strings: u64 = NOWHERE;
+        while (end + 16 <= size && word(d, from + end, 8) != 0) {
+            if (word(d, from + end, 8) == 5) {
+                strings = place(d, headers, count, word(d, from + end + 8, 8));
+            }
+            end += 16;
+        }
+        var at: u64 = 0;
+        while (at < end) {
+            let tag = word(d, from + at, 8);
+            if (tag == 1 || tag == 14) {
+                let name = word(d, from + at + 8, 8);
+                if (strings >= length || name >= length - strings) {
+                    return false;
+                }
+                let start = truncate<usize>(strings + name);
+                var stop = start;
+                while (stop < d.length && d[stop] != 0) {
+                    stop += 1;
+                }
+                if (!(if (tag == 14) keep(given, d[start..stop]) else keep(wanted, d[start..stop]))) {
+                    return false;
+                }
+            }
+            at += 16;
+        }
+    }
+    return true;
+}
+
+// --- files ---
+
+const PATH_ROOM: usize = 512;
+
+/// `root`, a slash and `rel` as a NUL-terminated path in `out`; no slash when `rel` begins with a dot. False when it is
+/// too long.
+fn path(out: SliceMut<u8>, root: Slice<u8>, rel: Slice<u8>) -> bool {
+    var n: usize = 0;
+    put(out, mut n, root);
+    if (rel.length != 0 && rel[0] != 0x2e) {
+        putByte(out, mut n, SLASH);
+    }
+    put(out, mut n, rel);
+    putByte(out, mut n, 0);
+    return n != OVER;
+}
+
+/// The regular file `c`'s bytes at the start of `room`; their number, or -1 once it was said why not.
+/// Safety: `c` is a NUL-terminated string.
+unsafe fn load(c: *CChar, room: SliceMut<u8>) -> isize {
+    var st: [u64; 7] = [0; 7];
+    var rc = cosmo_lstat(c, borrow mut st[0] as *mut u64 as *mut cosmo_stat);
+    if (rc < 0) {
+        failed(string(c), rc);
+        return -1;
+    }
+    if (Ptr.toBorrow(borrow st[0] as *u64 as *cosmo_stat).kind != REGULAR) {
+        refuse(string(c), "not a regular file");
+        return -1;
+    }
+    let fd = cosmo_open(c, O_READ, 0);
+    if (fd < 0) {
+        failed(string(c), fd);
+        return -1;
+    }
+    var n: usize = 0;
+    while (n < room.length) {
+        rc = cosmo_read(truncate<i32>(fd), borrow mut room[n] as *mut u8 as *mut void, room.length - n);
+        if (rc <= 0) {
+            break;
+        }
+        n += truncate<usize>(rc);
+    }
+    let _ = cosmo_close(truncate<i32>(fd));
+    if (rc < 0) {
+        failed(string(c), rc);
+        return -1;
+    }
+    if (n == room.length) {
+        refuse(string(c), "too large");
+        return -1;
+    }
+    return truncate<isize>(n);
+}
+
+/// `bytes` into the new file `to`, by way of `to`.new, which is not left behind.
+/// Safety: `to` is a NUL-terminated string.
+unsafe fn save(to: *CChar, bytes: Slice<u8>, mode: u32) -> bool {
+    var name: [u8; PATH_ROOM] = [0; PATH_ROOM];
+    if (!path(mut name[..], string(to), ".new".bytes())) {
+        return refuse(string(to), "the name is too long");
+    }
+    let c = borrow name[0] as *u8 as *CChar;
+    let _ = cosmo_unlink(c);
+    let fd = cosmo_open(c, O_MAKE, mode);
+    if (fd < 0) {
+        return failed(string(c), fd);
+    }
+    var n: usize = 0;
+    var rc: isize = 0;
+    while (n < bytes.length) {
+        rc = cosmo_write(truncate<i32>(fd), borrow bytes[n] as *u8 as *void, bytes.length - n);
+        if (rc <= 0) {
+            break;
+        }
+        n += truncate<usize>(rc);
+    }
+    let closed = cosmo_close(truncate<i32>(fd));
+    if (n == bytes.length) {
+        rc = if (closed < 0) closed else cosmo_rename(c, to);
+    }
+    if (rc < 0 || n != bytes.length) {
+        let _ = cosmo_unlink(c);
+        return if (rc < 0) failed(string(to), rc) else refuse(string(to), "written in part");
+    }
+    return true;
+}
+
+// --- the package ---
+
+fn rounded(n: usize) -> usize => (n + BLOCK - 1) / BLOCK * BLOCK;
+
+/// The header of a member in the ustar format; `h` is a block of zeros.
+fn header(h: SliceMut<u8>, name: Slice<u8>, size: u64, mode: u64) {
+    h[..name.length].copyFrom(name);
+    field(mut h[100..108], mode);
+    field(mut h[108..116], 0);
+    field(mut h[116..124], 0);
+    field(mut h[124..136], size);
+    field(mut h[136..148], 0);
+    h[156] = 0x30;
+    h[257..262].copyFrom("ustar".bytes());
+    h[263..265].copyFrom("00".bytes());
+    var total: u64 = 8 * 0x20; // the checksum's own field counts as spaces
+    for (c in h[..BLOCK]) {
+        total += c as u64;
+    }
+    field(mut h[148..155], total);
+    h[155] = 0x20;
+}
+
+/// `value` in octal, zeros before it, and a NUL.
+fn field(f: SliceMut<u8>, value: u64) {
+    var n: usize = 0;
+    putNumber(f, mut n, value, 8, f.length - 1);
+}
+
+/// A line of the package file: the key before the colon and the value after it. A `#` ends the line.
+struct Cut {
+    key: usize;   // [0..key)
+    value: usize; // [value..)
+    end: usize;
+}
+
+/// What the line `line` says; null for one that is empty or has no colon, `bad` telling the second.
+fn cut(line: Slice<u8>, bad: borrow mut bool) -> Cut? {
+    var end: usize = 0;
+    while (end < line.length && line[end] != 0x23) {
+        end += 1;
+    }
+    if (trimmed(line[..end]).length == 0) {
+        return null;
+    }
+    for (i in 0..end) {
+        if (line[i] == 0x3a) {
+            return Cut { key: i, value: i + 1, end: end };
+        }
+    }
+    bad = true;
+    return null;
+}
+
+/// "PATH MODE" taken apart: where the path ends, and the mode; null when it is not that.
+struct Entry {
+    path: usize;
+    mode: u64;
+}
+
+fn entry(v: Slice<u8>) -> Entry? {
+    var n: usize = 0;
+    while (n < v.length && !blank(v[n])) {
+        n += 1;
+    }
+    let digits = trimmed(v[n..]);
+    if (!pathFits(v[..n]) || digits.length < 3 || digits.length > 5) {
+        return null;
+    }
+    var mode: u64 = 0;
+    for (c in digits) {
+        if (c < 0x30 || c > 0x37) {
+            return null;
+        }
+        mode = mode * 8 + (c - 0x30) as u64;
+    }
+    return if (mode > 0xfff) null else Entry { path: n, mode: mode };
+}
+
+/// "KEY: VALUE" as a line.
+fn putLine(room: SliceMut<u8>, n: borrow mut usize, key: Slice<u8>, value: Slice<u8>) {
+    put(room, n, key);
+    put(room, n, ": ".bytes());
+    put(room, n, value);
+    putByte(room, n, NL);
+}
+
+/// The same for a dependency, "NAME" or "NAME >= VERSION": blanks between the words made one space. False for no such
+/// thing.
+fn putNeed(room: SliceMut<u8>, n: borrow mut usize, value: Slice<u8>) -> bool {
+    var name: usize = 0;
+    while (name < value.length && !blank(
+        value[name],
+    ) && value[name] != 0x3c && value[name] != 0x3e && value[name] != 0x3d) {
+        name += 1;
+    }
+    let rest = trimmed(value[name..]);
+    var sign: usize = 0; // <, <=, =, >=, >
+    while (sign < rest.length && sign < 2 &&
+        (rest[sign] == 0x3d || (sign == 0 && (rest[0] == 0x3c || rest[0] == 0x3e)))) {
+        sign += 1;
+    }
+    let version = trimmed(rest[sign..]);
+    if (!nameFits(value[..name]) || (rest.length != 0 && (sign == 0 || !versionFits(version))) ||
+        (sign == 2 && rest[0] == 0x3d)) {
+        return false;
+    }
+    put(room, n, "depends: ".bytes());
+    var gap = false;
+    for (c in value) {
+        if (blank(c)) {
+            gap = true;
+            continue;
+        }
+        if (gap) {
+            putByte(room, n, 0x20);
+            gap = false;
+        }
+        putByte(room, n, c);
+    }
+    putByte(room, n, NL);
+    return true;
+}
+
+/// `len` bytes of memory, zeros; an empty slice when there is none.
+/// Safety: what it gives is never freed: the program ends soon.
+unsafe fn room(len: usize) -> SliceMut<static, u8> {
+    let p = malloc(len) as *mut u8;
+    let s = SliceMut.fromRaw(p, if (p.isNull()) 0 else len);
+    s.fill(0);
+    return s;
+}
+
+/// 64 hexadecimal digits as 32 bytes.
+fn unhex(s: Slice<u8>, out: SliceMut<u8>) -> bool {
+    if (s.length != 64) {
+        return false;
+    }
+    for (i in 0..64usize) {
+        let c = s[i];
+        let v = if (c >= 0x30 && c <= 0x39) c - 0x30 else if (c >= 0x61 && c <= 0x66) c - 0x57 else 16;
+        if (v > 15) {
+            return false;
+        }
+        out[i / 2] = (out[i / 2] << 4) | v;
+    }
+    return true;
+}
+
+/// Signs what `r` holds from `start` to `end`, 64 bytes or more after its beginning, and puts the trailer behind it.
+/// Safety: calls the signer on `r` and on arrays of its own.
+unsafe fn seal(r: SliceMut<u8>, start: usize, end: usize, seed: Slice<u8>) {
+    var pub_: [u8; 32] = [0; 32];
+    var digest: [u8; 64] = [0; 64];
+    ed25519_sign(borrow seed[0] as *u8, borrow mut r[start] as *mut u8, end - start, borrow mut r[end] as *mut u8);
+    ed25519_public(borrow seed[0] as *u8, borrow mut pub_[0] as *mut u8);
+    sha512(borrow pub_[0] as *u8 as *void, 32, borrow mut digest[0] as *mut u8);
+    r[end + 64..end + 72].copyFrom(digest[..8]);
+    r[end + 72] = 1; // the format's version, and Ed25519
+    r[end + 76] = 1;
+    r[end + 80..end + 88].copyFrom("COSMOSIG".bytes());
+}
+
+/// Safety: the four are NUL-terminated strings.
+unsafe fn pack(key: *CChar, package: *CChar, root: *CChar, out: *CChar) -> bool {
+    var hex: [u8; 80] = [0; 80];
+    var seed: [u8; 32] = [0; 32];
+    let have = load(key, mut hex[..]);
+    if (have < 0) {
+        return false;
+    }
+    if (!unhex(trimmed(hex[..truncate<usize>(have)]), mut seed[..])) {
+        return refuse(string(key), "not a key");
+    }
+    let listing = room(TEXT_ROOM);
+    if (listing.length == 0) {
+        return refuse(string(out), "no memory");
+    }
+    let got = load(package, listing);
+    if (got < 0) {
+        return false;
+    }
+    let list = listing[..truncate<usize>(got)];
+
+    // The lines one after the other: first how much there is, then the files themselves.
+    var name: [u8; PATH_ROOM] = [0; PATH_ROOM];
+    var files: usize = 0;
+    var bytes: usize = 0;
+    var from: usize = 0;
+    var lastAt: usize = 0; // the path before, in the list
+    var lastEnd: usize = 0;
+    for (i in 0..list.length + 1) {
+        if (i < list.length && list[i] != NL) {
+            continue;
+        }
+        let line = list[from..i];
+        let at = from;
+        from = i + 1;
+        var bad = false;
+        let Some(c) = cut(line, mut bad) else {
+            if (bad) {
+                return refuse(line, "no \"key: value\"");
+            }
+            continue;
+        };
+        if (!same(trimmed(line[..c.key]), "file".bytes())) {
+            continue;
+        }
+        let value = trimmed(line[c.value..c.end]);
+        let Some(e) = entry(value) else {
+            return refuse(value, "not a path and a mode that a package may have");
+        };
+        if (files != 0 && !before(list[lastAt..lastEnd], value[..e.path])) {
+            return refuse(value, "twice, or not in the paths' order");
+        }
+        var start = at + c.value;
+        while (blank(list[start])) {
+            start += 1;
+        }
+        lastAt = start;
+        lastEnd = start + e.path;
+        var st: [u64; 7] = [0; 7];
+        if (!path(mut name[..], string(root), value[..e.path])) {
+            return refuse(value, "the path is too long");
+        }
+        let rc = cosmo_lstat(borrow name[0] as *u8 as *CChar, borrow mut st[0] as *mut u64 as *mut cosmo_stat);
+        if (rc < 0) {
+            return failed(value[..e.path], rc);
+        }
+        let size = Ptr.toBorrow(borrow st[0] as *u64 as *cosmo_stat).size;
+        if (size > PACKAGE_MOST as u64 || bytes > PACKAGE_MOST) {
+            return refuse(value[..e.path], "more than the 64 MiB that a package may have");
+        }
+        files += 1;
+        bytes += BLOCK + rounded(truncate<usize>(size));
+    }
+    if (files == 0 || files > FILES) {
+        return refuse(string(package), if (files == 0) "no file" else "more than 4096 files");
+    }
+
+    let first = 64 + BLOCK + rounded(list.length + files * LINE_ROOM + 2 * LIBS * 80); // where the files begin
+    let r = room(first + bytes + 2 * (BLOCK + TRAILER) + 1);
+    let head = room(list.length + files * LINE_ROOM + 2 * LIBS * 80);
+    let lines = room(files * LINE_ROOM);
+    if (r.length == 0 || head.length == 0 || lines.length == 0) {
+        return refuse(string(out), "no memory");
+    }
+    var given = Libraries { names: [0; 2048], count: 0 };
+    var wanted = Libraries { names: [0; 2048], count: 0 };
+    var h: usize = 0; // in head
+    var l: usize = 0; // in lines
+    var end = first;  // in r
+    var seen: [bool; 3] = [false; 3];
+    let single: [StringView; 3] = ["name", "version", "summary"];
+    from = 0;
+    for (i in 0..list.length + 1) {
+        if (i < list.length && list[i] != NL) {
+            continue;
+        }
+        let line = list[from..i];
+        from = i + 1;
+        var bad = false;
+        let Some(c) = cut(line, mut bad) else {
+            continue;
+        };
+        let k = trimmed(line[..c.key]);
+        let value = trimmed(line[c.value..c.end]);
+        var known = false;
+        for (j in 0..3usize) {
+            if (same(k, single[j].bytes())) {
+                let fits = plain(
+                    value,
+                ) && value.length != 0 && value.length <= SUMMARY_MOST && (j != 0 || nameFits(value)) &&
+                    (j != 1 || versionFits(value));
+                // The manifest has them in this order, before anything else.
+                if (seen[j] || !fits || (j != 0 && !seen[j - 1])) {
+                    return refuse(line, "not a line that a package may have, or not here");
+                }
+                seen[j] = true;
+                known = true;
+                putLine(head, mut h, k, value);
+            }
+        }
+        if (known) {
+            continue;
+        }
+        if (!seen[2]) {
+            return refuse(line, "before the name, the version and the summary");
+        }
+        if (same(k, "depends".bytes())) {
+            if (!putNeed(head, mut h, value)) {
+                return refuse(line, "no dependency");
+            }
+        } else if (same(k, "provides".bytes()) || same(k, "requires".bytes())) {
+            if (!(if (k[0] == 0x70) keep(mut given, value) else keep(mut wanted, value))) {
+                return refuse(line, "no library's name");
+            }
+        } else if (same(k, "file".bytes())) {
+            let Some(e) = entry(value) else {
+                return refuse(line, "no file");
+            };
+            let p = value[..e.path];
+            if (!path(mut name[..], string(root), p)) {
+                return refuse(line, "the path is too long");
+            }
+            let most = r.length - 2 * (BLOCK + TRAILER);
+            if (end + BLOCK >= most) {
+                return refuse(p, "it changed while it was read");
+            }
+            let n = load(borrow name[0] as *u8 as *CChar, mut r[end + BLOCK..most]);
+            if (n < 0) {
+                return false;
+            }
+            let data = r[end + BLOCK..end + BLOCK + truncate<usize>(n)];
+            if (!libraries(data, mut given, mut wanted)) {
+                return refuse(p, "a library's name in it is not one that a package may have");
+            }
+            var digest: [u8; 64] = [0; 64];
+            sha512(borrow r[end + BLOCK] as *u8 as *void, data.length, borrow mut digest[0] as *mut u8);
+            put(lines, mut l, "file: ".bytes());
+            put(lines, mut l, p);
+            putByte(lines, mut l, 0x20);
+            putNumber(lines, mut l, e.mode, 8, 4);
+            putByte(lines, mut l, 0x20);
+            putNumber(lines, mut l, data.length as u64, 10, 1);
+            putByte(lines, mut l, 0x20);
+            putHex(lines, mut l, digest[..]);
+            putByte(lines, mut l, NL);
+            let next = end + BLOCK + rounded(data.length);
+            let size = data.length as u64;
+            header(mut r[end..end + BLOCK], p, size, e.mode);
+            end = next;
+        } else {
+            return refuse(line, "not a line that a package may have");
+        }
+    }
+    for (i in 0..given.count) {
+        putLine(head, mut h, "provides".bytes(), library(borrow given, i));
+    }
+    for (i in 0..wanted.count) {
+        if (!has(borrow given, library(borrow wanted, i))) {
+            putLine(head, mut h, "requires".bytes(), library(borrow wanted, i));
+        }
+    }
+    if (h == OVER || l == OVER || first - 64 - BLOCK < h + l) {
+        return refuse(string(package), "the manifest is too long");
+    }
+    let start = first - BLOCK - rounded(h + l);
+    header(mut r[start..start + BLOCK], "+MANIFEST".bytes(), (h + l) as u64, 0x1a4);
+    r[start + BLOCK..start + BLOCK + h].copyFrom(head[..h]);
+    r[start + BLOCK + h..start + BLOCK + h + l].copyFrom(lines[..l]);
+    end += 2 * BLOCK;
+    // The manifest's own signature, for the kernel: "The signed list" of the design. It is made beside the package.
+    let apart = room(64 + h + l + TRAILER);
+    apart[64..64 + h + l].copyFrom(r[start + BLOCK..start + BLOCK + h + l]);
+    seal(apart, 64, 64 + h + l, seed[..]);
+    r[end..end + TRAILER].copyFrom(apart[64 + h + l..]);
+    end += TRAILER;
+    if (end - start + TRAILER > PACKAGE_MOST) {
+        return refuse(string(out), "more than the 64 MiB that a package may have");
+    }
+    seal(r, start, end, seed[..]);
+    return save(out, r[start..end + TRAILER], 0x1a4);
+}
+
+/// Safety: the two are NUL-terminated strings.
+unsafe fn keygen(key: *CChar, pub_: *CChar) -> bool {
+    var st: [u64; 7] = [0; 7];
+    let rc = cosmo_lstat(key, borrow mut st[0] as *mut u64 as *mut cosmo_stat);
+    if (rc != -(COSMO_ENOENT as isize)) {
+        return if (rc < 0) failed(string(key), rc) else refuse(string(key), "there is a key already");
+    }
+    var seed: [u8; 32] = [0; 32];
+    let n = cosmo_getrandom(borrow mut seed[0] as *mut u8 as *mut void, 32);
+    if (n != 32) {
+        return refuse(string(key), "no random bytes");
+    }
+    var half: [u8; 32] = [0; 32];
+    ed25519_public(borrow seed[0] as *u8, borrow mut half[0] as *mut u8);
+    var hex: [u8; 80] = [0; 80];
+    var h: usize = 0;
+    putHex(mut hex[..], mut h, seed[..]);
+    putByte(mut hex[..], mut h, NL);
+    if (!save(key, hex[..h], 0x180)) {
+        return false;
+    }
+    h = 0;
+    putHex(mut hex[..], mut h, half[..]);
+    putByte(mut hex[..], mut h, NL);
+    return save(pub_, hex[..h], 0x1a4);
+}
+
+/// Safety: `argv` holds `argc` strings.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, PROG_MAIN_<name>)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    if (argc == 6 && same(string(argv.add(1).read() as *CChar), "pack".bytes())) {
+        return if (pack(
+            argv.add(2).read() as *CChar,
+            argv.add(3).read() as *CChar,
+            argv.add(4).read() as *CChar,
+            argv.add(5).read() as *CChar,
+        )) 0 else 1;
+    }
+    if (argc == 4 && same(string(argv.add(1).read() as *CChar), "keygen".bytes())) {
+        return if (keygen(argv.add(2).read() as *CChar, argv.add(3).read() as *CChar)) 0 else 1;
+    }
+    let usage = "usage: pkgpack pack KEY PACKAGE ROOT OUT | keygen KEY PUB\n";
+    let _ = cosmo_write(2, usage.ptr as *void, usage.length);
+    return 2;
+}

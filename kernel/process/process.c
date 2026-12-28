@@ -2491,7 +2491,7 @@ static bool in_group(const struct process *p, uint32_t pgid) { return p->pgid ==
 /* The real uid is read under the table's lock, as process_count_uid reads
  * it: setresuid writes it under the process's own, so a walk racing a uid
  * change sees the process under either id. */
-static bool of_user(const struct process *p, uint32_t ruid) { return p->cred.ruid == ruid; }
+static bool of_user(const struct process *p, uint32_t ruid) { return ruid == UINT32_MAX || p->cred.ruid == ruid; }
 
 struct process *process_group_next(pid_t pgid, pid_t after)
 {

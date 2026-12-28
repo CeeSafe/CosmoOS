@@ -101,7 +101,12 @@ PROG_DIR_mathtest := tests
 PROG_DIR_thrtest := tests
 PROG_DIR_cwdtest := tests
 
-USER_PROGRAMS := init $(USER_BIN_PROGRAMS) $(USER_SBIN_PROGRAMS)
+# Programs that only another program runs: /usr/lib/pkg/build, which `pkg build` is, and what it packs with.
+USER_LIB_PROGRAMS := pkgpack
+PROG_DIR_pkgpack := system
+PROG_EXTRA_SRCS_pkgpack := userland/system/ed25519sign.c userland/system/install_sha512.c
+
+USER_PROGRAMS := init $(USER_BIN_PROGRAMS) $(USER_SBIN_PROGRAMS) $(USER_LIB_PROGRAMS)
 ifeq ($(SELFTEST),1)
 USER_PROGRAMS += $(USER_TEST_PROGRAMS)
 endif
@@ -113,7 +118,7 @@ PROG_EXTRA_SRCS_svc := userland/lib/signedfile.c
 # userland/<dir>/<name>.cee in scripts/cee-gen.py's PORTS; roadmap 1.3 R2) is the C generated from it; freestanding
 # CeeSafe has no main, so it exports cosmo_program_main and the link names that main. CeeSafe's runtime and the
 # programs' panic hook are in libc.a (libc/libc.mk), for these and for a C program with a CeeSafe part.
-USER_CEE_PROGRAMS := hostname cosmo-tpm cosmo-done cosmo-programs cosmo-grow cosmo-seed cosmo-shrink netcfg nft ip sync syslogd vmmtest polltest trunctest \
+USER_CEE_PROGRAMS := hostname cosmo-tpm cosmo-done cosmo-programs cosmo-grow cosmo-seed cosmo-shrink netcfg nft ip pkgpack sync syslogd vmmtest polltest trunctest \
 	locktest mathtest
 prog_srcs = userland/$(PROG_DIR_$(1))/$(1).c $(PROG_EXTRA_SRCS_$(1))
 prog_ldflags = $(if $(filter $(1),$(USER_CEE_PROGRAMS)),--defsym=main=cosmo_program_main)
@@ -142,6 +147,7 @@ native_bin_name = $(if $(filter $(1),$(BUSYBOX_APPLETS)),cosmo-$(1),$(1))
 USER_ARCHIVE_ENTRIES := \
 	$(foreach p,$(USER_BIN_PROGRAMS),bin/$(call native_bin_name,$(p))=$(call prog_elf,$(p))) \
 	$(foreach p,$(USER_SBIN_PROGRAMS),sbin/$(p)=$(call prog_elf,$(p))) \
+	$(foreach p,$(USER_LIB_PROGRAMS),usr/lib/pkg/$(p)=$(call prog_elf,$(p))) usr/lib/pkg/build=$(ROOT)/pkg/build.sh \
 	sbin/cosmo-console=$(ROOT)/userland/system/cosmo-console.sh bin/cosmo-welcome=$(ROOT)/userland/system/cosmo-welcome.sh \
 	etc/profile=$(ROOT)/userland/etc/profile \
 	etc/rc=$(ROOT)/userland/etc/rc \

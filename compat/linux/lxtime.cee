@@ -768,7 +768,7 @@ unsafe fn prioNext(which: u32, id: u32, after: u32) -> *mut process {
             if (positive) {
                 p = process_group_next(id, from);
             }
-        } else {
+        } else if (id != 0xffffffff) { // -1 is no user, and process_user_next's word for all of them
             p = process_user_next(id, from);
         }
         if (p.isNull()) {

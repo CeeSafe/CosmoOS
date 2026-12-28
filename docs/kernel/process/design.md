@@ -992,7 +992,10 @@ members of group *g*" a well-defined set.
   signal reached anyone, so a shell interrupting a job is not made to
   care that one member belongs to root; the refusals surface only when
   every member refused. `kill(-1, ...)` -- every process -- is
-  `-EINVAL`: nothing here wants it.
+  `-EINVAL` for a native program: nothing here wants it. For a Linux one it
+  signals every process that the caller may, but for itself and init
+  (`killAll`, `compat/linux/sigcalls.cee`): `pkg build` ends what a build
+  left running by it, as the user who built.
 - **The walk.** `process_group_next(pgid, after)` returns the member
   with the smallest pid greater than `after`, referenced, with the table
   lock already dropped. The caller may therefore block, signal, or take

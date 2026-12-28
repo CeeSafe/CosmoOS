@@ -335,6 +335,74 @@ architectures:
 - `svc start sshd`, a key login to sshd (its version string, not
   dropbear's), and `scp` both ways.
 
+## Built on the system (roadmap 1.2 A3)
+
+`pkg build NAME` makes a package on CosmoOS from a port's recipe, with the
+system's own compiler, and signs it with a key of this system's.
+
+```text
+pkg keygen                       # once: /etc/pkg/build.key and /etc/pkg/keys/build.pub
+pkg install ports                # the recipes, under /usr/share/ports
+pkg build [--no-test] NAME|DIR   # the package: /var/lib/pkg/built/NAME-VERSION.cpk
+```
+
+**The recipe** is the format above with these keys more, which
+`tools/pkgbuild.py` does not take:
+
+```text
+source: https://zlib.net/zlib-1.4.tar.gz 02dd...   # repeatable: address, SHA-256
+patch: fix.diff                                    # repeatable: applied with -p1, in this order
+needs: make                                        # repeatable: like depends, but only for the build
+build: build.sh                                    # a script of the port's: sh -e, in the sources' directory
+test: test.sh                                      # one more, after it; not with --no-test
+staged: lib/libz.a 0644                            # repeatable: a file under the prefix that the build installed in
+staged: include/ 0644                              #   $STAGE, or every regular file of a directory
+```
+
+The scripts are given `STAGE` (where to install to), `PREFIX` (`/usr`),
+`PORT` (the port's directory, with the archives beside its files) and `CC`,
+and a home and a temporary directory of their own; nothing else of the
+caller's environment. An archive that holds one directory is entered. A
+`program:` is compiled by `cc -O2`.
+
+**The order.** Nothing of the port's runs before what it names was looked at:
+the recipe's own lines, the installed packages that `depends:` and `needs:`
+ask for, then every source, fetched by `cosmo-fetch` and compared with its
+SHA-256 before it is unpacked. A source is kept under
+`/var/lib/pkg/sources/SHA256`, so a second build fetches nothing; one that
+differs is not kept.
+
+**The build user.** Archives are unpacked, patches applied, scripts run and
+programs compiled by the user `pkgbuild`, which the first build makes, with no
+privilege (`priv -d all`), in `/var/lib/pkg/build`, which is gone afterwards.
+It can read what any user can. It cannot read the key, write outside its
+directory, or open a raw socket; it can use the network, and it shares the
+machine's process list. The next build is not run while one is under way.
+
+**From the stage to the package.** The files a package takes are named in the
+recipe, never found by looking. When the port's commands are done, every
+process of the build user is killed, so that nothing changes any more; then
+`tar`, still as that user, reads the named files, and root unpacks them into a
+directory of its own. A link that the build left in its stage therefore shows
+only what the build user could read. `/usr/lib/pkg/pkgpack`
+(`userland/system/pkgpack.cee`) packs from there: it refuses what is no
+regular file and every path that a package may not have, takes libraries'
+names from the ELF files as `pkgbuild.py` does, and writes the same bytes as
+`pkgbuild.py pack` for the same files and key (`tests/host/test_pkgpack.py`).
+
+**The key.** `pkg keygen` makes an Ed25519 key, readable by root alone, and
+puts its public half where `pkg` looks for the keys it trusts. The system's
+own packages are therefore installed like any other, and another system
+refuses them until its operator copies `build.pub`. Whoever is root can sign:
+the key says that a package was made here, not that it is good. The kernel
+knows only the keys it was built with, so where only signed programs run,
+those of such a package do not.
+
+It is two programs beside `pkg`: `/usr/lib/pkg/build`, a script
+(`pkg/build.sh`), which `pkg build` and `pkg keygen` run (`pkg/build.cee`), and
+`pkgpack`. A package's bytes are not promised to be the same on another
+system: a build sees this one's compiler, clock and packages.
+
 ## `pkg` on the target (`pkg/`)
 
 ```text
@@ -641,6 +709,8 @@ confined (no `..`, no absolute paths, nothing under `/boot`, `/dev`,
 `remove`, unless `-n`) needs the `sys_admin` privilege (roadmap M5),
 which `pkg` reads from `/proc/self/status`; `update` and the queries do
 not. The key ring directory is trusted content of the root filesystem.
+`pkg keygen` adds this system's own key to it; what a port's build may do
+is above ("Built on the system").
 A network repository's server is authenticated by its certificate and its
 index by the signature; replay and withholding are bounded by the index's
 serial and expiry (PK10).
@@ -657,9 +727,8 @@ every `pkg/repo/*` file across two builds.
 
 - Rollback: keep the previous version's package file in
   `/var/cache/pkg` and the previous manifest; `pkg rollback NAME`.
-- Recipe keys `source:` (URL), `checksum:`, `patches:`, `build:` steps,
-  and a ports tree of third-party software once a compiler runs on the
-  target.
+- More ports in the tree that the system builds itself, and a build that
+  cannot see the system's processes or its network (namespaces).
 - Key rotation
   (several keys in the ring already work; revocation lists do not
   exist), delta packages.

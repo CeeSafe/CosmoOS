@@ -603,8 +603,9 @@ static int update_repo(const struct repo *r, int *count)
  * except that a repository that could not be reached (no network, an HTTP
  * error) is only reported when another one was updated: an offline system
  * still updates from its disk. */
-static int cmd_update(void)
+static int cmd_update(int argc, char **argv)
 {
+    (void)argc, (void)argv;
     int nrepos = repos_load();
     if (nrepos < 0)
         return EXIT_FAILED;
@@ -2077,8 +2078,9 @@ static int cmd_rollback(int argc, char **argv)
 
 /* --- queries ----------------------------------------------------------------- */
 
-static int cmd_list(void)
+static int cmd_list(int argc, char **argv)
 {
+    (void)argc, (void)argv;
     int n;
     char (*names)[PKG_NAME_MAX] = installed_all(&n);
     for (int i = 0; i < n; i++) {
@@ -2208,16 +2210,31 @@ static void usage(void)
             "       pkg remove [-n] [-f] NAME...\n"
             "       pkg upgrade [-n] [NAME...]\n"
             "       pkg rollback NAME\n"
-            "       pkg list | info NAME... | search [TEXT...] | verify [NAME...]\n");
+            "       pkg list | info NAME... | search [TEXT...] | verify [NAME...]\n"
+            "       pkg build [--no-test] NAME|DIR | pkg keygen\n");
 }
+
+/* What a command runs, and whether it takes the lock (not with -n) and
+ * changes what is installed, which is PRIV_SYS_ADMIN's; update, the queries
+ * and -n runs are anyone's. */
+static const struct {
+    const char *name;
+    int (*run)(int argc, char **argv);
+    bool locks, changes;
+} g_commands[] = {
+    { "update", cmd_update, true, false },    { "install", cmd_install, true, true },
+    { "remove", cmd_remove, true, true },     { "upgrade", cmd_upgrade, true, true },
+    { "rollback", cmd_rollback, true, true }, { "list", cmd_list, false, false },
+    { "info", cmd_info, false, false },       { "search", cmd_search, false, false },
+    { "verify", cmd_verify, false, false },
+};
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) {
-        usage();
-        return EXIT_USAGE;
-    }
-    const char *cmd = argv[1];
+    const char *cmd = argc < 2 ? "" : argv[1];   /* what is no command ends in usage(), below */
+    int status = strcmp(cmd, "build") == 0 || strcmp(cmd, "keygen") == 0 ? pkg_build(argv + 1) : -1;
+    if (status >= 0)
+        return status;
     int i = 2;
     for (; i < argc && argv[i][0] == '-'; i++) {
         if (strcmp(argv[i], "-n") == 0)
@@ -2236,47 +2253,23 @@ int main(int argc, char **argv)
     argc -= i;
     argv += i;
 
-    bool mutating = strcmp(cmd, "update") == 0 || strcmp(cmd, "install") == 0 || strcmp(cmd, "remove") == 0 ||
-                    strcmp(cmd, "upgrade") == 0 || strcmp(cmd, "rollback") == 0;
-    /* Changing what is installed is PRIV_SYS_ADMIN's; update, the queries
-     * and -n runs are anyone's. */
-    bool changes = strcmp(cmd, "install") == 0 || strcmp(cmd, "remove") == 0 || strcmp(cmd, "upgrade") == 0 ||
-                   strcmp(cmd, "rollback") == 0;
-    if (changes && !g_dry_run && !holds_priv("sys_admin")) {
+    size_t c = 0;
+    while (c < sizeof(g_commands) / sizeof(g_commands[0]) && strcmp(cmd, g_commands[c].name) != 0)
+        c++;
+    if (c == sizeof(g_commands) / sizeof(g_commands[0])) {
+        usage();
+        return EXIT_USAGE;
+    }
+    if (g_commands[c].changes && !g_dry_run && !holds_priv("sys_admin")) {
         fprintf(stderr, "pkg: %s needs the sys_admin privilege (this process lacks it)\n", cmd);
         return EXIT_FAILED;
     }
-    if (db_init() < 0)
+    bool locks = g_commands[c].locks && !g_dry_run;
+    if (db_init() < 0 || keys_load() < 0 || (locks && lock_acquire() < 0))
         return EXIT_FAILED;
-    if (keys_load() < 0)
-        return EXIT_FAILED;
-    if (mutating && !g_dry_run && lock_acquire() < 0)
-        return EXIT_FAILED;
-    int rc;
-    if (strcmp(cmd, "update") == 0)
-        rc = cmd_update();
-    else if (strcmp(cmd, "install") == 0)
-        rc = cmd_install(argc, argv);
-    else if (strcmp(cmd, "remove") == 0)
-        rc = cmd_remove(argc, argv);
-    else if (strcmp(cmd, "upgrade") == 0)
-        rc = cmd_upgrade(argc, argv);
-    else if (strcmp(cmd, "rollback") == 0)
-        rc = cmd_rollback(argc, argv);
-    else if (strcmp(cmd, "list") == 0)
-        rc = cmd_list();
-    else if (strcmp(cmd, "info") == 0)
-        rc = cmd_info(argc, argv);
-    else if (strcmp(cmd, "search") == 0)
-        rc = cmd_search(argc, argv);
-    else if (strcmp(cmd, "verify") == 0)
-        rc = cmd_verify(argc, argv);
-    else {
-        usage();
-        rc = EXIT_USAGE;
-    }
+    int rc = g_commands[c].run(argc, argv);
     tx_end();   /* done or failed: either way not undone at the next boot */
-    if (mutating && !g_dry_run)
+    if (locks)
         lock_release();
     fflush(stdout);
     return rc;

@@ -727,7 +727,7 @@ int process_setsid(pid_t *out);
  * is dropped before it returns, so the caller may block, signal or take
  * any other lock while it holds the member. */
 struct process *process_group_next(pid_t pgid, pid_t after);
-/* The same walk over the processes whose real uid is `ruid`. */
+/* The same walk over the processes whose real uid is `ruid`, or all of them for -1, which is nobody's. */
 struct process *process_user_next(uint32_t ruid, pid_t after);
 /* True when at least one process of group `pgid` is in session `sid`.
  * An empty group belongs to no session and answers false. */

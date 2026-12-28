@@ -13,6 +13,7 @@
  *   sched   sched_*, getcpu, membarrier's query, prctl's names
  *   memory  madvise(MADV_DONTNEED), mlock and its family
  *   caps    capget, capset
+ *   everyone  every process of a user's signalled at once, on CosmoOS alone
  *   socket  getsockopt's SO_TYPE, SO_DOMAIN, SO_PROTOCOL and SO_ACCEPTCONN
  *   clock   adjtimex, clock_adjtime
  *   others  what a user is told of names in another's directory: mkdir -p
@@ -27,6 +28,8 @@
 #define N(x86, generic) generic
 #endif
 #define NR_sendfile N(40, 71)
+#define NR_uname N(63, 160)
+#define NR_geteuid N(107, 175)
 #define NR_copy_file_range N(326, 285)
 #define NR_preadv N(295, 69)
 #define NR_pwritev N(296, 70)
@@ -672,6 +675,50 @@ static void others(void)
     CHECK(sc3(LX_unlinkat, -100, DIR "/shut", 0x200) == 0 && sc3(LX_unlinkat, -100, DIR, 0x200) == 0);
 }
 
+/* A signal to every process there is. Not on Linux, where this test may be run on somebody's own machine: only where uname
+ * says CosmoOS, and only as a user nobody else is, checked after the change. Three children asleep are ended, and neither
+ * their parent nor this program, which is root's. */
+static int only_here(void)
+{
+    static char names[390];
+    return sc1(NR_uname, names) == 0 && names[195] == 'C' && names[196] == 'o' && names[197] == 's' && names[198] == 'm' &&
+           sc0(NR_getuid) == 54321 && sc0(NR_geteuid) == 54321;
+}
+
+static void everyone_child(void)
+{
+    long ids[3];
+    if (!only_here())
+        return;
+    for (int i = 0; i < 3; i++) {
+        ids[i] = child();
+        if (ids[i] == 0)
+            for (;;)
+                nap(1000);
+    }
+    CHECK(sc2(NR_kill, -1, 99) == -E_INVAL && sc2(NR_kill, -1, 0) == 0);
+    CHECK(sc2(NR_kill, -1, 15) == 0);
+    for (int i = 0; i < 3; i++) {
+        int st = 0;
+        CHECK(sc4(LX_wait4, ids[i], &st, 0, 0) == ids[i] && (st & 0x7f) == 15);
+    }
+    CHECK(sc2(NR_kill, -1, 15) == 0);   /* nobody left who could be signalled: no error, as on Linux */
+}
+
+static void everyone(void)
+{
+    int st = 0;
+    long id = child();
+    if (id == 0) {
+        g_failed = 0;
+        sc3(LX_setresgid, 54321, 54321, 54321);
+        sc3(LX_setresuid, 54321, 54321, 54321);
+        everyone_child();
+        sc1(LX_exit_group, g_failed);
+    }
+    CHECK(sc4(LX_wait4, id, &st, 0, 0) == id && st == 0);
+}
+
 static void part(const char *name, void (*fn)(void))
 {
     int before = g_failed;
@@ -696,6 +743,7 @@ int main(int argc, char **argv)
     part("caps", caps);
     part("socket", sockets);
     part("clock", clocks);
+    part("everyone", everyone);
     part("others", others);
     sc3(LX_unlinkat, -100, one, 0);
     sc3(LX_unlinkat, -100, two, 0);

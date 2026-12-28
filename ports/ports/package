@@ -1,0 +1,6 @@
+# ports: the package (ports/ports/README.md; docs/pkg/design.md, "Built on the system").
+# Paths are in the tree that ports.mk makes, and are installed at the same path.
+name: ports
+version: 1.0
+summary: Recipes that pkg build makes packages of on this system
+file: usr/share/ports/ 0644
