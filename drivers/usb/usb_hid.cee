@@ -96,7 +96,10 @@ const INPUT_RELATIVE: u32 = 0x04;
 struct Field {
     at: u32;
     size: u32;
-    /// The least and the most of what it says: a place is told between them.
+}
+
+/// The least and the most that a field says: a place is told between them.
+struct Span {
     low: i64;
     high: i64;
 }
@@ -108,6 +111,8 @@ struct Layout {
     x: Field;
     y: Field;
     wheel: Field;
+    across: Span; // x's, and y's
+    along: Span;
     buttons: [Field; 8];
     /// The motion is a place and not a distance.
     absolute: bool;
@@ -115,12 +120,13 @@ struct Layout {
     longest: u32;
 }
 
-const NOWHERE: Field = Field { at: 0, size: 0, low: 0, high: 0 };
+const NOWHERE: Field = Field { at: 0, size: 0 };
+const NO_SPAN: Span = Span { low: 0, high: 0 };
 
 fn emptyLayout(id: u8) -> Layout {
     return Layout {
-        id: id, x: NOWHERE, y: NOWHERE, wheel: NOWHERE, buttons: [NOWHERE; 8], absolute: false,
-        longest: 0,
+        id: id, x: NOWHERE, y: NOWHERE, wheel: NOWHERE, across: NO_SPAN, along: NO_SPAN, buttons: [NOWHERE; 8],
+        absolute: false, longest: 0,
     };
 }
 
@@ -128,10 +134,10 @@ fn emptyLayout(id: u8) -> Layout {
 fn bootLayout() -> Layout {
     var l = emptyLayout(0);
     for (i in 0..3u32) {
-        l.buttons[i as usize] = Field { at: i, size: 1, low: 0, high: 1 };
+        l.buttons[i as usize] = Field { at: i, size: 1 };
     }
-    l.x = Field { at: 8, size: 8, low: -127, high: 127 };
-    l.y = Field { at: 16, size: 8, low: -127, high: 127 };
+    l.x = Field { at: 8, size: 8 };
+    l.y = Field { at: 16, size: 8 };
     l.longest = 3;
     return l;
 }
@@ -301,7 +307,8 @@ fn reportOf(d: Slice<u8>, id: u8, next: borrow mut u32) -> Layout? {
                         place(
                             mut out,
                             usageOf(borrow l, g.page, i),
-                            Field { at: bits[r] + i * g.size, size: g.size, low: g.low, high: g.high },
+                            Field { at: bits[r] + i * g.size, size: g.size },
+                            Span { low: g.low, high: g.high },
                             v,
                         );
                     }
@@ -332,12 +339,14 @@ fn signedOf(v: u32, n: usize) -> i64 {
 }
 
 /// Records field `f` of an input with `flags`, if its usage is one this driver wants and it is the first of that usage.
-fn place(out: borrow mut Layout, usage: u32, f: Field, flags: u32) {
+fn place(out: borrow mut Layout, usage: u32, f: Field, span: Span, flags: u32) {
     if (usage == USAGE_X && out.x.size == 0) {
         out.x = f;
+        out.across = span;
         out.absolute = (flags & INPUT_RELATIVE) == 0;
     } else if (usage == USAGE_Y && out.y.size == 0) {
         out.y = f;
+        out.along = span;
     } else if (usage == USAGE_WHEEL && out.wheel.size == 0) {
         out.wheel = f;
     } else if (usage >= USAGE_BUTTON_1 && usage < USAGE_BUTTON_1 + 8) {
@@ -365,13 +374,13 @@ fn valueOf(r: Slice<u8>, f: Field) -> i64 {
 }
 
 /// The place that field `f` of report `r` says, of the whole way from 0 to 65535.
-fn placeOf(r: Slice<u8>, f: Field) -> u16 {
+fn placeOf(r: Slice<u8>, f: Field, span: Span) -> u16 {
     var v = valueOf(r, f);
-    if (v < 0 && f.low >= 0) {
+    if (v < 0 && span.low >= 0) {
         v += truncate<i64>((1 as u64) << f.size); // a field without a sign
     }
-    let at = if (v < f.low) f.low else if (v > f.high) f.high else v;
-    return truncate<u16>((at - f.low) * 65535 / (f.high - f.low));
+    let at = if (v < span.low) span.low else if (v > span.high) span.high else v;
+    return truncate<u16>((at - span.low) * 65535 / (span.high - span.low));
 }
 
 fn within(v: i64, most: i64) -> i64 => if (v > most) most else if (v < -most) -most else v;
@@ -465,8 +474,8 @@ fn mouseReport(l: borrow Layout, r: Slice<u8>, last: borrow [u8; 8]) -> [u8; 8] 
     }
     let wheel = truncate<i8>(within(valueOf(r, l.wheel), 127));
     if (l.absolute) {
-        let x = placeOf(r, l.x);
-        let y = placeOf(r, l.y);
+        let x = placeOf(r, l.x, l.across);
+        let y = placeOf(r, l.y, l.along);
         let now = [buttons, truncate<u8>(x), truncate<u8>(x >> 8), truncate<u8>(y), truncate<u8>(y >> 8), 0, 0, 0];
         if (now != *last || wheel != 0) {
             let _ = unsafe { input_pointer_at(buttons, x, y, wheel) };
@@ -706,7 +715,7 @@ unsafe fn prepare(udev: *mut usb_device, d: borrow usb_interface_descriptor) -> 
     }
     let bootMouse = boot && d.bInterfaceProtocol == PROTOCOL_MOUSE;
     let l = readLayout(udev, number) ?? emptyLayout(0);
-    if (l.absolute && (l.x.high <= l.x.low || l.y.high <= l.y.low)) {
+    if (l.absolute && (l.across.high <= l.across.low || l.along.high <= l.along.low)) {
         klog(KLOG_INFO, "usb-hid: %s: a pointer that does not say how far it goes; not driven\0".ptr as *CChar, name);
         return null;
     }
