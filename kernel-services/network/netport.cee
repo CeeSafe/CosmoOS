@@ -1,0 +1,346 @@
+// netport.cee - /dev/net/port: a virtual machine's place on a network that the machine is on
+// (docs/kernel-services/network/netns.md, "A virtual machine on the LAN"), in CeeSafe.
+//
+// An open is a network card's cable for one guest, as /dev/net/tap's is, but it leads to the network itself: the guest
+// has its own hardware address there and gets its own IP address from whoever gives them out, and neither the machine's
+// address translation nor its firewall is between. The first write says where, as one line:
+//
+//     eth0 52:54:00:12:34:56
+//
+// a network card or a bridge of the machine's, and the guest's hardware address. A card that is no bridge's port yet
+// becomes one of a bridge that is made for it, and goes when its last guest has (netdev.cee, bridge_attach); the machine
+// keeps its address and connections on the card all the while. After that line each write is a frame of the guest's, and
+// each read one for it. The last close takes the guest off the network.
+
+@header(
+    "kernel/cred.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/mbuf.h", "kernel/mutex.h",
+    "kernel/net/tap.h", "kernel/netif.h", "kernel/random.h", "kernel/vfs.h", "uapi/cosmo/syscall.h",
+)
+extern "C" {
+    struct netif {
+        port: AtomicUSize;
+    }
+    struct mbuf;
+    struct tap;
+    struct waitqueue;
+    struct vnode;
+    struct credentials;
+    struct file {
+        priv: *mut void;
+    }
+    struct chrdev_ops {
+        open: extern "C" fn(*mut vnode, *mut file) -> i32;
+        release: extern "C" fn(*mut vnode, *mut file);
+        open_priv: u32;
+        read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
+        write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
+        ready: extern "C" fn(*mut vnode, *mut file) -> u32;
+        poll_wq: extern "C" fn(*mut vnode, *mut file, u32) -> *mut waitqueue;
+        set_nonblock: extern "C" fn(*mut vnode, *mut file, i32) -> i32;
+    }
+    @cvalue("KMEM_ZERO")
+    const KMEM_ZERO: u32 = 1;
+    @cvalue("EPERM")
+    const EPERM: i32 = 1;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("EMSGSIZE")
+    const EMSGSIZE: i32 = 90;
+    @cvalue("ENETUNREACH")
+    const ENETUNREACH: i32 = 101;
+    @cvalue("ENOTCONN")
+    const ENOTCONN: i32 = 107;
+    @cvalue("COSMO_IO_READABLE")
+    const READABLE: u32 = 1;
+    @cvalue("COSMO_IO_WRITABLE")
+    const WRITABLE: u32 = 2;
+    fn random_get_bytes(buf: *mut void, n: usize);
+    fn m_freem(m: *mut mbuf);
+    fn m_length(m: *mbuf) -> u32;
+    fn m_copydata(m: *mbuf, off: u32, len: u32, to: *mut void) -> bool;
+    fn netif_find(name: *CChar) -> *mut netif;
+    fn netif_put(nif: *mut netif);
+    fn tap_create(name: *CChar, ip: u32, mask: u32, mac: *u8) -> *mut tap;
+    fn tap_destroy(t: *mut tap);
+    fn tap_inject(t: *mut tap, frame: *void, len: u32) -> i32;
+    fn tap_recv_wait(t: *mut tap, nonblock: bool, out: *mut *mut mbuf) -> i32;
+    fn tap_ready(t: *mut tap) -> u32;
+    fn tap_poll_wq(t: *mut tap) -> *mut waitqueue;
+    fn tap_netif(t: *mut tap) -> *mut netif;
+    fn cred_current() -> *credentials;
+    fn cred_has(c: *credentials, privilege: u32) -> bool;
+    fn io_nonblocking(nonblock: bool) -> bool;
+    fn file_nonblocking(f: *file) -> bool;
+    fn file_set_nonblock(f: *mut file, on: i32) -> i32;
+    fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
+}
+
+@header("kernel/audit_types.h")
+extern "C" {
+    fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
+}
+
+extern "C" {
+    /// netns.cee: the network that the calling thread acts in.
+    fn netns_here() -> u32;
+    /// netdev.cee: `tap` onto the network that the interface `name` is on, and off it.
+    fn bridge_attach(name: *CChar, tap: *mut netif, mac: *u8) -> i32;
+    fn bridge_detach(tap: *mut netif);
+}
+
+/// cred.h's privileges.
+const PRIV_NET: u32 = 1 << 2;
+const PRIV_DEVICE: u32 = 1 << 5;
+const ETH_HLEN: usize = 14;
+/// The most of these interfaces that are looked for a free name among: a network has no more (NETIF_MAX).
+const NAMES: u32 = 32;
+
+/// struct file::priv.
+@repr(C)
+struct Guest {
+    tap: AtomicUSize; // 0 until the first write has said where
+    lock: mutex;      // held by that write
+    mac: [u8; 6];     // the guest's, set before `tap`
+}
+
+/// Safety: `f` is an open file of /dev/net/port.
+unsafe fn guestOf(f: *mut file) -> *mut Guest => Ptr.toBorrow(f as *file).priv as *mut Guest;
+
+/// The open's interface, or null while it has none.
+/// Safety: as guestOf.
+unsafe fn tapOf(f: *mut file) -> *mut tap =>
+    Ptr.toBorrow(guestOf(f) as *Guest).tap.loadWith(LoadOrdering.Acquire) as *mut tap;
+
+/// A cable that leads nowhere yet. From a network of its own it is refused: the cards are the machine's.
+/// Safety: `f` is the file being opened.
+@callback
+unsafe fn open(vn: *mut vnode, f: *mut file) -> i32 {
+    if (netns_here() != 0) {
+        return -EPERM;
+    }
+    let g = kmalloc(layoutOf<Guest>().size, KMEM_ZERO) as *mut Guest;
+    if (g.isNull()) {
+        return -ENOMEM;
+    }
+    mutex_init(borrow mut Ptr.toBorrowMut(g).lock as *mut mutex, "net-port\0".ptr as *CChar);
+    Ptr.toBorrowMut(f).priv = g as *mut void;
+    return 0;
+}
+
+/// Safety: `f` is the file closing.
+@callback
+unsafe fn release(vn: *mut vnode, f: *mut file) {
+    let g = guestOf(f);
+    if (g.isNull()) {
+        return;
+    }
+    let t = tapOf(f);
+    if (!t.isNull()) {
+        bridge_detach(tap_netif(t));
+        tap_destroy(t);
+    }
+    kfree(g as *mut void);
+    Ptr.toBorrowMut(f).priv = 0 as *mut void;
+}
+
+fn digit(c: u8) -> u8? {
+    if (c >= 48 && c <= 57) {
+        return Some(c - 48);
+    }
+    let lower = c | 32;
+    return if (lower >= 97 && lower <= 102) Some(lower - 87) else null;
+}
+
+/// "NAME XX:XX:XX:XX:XX:XX", with or without a newline: the name's length and the address, one station's own.
+fn parse(line: Slice<u8>, mac: borrow mut [u8; 6]) -> usize? {
+    var end = line.length;
+    if (end > 0 && line[end - 1] == 10) {
+        end -= 1;
+    }
+    if (end < 19 || end > 33 || line[end - 18] != 32) {
+        return null;
+    }
+    let at = end - 17;
+    var any: u8 = 0;
+    for (i in 0..6usize) {
+        let high = digit(line[at + 3 * i]) ?? { return null; };
+        let low = digit(line[at + 3 * i + 1]) ?? { return null; };
+        if (i < 5 && line[at + 3 * i + 2] != 58) {
+            return null;
+        }
+        mac[i] = (high << 4) | low;
+        any |= mac[i];
+    }
+    for (c in line[..end - 18]) {
+        if (c <= 32) {
+            return null;
+        }
+    }
+    return if (any == 0 || (mac[0] & 1) != 0) null else Some(end - 18);
+}
+
+/// An interface for a guest, by the first name of ours that is free.
+/// Safety: thread context.
+unsafe fn make() -> *mut tap {
+    var mac: [u8; 6] = [0; 6]; // the interface's own, which nobody is ever sent anything at
+    random_get_bytes(borrow mut mac as *mut [u8; 6] as *mut void, 6);
+    mac[0] = (mac[0] & 0xfe) | 2;
+    for (k in 0..NAMES) {
+        var name: [u8; 16] = [0; 16];
+        var w = TextWriter.create(mut name[..15]);
+        w.text("port");
+        w.decimal(k as u64);
+        let there = netif_find(borrow name as *[u8; 16] as *CChar);
+        if (!there.isNull()) {
+            netif_put(there);
+            continue;
+        }
+        let t = tap_create(borrow name as *[u8; 16] as *CChar, 0, 0, borrow mac as *[u8; 6] as *u8);
+        if (!t.isNull()) {
+            return t; // else somebody took the name meanwhile, or there is no memory
+        }
+    }
+    return 0 as *mut tap;
+}
+
+/// The first write: the guest gets its place. It is there whole or not at all, and can be asked for again after a refusal.
+/// Safety: `f` is an open file; `line` is what was written.
+unsafe fn joinNetwork(f: *mut file, line: Slice<u8>) -> i32 {
+    if (netns_here() != 0) {
+        return -EPERM; // a handle that somebody of the machine's network handed on
+    }
+    if (!cred_use(PRIV_NET, "put a guest on a network\0".ptr as *CChar, 0 as *CChar)) {
+        return -EPERM;
+    }
+    var mac: [u8; 6] = [0; 6];
+    let n = parse(line, mut mac) ?? { return -EINVAL; };
+    var name: [u8; 16] = [0; 16];
+    if (n > 15) {
+        return -EINVAL;
+    }
+    name[..n].copyFrom(line[..n]);
+    let g = Ptr.toBorrowMut(guestOf(f));
+    let lock = borrow mut g.lock as *mut mutex;
+    mutex_lock(lock);
+    if (g.tap.load() != 0) { // two at once: the other one's
+        mutex_unlock(lock);
+        return -EINVAL;
+    }
+    let t = make();
+    var rc = if (t.isNull()) -ENOMEM else bridge_attach(
+        borrow name as *[u8; 16] as *CChar, tap_netif(t), borrow mac as *[u8; 6] as *u8,
+    );
+    if (rc == 0) {
+        g.mac = mac;
+        g.tap.storeWith(t as usize, StoreOrdering.Release);
+    } else {
+        tap_destroy(t);
+    }
+    mutex_unlock(lock);
+    return rc;
+}
+
+/// The line that says where, and then a frame of the guest's with each write. One from another address than the guest's
+/// is dropped, as a frame is that a cable loses: nobody on a network is somebody else.
+/// Safety: `f` is an open file; `buf` points to `len` readable bytes.
+@callback
+unsafe fn write(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
+    if (!cred_has(cred_current(), PRIV_DEVICE)) {
+        return -EPERM as i64; // a handle may outlive the privilege that opened it
+    }
+    let bytes = Slice.fromRaw(buf as *u8, len);
+    let t = tapOf(f);
+    if (t.isNull()) {
+        let rc = joinNetwork(f, bytes);
+        return if (rc != 0) rc as i64 else truncate<i64>(len);
+    }
+    if (len < ETH_HLEN || len > 65535) {
+        return -EMSGSIZE as i64;
+    }
+    if (Ptr.toBorrow(tap_netif(t) as *netif).port.loadWith(LoadOrdering.Acquire) == 0) {
+        return -ENETUNREACH as i64; // somebody took its bridge away: the machine itself is not what it was plugged into
+    }
+    let mac = Ptr.toBorrow(guestOf(f) as *Guest).mac;
+    if (bytes[6..12] != mac[..]) {
+        return truncate<i64>(len);
+    }
+    let rc = tap_inject(t, buf, truncate<u32>(len));
+    return if (rc != 0) rc as i64 else truncate<i64>(len);
+}
+
+/// One frame for the guest; as /dev/net/tap's, 0 when a non-blocking open has none.
+/// Safety: `f` is an open file; `buf` has room for `len` bytes.
+@callback
+unsafe fn read(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
+    if (!cred_has(cred_current(), PRIV_DEVICE)) {
+        return -EPERM as i64;
+    }
+    let t = tapOf(f);
+    if (t.isNull()) {
+        return -ENOTCONN as i64;
+    }
+    var m = 0 as *mut mbuf;
+    let rc = tap_recv_wait(t, io_nonblocking(file_nonblocking(f as *file)), borrow mut m as *mut *mut mbuf);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    if (m.isNull()) {
+        return 0;
+    }
+    let length = m_length(m as *mbuf);
+    if (length as usize > len) {
+        m_freem(m);
+        return -EMSGSIZE as i64;
+    }
+    m_copydata(m as *mbuf, 0, length, buf);
+    m_freem(m);
+    return length as i64;
+}
+
+/// Safety: `f` is an open file.
+@callback
+unsafe fn ready(vn: *mut vnode, f: *mut file) -> u32 {
+    let t = tapOf(f);
+    return if (t.isNull()) WRITABLE else tap_ready(t);
+}
+
+/// Safety: `f` is an open file.
+@callback
+unsafe fn pollWq(vn: *mut vnode, f: *mut file, events: u32) -> *mut waitqueue {
+    let t = tapOf(f);
+    if (t.isNull() || (events & READABLE) == 0) {
+        return 0 as *mut waitqueue; // nothing comes before it has a place; always writable
+    }
+    return tap_poll_wq(t);
+}
+
+/// Safety: `f` is an open file.
+@callback
+unsafe fn setNonblock(vn: *mut vnode, f: *mut file, on: i32) -> i32 => file_set_nonblock(f, on);
+
+static mut OPS: chrdev_ops = chrdev_ops {
+    open: open,
+    release: release,
+    open_priv: PRIV_DEVICE,
+    read_file: read,
+    write_file: write,
+    ready: ready,
+    poll_wq: pollWq,
+    set_nonblock: setNonblock,
+};
+static mut NODE: usize = 0;
+
+/// The node, at boot; 0 or the errno.
+/// Safety: once, from tap_dev_init, which made /dev/net.
+@export("netport_init")
+unsafe fn init() -> i32 {
+    var node = 0 as *mut vnode;
+    let rc = ramfs_mkchr(
+        "/dev/net/port\0".ptr as *CChar, 384, borrow OPS as *chrdev_ops, 0 as *mut void,
+        borrow mut node as *mut *mut vnode,
+    );
+    NODE = node as usize;
+    return rc;
+}

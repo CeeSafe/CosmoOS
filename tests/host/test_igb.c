@@ -363,6 +363,7 @@ uint32_t sim_rd32(const void *a, uint64_t off)
     case 0x0010: return S.device == 0x157B ? 0 : 0x200;   /* a part with no settings memory never says it is done */
     case 0x0018: return S.ctrl_ext;
     case 0x0020: return S.mdic;
+    case 0x0100: return S.rctl;
     case 0x00C0:
         v = S.icr;
         S.icr = 0;
@@ -984,6 +985,16 @@ static void test_device_reset(void)
         EXPECT(logged("eth1: the device was reset; restarting the device"));
         EXPECT(memcmp(&S.ral, S.mac, 4) == 0 && S.negotiations == 2);
         works_again(2);
+        /* A bridge's port hears frames for any address, after a restart too, and only its own when it has left. */
+        EXPECT(g_nif->ops->promisc(g_nif, true) == 0 && S.rctl == 0x0400801A);
+        raise_cause(DRSTA);
+        deliver_irqs();
+        EXPECT(!run_worker(1) && S.negotiations == 3 && S.rctl == 0x0400801A);
+        EXPECT(g_nif->ops->promisc(g_nif, false) == 0 && S.rctl == 0x04008012);
+        raise_cause(DRSTA);
+        deliver_irqs();
+        EXPECT(g_nif->ops->promisc(g_nif, true) == 0);   /* while the device waits for its restart */
+        EXPECT(!run_worker(1) && S.negotiations == 4 && S.rctl == 0x0400801A);
         teardown();
     }
 }

@@ -1399,8 +1399,9 @@ each other over routed IP as adjacent-subnet machines do — connectivity, not
 visibility — *when policy allows it*: the forwarding firewall ("A forwarding
 firewall", below) now drops inter-guest traffic by default and a rule opens
 it, so this unit's routing is the mechanism and that unit's policy decides
-its use. An L2 bridge sharing one subnet and per-guest limits beyond the NAT
-quota are later units.
+its use. A guest on a shared subnet, a card's or a bridge's, is
+`/dev/net/port`'s (`netns.md`); per-guest limits beyond the NAT quota are a
+later unit.
 
 ## A runtime network control channel (`tap.c`, `nat.c`; audit unit "configuring the guest's network at runtime")
 

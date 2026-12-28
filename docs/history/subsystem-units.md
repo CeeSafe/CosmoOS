@@ -5747,3 +5747,16 @@ See the [history index](README.md).
     is no longer wanted is given up.
   - Self-tests `hv-guest-fault` (`guest_fault.S`) and `hv-guest-nmi` (`guest_nmi.S`); `tools/guest-fault-probe.py`.
   - Backlog VIRT-22 closed; VIRT-23 opened. Report: `docs/audit/2026-12-28-guest-fault-report.md`.
+- **A virtual machine on a card's network** (2026-12-28, `bridge-device`):
+  - A network card can be a bridge's port (`netif_ops.promisc`; `igb` and `netvsc`). The machine keeps its address, lease
+    and routes on the card, and is on the bridge by it.
+  - `/dev/net/port`: a guest's place on a card's or a bridge's network, by one line, `eth0 52:54:00:12:34:56`. The kernel
+    makes a card's bridge with its first guest and takes it away with the last. A guest speaks from its own hardware
+    address alone.
+  - A frame that `ether_output` pads leaves with its checksum finished: QEMU's 82576 counted the padding in it, and a boot
+    with `QEMU_NIC=igb` failed at `net-harness`.
+  - An answer of the Hyper-V host that comes too late is no longer taken for the next request's.
+  - Self-test program `porttest` (`userland/tests/porttest.cee`), host tests `test_netport`, `test_netdev`, `test_igb`,
+    `test_vmbus`, `test_ether`; `tools/hyperv-vmx-run.sh --mac-spoofing`.
+  - Backlog NET-17: what is left of it are the other drivers; VIRT-24 and DRV-45 opened.
+    Report: `docs/audit/2026-12-28-guest-on-lan-report.md`.

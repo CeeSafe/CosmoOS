@@ -303,6 +303,9 @@ static struct {
     uint32_t sections;             /* what the receive buffer's answer says */
     uint32_t fail_oid;
     bool silent_rndis;
+    int late;                      /* 1: an RNDIS answer is held back; 2: one is, and comes just before the next */
+    uint8_t held_back[128];
+    uint32_t held_len;
     bool answer_first;             /* an RNDIS answer before the request's completion */
     bool media_down;
     uint8_t disk[4 << 20], cd[1 << 20];
@@ -675,6 +678,16 @@ static void rndis_control(struct chan *c, const uint8_t *m, uint32_t len)
     } else
         EXPECT(!"an RNDIS request the host does not know");
     put32(a + 4, alen);
+    if (H.late == 1) {
+        memcpy(H.held_back, a, alen);
+        H.held_len = alen;
+        H.late = 2;
+        return;
+    }
+    if (H.late == 2) {
+        H.late = 0;
+        rndis_answer(c, H.held_back, H.held_len);
+    }
     rndis_answer(c, a, alen);
 }
 
@@ -930,6 +943,16 @@ static void test_bring_up(void)
             EXPECT(g_nnifs == 1 && strcmp(nic()->name, "eth0") == 0);
             EXPECT(memcmp(nic()->mac, "\x00\x15\x5d\x01\x02\x03", 6) == 0);
             EXPECT(net()->version == nvs[i] && net()->ndis_minor == (nvs[i] > 0x40000 ? 30 : 1) && net()->filter == 0xD);
+            /* A bridge's port hears frames for any address; the filter is the plain one again when it leaves. */
+            EXPECT(nic()->ops->promisc(nic(), true) == 0 && net()->filter == 0x2D && nic()->ops->promisc(nic(), false) == 0 && net()->filter == 0xD);
+            H.fail_oid = 0x0001010E;
+            EXPECT(nic()->ops->promisc(nic(), true) == -EIO);
+            /* An answer that comes too late is not the next request's, which the host refuses. */
+            H.late = 1;
+            EXPECT(nic()->ops->promisc(nic(), false) == -EIO && H.late == 2);
+            EXPECT(nic()->ops->promisc(nic(), true) == -EIO && H.late == 0);
+            H.fail_oid = 0;
+            settle();
             EXPECT(logged("netvsc: channel 9 is eth0, MAC 00:15:5d:01:02:03, link up, 10000 Mb/s") && held() == 0);
             check_disks();
         }

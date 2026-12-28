@@ -115,6 +115,7 @@ const INT_DRSTA: u32 = 0x40000000; // another port reset the whole device
 const INTERRUPTS: u32 = INT_TXDW | INT_LSC | INT_RXDMT0 | INT_RXO | INT_RXT0 | INT_DRSTA;
 const RCTL: usize = 0x0100;
 const RCTL_EN: u32 = 0x00000002;
+const RCTL_UPE: u32 = 0x00000008; // frames for any address
 const RCTL_MPE: u32 = 0x00000010; // every multicast (IPv6 neighbour discovery needs multicast)
 const RCTL_BAM: u32 = 0x00008000;
 const RCTL_SECRC: u32 = 0x04000000;
@@ -296,6 +297,7 @@ struct Igb {
     vector: i32;
     worker: *mut thread;
     stopping: AtomicU32;
+    promisc: AtomicU32; // RCTL_UPE while the interface is a bridge's port, which a restart keeps
     state: Box<IrqSpinLock<Rings>, KernelHeap>;
 }
 
@@ -587,7 +589,7 @@ fn hwProgram(a: borrow Igb) -> bool {
     wr32(a, RDT, 0);
     wr32(a, RXDCTL, QUEUE_THRESHOLDS | QUEUE_ENABLE);
     let receives = waitFor(a, RXDCTL, QUEUE_ENABLE, QUEUE_ENABLE, 10);
-    wr32(a, RCTL, RCTL_EN | RCTL_BAM | RCTL_MPE | RCTL_SECRC);
+    wr32(a, RCTL, RCTL_EN | RCTL_BAM | RCTL_MPE | RCTL_SECRC | a.promisc.load());
     wr32(a, RDT, RX_RING - 1); // only now: a queue that is off ignores it
     return sends && receives;
 }
@@ -868,7 +870,30 @@ fn igbTxPending(nif: *mut netif, capacity: *mut u32) -> u32 {
     return used;
 }
 
-static OPS: netif_ops = netif_ops { transmit: igbTransmit, release: igbRelease, tx_pending: igbTxPending };
+/// The receiver takes what `promisc` says, if it is on: one that is off takes it up as it starts.
+/// Under the device's lock.
+fn applyPromisc(a: borrow Igb) {
+    let rctl = rd32(a, RCTL);
+    if (rctl != GONE && (rctl & RCTL_EN) != 0) {
+        wr32(a, RCTL, (rctl & ~RCTL_UPE) | a.promisc.load());
+    }
+}
+
+/// Frames for any address, or for this one alone (netif.h).
+/// Safety: as igbTransmit; thread context.
+@callback
+fn igbPromisc(nif: *mut netif, on: bool) -> i32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Igb) };
+    var guard = a.state.lock();
+    a.promisc.store(if (on) RCTL_UPE else 0);
+    if (guard.data().running) {
+        applyPromisc(a);
+    }
+    return 0;
+}
+
+static OPS: netif_ops =
+    netif_ops { transmit: igbTransmit, release: igbRelease, tx_pending: igbTxPending, promisc: igbPromisc };
 
 // ---- The interrupt and the worker ----
 
@@ -947,6 +972,7 @@ fn restart(a: borrow Igb, reason: u32) {
         var guard = a.state.lock();
         let r = guard.data();
         r.running = true;
+        applyPromisc(a); // it may have changed since the receiver was started
     }
     enableInterrupts(a);
 }
@@ -1059,6 +1085,7 @@ fn makeIgb(pdev: *mut pci_device, model: Model) -> Result<Box<Igb, KernelHeap>, 
         vector: -1,
         worker: 0 as *mut thread,
         stopping: AtomicU32.create(0),
+        promisc: AtomicU32.create(0),
         state: rings,
     });
 }
