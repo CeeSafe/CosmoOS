@@ -32,6 +32,8 @@ void futex_init(void);
 int futex_wait(struct vm_space *space, uint64_t uaddr, uint32_t val, uint64_t timeout_ns, bool private);
 /* Wakes up to n waiters on the word; returns how many. */
 int futex_wake(struct vm_space *space, uint64_t uaddr, unsigned n, bool private);
+/* Up to n1 on the first word and n2 on the second (0: none), with no requeue in between; how many in all. */
+int futex_wake_two(struct vm_space *space, uint64_t uaddr1, unsigned n1, uint64_t uaddr2, unsigned n2, bool private);
 /* Wakes up to nr_wake waiters on uaddr1 and moves up to nr_requeue more
  * onto uaddr2; with cmp, only if uaddr1 still holds cmpval (-EAGAIN).
  * Returns woken + requeued. A word requeued onto itself is counted and

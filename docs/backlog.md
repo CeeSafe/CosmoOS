@@ -277,6 +277,7 @@ Open lines (struck lines are not counted):
 - ~~**LX-48** correctness, S. `lseek` on `/dev/null`, `/dev/zero`, `/dev/full` and the random devices was `-ESPIPE`; on Linux it answers 0. `ssh` with `/dev/null` for its known hosts complained at each connection ("Failed to add terminating newline to /dev/null").~~ Found and fixed 2026-12-26 ([report](audit/2026-12-26-null-seek-report.md)).
 - ~~**LX-49** correctness, S. `inotify_add_watch` looked a relative path up from the root and not from the working directory: a watch of `.` was one of `/`.~~ Found by `lxns` and fixed 2026-12-27 by the `overlay-mounts` unit; `lxwatch` has both.
 - ~~**LX-50** security, S. Any program could stop the kernel: `timer_getoverrun` on a timer made with `SIGEV_NONE` looked for its signal by the number 0, or whatever number the program had given, and the shift by it is a panic. And a signal of a timer's that waited when the timer was set anew kept the old setting's overruns, while `timer_getoverrun` said 0.~~ Both found by `lxtimer` and fixed 2026-12-27 (`timer-overrun`, docs/audit/2026-12-27-timer-overrun-report.md).
+- ~~**LX-51** correctness, S. `futex` had no `FUTEX_WAKE_OP`. Qt's semaphores wake with it and do not look at the answer, so a thread that another waited for left it asleep: each program made with Qt stopped before its first window, without a word.~~ Found 2026-12-28 with Ubuntu's `featherpad` and fixed by the `futex-wake-op` unit ([report](audit/2026-12-28-futex-wake-op-report.md)).
 
 ## Lock validator and concurrency
 
