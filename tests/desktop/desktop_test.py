@@ -49,6 +49,9 @@ class Shot:
         i = (y * self.w + x) * 3
         return tuple(self.dots[i:i + 3])
 
+    def row(self, y):
+        return self.dots[y * self.w * 3:(y + 1) * self.w * 3]
+
 
 class Desktop:
     def __init__(self, program, fonts, directory, size=(1000, 700)):
@@ -342,6 +345,24 @@ def check_knobs(d):
     assert find(d.shot(), GREEN) is None, "and hides it"
     d.key(125, 15)
     assert find(d.shot(), GREEN) is None, "Super Tab leaves hidden windows"
+
+
+def check_stray(d):
+    """A program that no file of the desktop's list speaks of has a place in the dock while it has a window."""
+    without = d.shot()
+    c = d.client()
+    w = Window(c, 300, 200, GREEN, app="org.example.paint")
+    x, y, _, _ = find(d.shot(), GREEN)
+    d.press(x + 40, y - BAR + 19)
+    assert find(d.shot(), GREEN) is None, "it is hidden"
+    d.press(532, 650)
+    assert find(d.shot(), GREEN), "the dock brings it"
+    w.top.destroy()
+    w.xdg.destroy()
+    w.surface.destroy()
+    c.sync()
+    d.move(20, 400)
+    assert d.shot().row(650) == without.row(650), "the dock without it"
 
 
 def check_full(d):

@@ -148,6 +148,7 @@ struct Shell<region r> {
         }
         if (!same) {
             this.state.windows = windows;
+            this.state.findStrays();
             this.state.quiet = quiet;
             this.state.layout = layout;
             this.stale = true;

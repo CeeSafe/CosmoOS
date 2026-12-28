@@ -57,6 +57,7 @@ enum Ask {
 
 struct ShellState {
     apps: Vector<App>;
+    strays: Vector<App>; // programs with a window that no file of `apps` speaks of: the dock has them while they run
     windows: Vector<Shown>;
     ending: Ask?; // leaving, a restart or the machine's end, which waits for the windows to close
     endingBy: u64; // when that is given up: a window stayed
@@ -72,6 +73,7 @@ struct ShellState {
 
     fn create() -> ShellState => ShellState {
         apps: Vector<App>.create(),
+        strays: Vector<App>.create(),
         windows: Vector<Shown>.create(),
         ending: null,
         endingBy: 0,
@@ -105,9 +107,31 @@ struct ShellState {
         return null;
     }
 
+    /// A program of the dock: one of `apps`, and after them one of `strays`.
+    fn docked(borrow this, i: usize) -> borrow App =>
+        if (i < this.apps.length) borrow this.apps[i] else borrow this.strays[i - this.apps.length];
+
+    /// Finds the strays anew, each by its first window's title.
+    fn findStrays(borrow mut this) {
+        var found = Vector<App>.create();
+        for (w in this.windows.view()) {
+            var known = w.app.length == 0 || this.appOf(w.app.view()) is Some(_);
+            for (s in found.view()) {
+                known = known || s.id.view() == w.app.view();
+            }
+            if (!known) {
+                found.push(App {
+                    id: w.app.clone(), name: w.title.clone(), run: String.from(""), symbol: String.from(""), top: 0x7FA6C9FF,
+                    bottom: 0x4A6F95FF, dock: false,
+                });
+            }
+        }
+        this.strays = found;
+    }
+
     fn runs(borrow this, app: usize) -> bool {
         for (w in this.windows.view()) {
-            if (w.app.view() == this.apps[app].id.view()) {
+            if (w.app.view() == this.docked(app).id.view()) {
                 return true;
             }
         }
@@ -277,23 +301,24 @@ fn firstOf(name: StringView) -> StringView {
 
 @builder fn dock(ui: borrow mut Ui, s: borrow ShellState, t: Theme, out: borrow Outbox<Ask>) {
     HStack {
-        for (i in 0..s.apps.length) {
+        for (i in 0..s.apps.length + s.strays.length) {
+            let app = s.docked(i);
             let runs = s.runs(i);
-            if (!s.apps[i].dock && !runs) {
+            if (!app.dock && !runs) {
                 continue;
             }
             let key = 7300 + truncate<u32>(i);
             let on = ui.overHash(key);
             VStack {
-                picture(mut ui, borrow s.apps[i], s.icon);
+                picture(mut ui, app, s.icon);
                 Circle().fill(if (runs) t.ink else 0x00000000).frame(4.0, 4.0);
                 if (on && s.menu == Menu.None) {
-                    HStack { Text(s.apps[i].name.view()).size(12.0).foregroundColor(t.ink); }
+                    HStack { Text(app.name.view()).size(12.0).foregroundColor(t.ink); }
                         .paddingX(9.0).paddingY(4.0).background(t.panel).border(t.rim, 1.0).cornerRadius(7.0)
                         .absolute(Alignment.Top, 0.0, -36.0);
                 }
             }.spacing(4.0).center().idHash(key).opacity(if (ui.pressedOn(key)) 0.7 else 1.0).onTapGesture { out.send(Ask.Pick(i)); }
-             .accessibilityLabel(s.apps[i].name.view());
+             .accessibilityLabel(app.name.view());
         }
         Rectangle().fill(t.soft).opacity(0.35).frame(1.0, s.icon - 6.0);
         VStack {

@@ -50,6 +50,9 @@ of CosmoOS's: `X-Cosmo-Symbol` (a picture's name in CeeUI), `X-Cosmo-Colors` (tw
 ground) and `X-Cosmo-Dock=true` (the dock always has it). A window is its program's when its
 `app_id` is the file's name without the ending.
 
+A program that no such file speaks of, a Linux program in a container for one, is in the dock while it has a window, with
+the first letter of that window's title.
+
 ## A program of CosmoOS's own
 
 `desktop/window`: `Window.open`, then `wait`, a frame of CeeUI, and `show` in a loop.

@@ -207,7 +207,7 @@ fn run(line: StringView) -> i32 {
                 }
                 fresh = true;
             }
-            let here = Place { line: truncate<i64>(term.keptCount()) - truncate<i64>(back) + truncate<i64>(row), column: column };
+            let here = Place { line: truncate<i64>(term.keptCount()) - truncate<i64>(back) + truncate<i64>(row), column: edgeAt(feed.pointerX(), CELL_W, columns) };
             if (feed.wasPressed()) {
                 choosing = true;
                 chosenFrom = here;
@@ -268,6 +268,10 @@ fn rowsOf(height: i32) -> usize => truncate<usize>(((height - 2 * MARGIN) / CELL
 
 fn cellAt(at: f32, side: i32, count: usize) -> usize =>
     saturatingTruncate<usize>(((at - round<f32>(MARGIN)) / round<f32>(side)).max(0.0)).min(count - 1);
+
+/// The edge between two cells that is nearest to `at`: where chosen text begins or ends, `count` after the last cell.
+fn edgeAt(at: f32, side: i32, count: usize) -> usize =>
+    saturatingTruncate<usize>(((at - round<f32>(MARGIN)) / round<f32>(side) + 0.5).max(0.0)).min(count);
 
 /// Text that is pasted: its lines end as the Enter key ends them, and nothing in it is taken for an escape.
 fn paste(text: Slice<u8>, bracketed: bool, out: borrow mut Vector<u8>) {

@@ -194,6 +194,13 @@ def check_copy(d):
     d.key(CONTROL, SHIFT, 47)
     expect(d, "\x1b[200~line\rsecond\r漢字\x1b[201~".encode(), "pasted for a program that asks")
     assert device
+    # The nearest edge between two letters counts, and a line's last place has one too.
+    tell(d, b"\x1b[?2004l\x1b[H\x1b[J" + b"0123456789" * 9)
+    x, y = cell(83, 0)
+    d.drag(cell(80, 0)[0] + 3, y, x + 4, y)
+    d.key(CONTROL, SHIFT, 46)
+    d.key(CONTROL, SHIFT, 47)
+    expect(d, b"123", "from one edge to the last")
 
 
 def check_scroll(d):
