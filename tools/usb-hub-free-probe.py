@@ -93,8 +93,9 @@ def main() -> int:
         said = boot.read_text(errors="replace") if boot.exists() else ""
         found = re.findall(r"usb-hub-probe: (.*?)\r?$", said, re.M)
         freed = "the hub was freed under its removal"
-        ok = freed in found if a.old else bool(found) and freed not in found and "SELFTEST: usb-hub-unplug" in said
-        seen = ", ".join(sorted(set(found))) or f"no verdict (see {work / 'run.log'})"
+        unplugged = re.search(r"^SELFTEST: usb-hub-unplug +\.\.\. ok", said, re.M) is not None
+        ok = freed in found if a.old else bool(found) and freed not in found and unplugged
+        seen = ", ".join(sorted(set(found))) + (", usb-hub-unplug passed" if unplugged else "") if found else "" or f"no verdict (see {work / 'run.log'})"
         print(f"PROBE: {'PASS' if ok else 'FAIL'} arch={a.arch} mode={mode} smp={a.smp}: {seen} ({work})")
         return 0 if ok else 1
     finally:
