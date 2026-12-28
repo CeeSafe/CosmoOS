@@ -249,7 +249,7 @@ int arch_hv_vcpu_set_guest_efer(struct arch_hv_vcpu *v, uint64_t efer);
 /* A backend-owned MSR (segment bases, SYSCALL MSRs, PAT): 0 handled, -ENOENT not one of them. */
 int arch_hv_vcpu_msr(struct arch_hv_vcpu *v, uint32_t index, bool write, uint64_t *value);
 /* The rest of a vCPU's state, where the backend keeps it, for saving and restoring it whole (vcpustate.cee; x86).
- * NULL for what the backend has no place for. Only while the vCPU does not run (its run lock). Ten words. */
+ * NULL for what the backend has no place for. Only while the vCPU does not run (its run lock). Eleven words. */
 struct hv_vcpu_parts {
     uint64_t *dr;            /* DR0-DR3 */
     uint64_t *xcr0;
@@ -258,6 +258,7 @@ struct hv_vcpu_parts {
     uint32_t *event;         /* an event to inject: vector, type (10:8), error code valid (11), valid (31) ... */
     uint32_t *event_error, *event_len;   /* ... its error code; a software event's instruction length */
     uint64_t *shadow;        /* the interrupt shadow, in the backend's own bits */
+    uint64_t nmi_shadow;     /* the bits of it that hold an NMI back; 0: the backend tracks none */
     uint64_t *pdpte;         /* a PAE guest's four page-directory pointers */
     uint64_t *tsc_offset;    /* the guest's TSC less the host's */
 };

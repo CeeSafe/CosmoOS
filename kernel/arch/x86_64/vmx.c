@@ -359,7 +359,7 @@ static int vmx_be_probe(struct hv_caps *out)
 
     /* What the design requires of the CPU; anything missing means the
      * backend is not used, as SVM refuses a CPU without nested paging. */
-    uint32_t pin_want = PIN_EXT_INTR_EXITING | PIN_NMI_EXITING;
+    uint32_t pin_want = PIN_EXT_INTR_EXITING | PIN_NMI_EXITING | PIN_VIRTUAL_NMIS;   /* the guest's IRET unblocks its own */
     uint32_t cpu_want = CPU_HLT_EXITING | CPU_UNCOND_IO_EXITING | CPU_USE_MSR_BITMAPS | CPU_SECONDARY_CTLS |
                         CPU_MWAIT_EXITING | CPU_MONITOR_EXITING | CPU_RDPMC_EXITING | CPU_MOV_DR_EXITING | (3u << 19);
     /* 19, 20: CR8 load and store exit (unshadowed, CR8 is the host's TPR). No INVLPG exiting: EPT's guest owns it. */
@@ -789,6 +789,9 @@ static void vmx_be_vcpu_write_rax(struct arch_hv_vcpu *v, uint64_t value, unsign
     }
 }
 
+/* A skipped instruction and a delivered event end an interrupt shadow, and not the blocking of NMIs. */
+static void end_shadow(struct arch_hv_vcpu *v) { v->shadow &= ~(uint64_t)(VMX_INTR_SHADOW_STI | VMX_INTR_SHADOW_MOVSS); }
+
 /* Advancing over an instruction also ends any interrupt shadow, as on
  * SVM: the shadow is a VMCS field written at the next entry. */
 static void skip_instruction(struct arch_hv_vcpu *v, unsigned len)
@@ -798,7 +801,7 @@ static void skip_instruction(struct arch_hv_vcpu *v, unsigned len)
      * between the question and the write (C1, the first SMP run: percpu's
      * check stopped it). */
     v->st.rip += len;
-    v->shadow = 0;
+    end_shadow(v);
 }
 
 static void vmx_be_vcpu_advance_rip(struct arch_hv_vcpu *v, unsigned bytes)
@@ -846,6 +849,8 @@ static void vmx_be_vcpu_inject_exception(struct arch_hv_vcpu *v, uint8_t vector,
     v->pending_event = VMX_ENTRY_INTR_VALID | (vector == 2 ? VMX_ENTRY_INTR_TYPE_NMI : VMX_ENTRY_INTR_TYPE_HW) | vector |
                        (has_error ? VMX_ENTRY_INTR_ERR_VALID : 0);
     v->pending_error = error;
+    if (vector != 2)
+        end_shadow(v);   /* with TF set the entry would fail (SDM 26.3.1.5) */
 }
 
 /* --- entry and exit ---------------------------------------------------- */
@@ -909,7 +914,7 @@ static void write_controls(struct arch_hv_vcpu *v)
     vmwrite(VMCS_LINK_POINTER, ~0ull);
     if (g_cpu_ctls & CPU_USE_TSC_OFFSET)
         vmwrite(VMCS_TSC_OFFSET, v->tsc_offset);   /* set before the VM's first run (vcpustate.cee) */
-    vmwrite(VMCS_EXCEPTION_BITMAP, 0);
+    vmwrite(VMCS_EXCEPTION_BITMAP, hv_x86_seen_exceptions());
     vmwrite(VMCS_PF_ERROR_MASK, 0);
     vmwrite(VMCS_PF_ERROR_MATCH, 0);
     vmwrite(VMCS_CR3_TARGET_COUNT, 0);
@@ -974,7 +979,8 @@ static void load_guest_state(struct arch_hv_vcpu *v)
     vmwrite(VMCS_GUEST_SYSENTER_ESP, s->sysenter_esp);
     vmwrite(VMCS_GUEST_SYSENTER_EIP, s->sysenter_eip);
     vmwrite(VMCS_GUEST_ACTIVITY_STATE, 0);
-    vmwrite(VMCS_GUEST_PENDING_DBG, 0);
+    /* A single step that a shadow holds back is pending, or the entry fails (SDM 26.3.1.5): BS, for TF. */
+    vmwrite(VMCS_GUEST_PENDING_DBG, (v->shadow & (VMX_INTR_SHADOW_STI | VMX_INTR_SHADOW_MOVSS)) && (s->rflags & 0x100) ? 1u << 14 : 0);
     /* A 64-bit guest needs the entry control that says so. */
     uint32_t entry = g_entry_ctls;
     if ((s->efer & EFER_LMA) && (s->cr0 & CR0_PG))
@@ -1018,8 +1024,8 @@ static void save_guest_state(struct arch_hv_vcpu *v)
         v->pdpte[i] = vmread(VMCS_GUEST_PDPTE0 + 2 * i);
 }
 
-/* Offer the manager's vector when the guest can take it. */
-static void inject_pending(struct arch_hv_vcpu *v)
+/* Offer the manager's vector when the guest can take it. Returns whether a pending event went in. */
+static bool inject_pending(struct arch_hv_vcpu *v)
 {
     v->irq_taken = false;
     vmwrite(VMCS_ENTRY_INTR_INFO, 0);   /* none left by an entry abandoned for a stop */
@@ -1027,27 +1033,29 @@ static void inject_pending(struct arch_hv_vcpu *v)
         uint32_t thr = v->vapic[0xFF0 / 4] & 15u, cls = (v->vapic[0x80 / 4] >> 4) & 15u;
         vmwrite(VMCS_TPR_THRESHOLD, thr < cls ? thr : cls);
     }
-    /* An NMI waits while the guest blocks NMIs (SDM 26.3.1.5; no virtual-NMI control here). */
+    /* An NMI waits while the guest blocks NMIs (SDM 26.3.1.5); vlapic.cee keeps one until its IRET. */
     if (v->pending_event && ((v->pending_event & 0x700u) != VMX_ENTRY_INTR_TYPE_NMI ||
         !(vmread(VMCS_GUEST_INTERRUPTIBILITY) & (VMX_INTR_SHADOW_STI | VMX_INTR_SHADOW_MOVSS | VMX_INTR_BLOCK_NMI)))) {
         vmwrite(VMCS_ENTRY_INTR_INFO, v->pending_event);
         if (v->pending_event & VMX_ENTRY_INTR_ERR_VALID)
             vmwrite(VMCS_ENTRY_EXCEPTION_ERR, v->pending_error);
         vmwrite(VMCS_ENTRY_INSTR_LEN, v->pending_len);
-        return;   /* kept until an entry delivers it: an abandoned one does not */
+        vmwrite(VMCS_CPU_CTLS, g_cpu_ctls | (v->offered >= 0 ? CPU_INTR_WINDOW : 0));   /* the vector's turn is next */
+        return true;   /* kept until an entry delivers it: an abandoned one does not */
     }
+    vmwrite(VMCS_CPU_CTLS, g_cpu_ctls);   /* a window asked for before may have nothing to wait for now */
     if (v->offered < 0)
-        return;
+        return false;
     bool interruptible = (v->st.rflags & 0x200) != 0 &&
                          (vmread(VMCS_GUEST_INTERRUPTIBILITY) & (VMX_INTR_SHADOW_STI | VMX_INTR_SHADOW_MOVSS)) == 0;
     if (!interruptible) {
         /* Ask to be told the moment it becomes interruptible. */
         vmwrite(VMCS_CPU_CTLS, g_cpu_ctls | CPU_INTR_WINDOW);
-        return;
+        return false;
     }
-    vmwrite(VMCS_CPU_CTLS, g_cpu_ctls);
     vmwrite(VMCS_ENTRY_INTR_INFO, VMX_ENTRY_INTR_VALID | VMX_ENTRY_INTR_TYPE_EXT | (uint32_t)v->offered);
     v->irq_taken = true;
+    return false;
 }
 
 /* A guest GPR by a 4-bit encoding field (an exit qualification's). */
@@ -1056,36 +1064,16 @@ static uint64_t *gpr_by_number(struct arch_hv_vcpu *v, unsigned n)
     return gpr_slot(v, n & 15u);
 }
 
-/* MOV to or from DR0-DR7 (exit qualification: bits 2:0 the DR, bit 4 from
- * the DR, bits 11:8 the GPR). DR4/DR5 are DR6/DR7 while CR4.DE is clear,
- * else #UD. Values written read back; DR6 and DR7 keep their fixed bits. */
+/* MOV to or from a debug register (exit 29): crwrite.cee. */
 static void mov_dr(struct arch_hv_vcpu *v)
 {
-    unsigned dr = (unsigned)(v->exit_qual & 7u);
-    bool from = (v->exit_qual & (1u << 4)) != 0;
-    uint64_t *reg = gpr_by_number(v, (unsigned)((v->exit_qual >> 8) & 15u));
     bool long_mode = (v->st.efer & EFER_LMA) != 0 && (v->st.cs.attrib & COSMO_SEG_L) != 0;
-    if (dr == 4 || dr == 5) {
-        if (v->st.cr4 & (1ull << 3)) {           /* CR4.DE */
-            vmx_be_vcpu_inject_exception(v, 6, false, 0);
-            return;
-        }
-        dr += 2;
-    }
-    if (from) {
-        uint64_t value = dr < 4 ? v->dr[dr] : dr == 6 ? v->st.dr6 : v->st.dr7;
-        *reg = long_mode ? value : (value & 0xFFFFFFFFull);
-    } else {
-        uint64_t value = long_mode ? *reg : (*reg & 0xFFFFFFFFull);
-        if (dr < 4) {
-            v->dr[dr] = value;
-        } else if (dr == 6) {
-            v->st.dr6 = (value & 0xF00Full) | 0xFFFF0FF0ull;
-        } else {
-            v->st.dr7 = (value & 0xFFFFFFFFull & ~0xD800ull) | 0x400ull;
-        }
-    }
-    skip_instruction(v, v->exit_instr_len);
+    uint8_t fault = hv_x86_dr_access(v->exit_qual, gpr_by_number(v, (unsigned)((v->exit_qual >> 8) & 15u)), v->st.cr4,
+                                     long_mode, (v->st.ss.attrib >> 5) & 3u, v->dr, &v->st.dr6, &v->st.dr7);
+    if (fault)
+        vmx_be_vcpu_inject_exception(v, fault, fault == 13, 0);
+    else
+        skip_instruction(v, v->exit_instr_len);
 }
 
 /* MOV to or from a control register, CLTS and LMSW (exit 28): crwrite.cee, which makes CR8 an MSR exit (its TPR). */
@@ -1114,8 +1102,18 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
         return 0;
     }
     switch (reason) {
+    case VMX_EXIT_EXCEPTION_NMI: {   /* it takes the place of an event it cut short; its error code, #AC's, is 0 */
+        uint32_t event = hv_x86_exception(v->exit_intr_info, v->exit_qual, &v->st.dr6, &v->st.dr7);
+        if (event) {
+            v->pending_event = event;
+            v->pending_error = 0;
+            v->pending_len = (event & 0x400) ? v->exit_instr_len : 0;   /* INT1's; else undefined */
+            end_shadow(v);
+        }
+        out->kind = HV_EXIT_INTR;
+        return 0;
+    }
     case VMX_EXIT_EXT_INTERRUPT:
-    case VMX_EXIT_EXCEPTION_NMI:
     case VMX_EXIT_INIT:
     case VMX_EXIT_SIPI:
     case VMX_EXIT_INTR_WINDOW:
@@ -1307,7 +1305,7 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     }
     write_host_state();   /* the CPU may have changed CR3 or a base since the last run */
     load_guest_state(v);
-    inject_pending(v);
+    bool given = inject_pending(v);
 
     /* The stop handshake, inside IRQs-off and immediately around the entry
      * (kernel/hvkick.h): publish that this CPU is entering, then look once
@@ -1346,7 +1344,8 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
             refused = swapped[i];
     }
     x86_spec_guest(this_cpu()->cpu_id, v->vmcs_pa); uint32_t failed = refused ? 1u : vmx_run(&v->gprs, v->launched ? 1u : 0u);
-    v->pending_event = 0;   /* delivered, or cut short and read back below */
+    if (given)
+        v->pending_event = 0;   /* delivered, or cut short and read back below */
     for (int i = 0; i < swaps; i++) {
         if (!refused)   /* else the CPU has the host's in the one it refused */
             *slots[i] = rdmsr(swapped[i]);
@@ -1387,9 +1386,10 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     } else if (cut & VMX_ENTRY_INTR_VALID) {
         v->pending_event = cut & 0x80000FFFu;
         v->pending_error = (uint32_t)vmread(VMCS_IDT_VECTORING_ERROR);
-        v->pending_len = v->exit_instr_len;
+        v->pending_len = (cut & 0x400) ? v->exit_instr_len : 0;   /* a software event's; else undefined */
     }
     save_guest_state(v);
+    v->shadow = hv_x86_nmi_blocking(v->shadow, cut, v->exit_reason, v->exit_qual);
     /* An external interrupt exits with the host's IDT not yet consulted: restoring the flags runs its handler. */
     arch_irq_restore(s);
     return decode_exit(v, out);
@@ -1400,6 +1400,7 @@ static void vmx_be_vcpu_parts(struct arch_hv_vcpu *v, struct hv_vcpu_parts *o)
     *o = (struct hv_vcpu_parts){ .dr = v->dr, .xcr0 = &v->guest_xcr0, .fpu = v->fpu,
                                  .fpu_size = x86_fpu_info()->area_size, .event = &v->pending_event,
                                  .event_error = &v->pending_error, .event_len = &v->pending_len, .shadow = &v->shadow,
+                                 .nmi_shadow = VMX_INTR_SHADOW_STI | VMX_INTR_SHADOW_MOVSS | VMX_INTR_BLOCK_NMI,
                                  .pdpte = v->pdpte,
                                  .tsc_offset = (g_cpu_ctls & CPU_USE_TSC_OFFSET) ? &v->tsc_offset : NULL };
 }

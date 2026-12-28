@@ -426,6 +426,24 @@ driver's acceptance test (`docs/drivers/vmbus/design.md`).
   (`tools/guest-msr-probe.py`, `--star` for VIRT-21's). First the kernel
   itself writes an LSTAR that is not canonical, which must be refused
   (but by QEMU's own CPU, which takes any) and harmless.
+- **`hv-guest-fault`** (`hvtest_x86.cee`, `guest_fault.S`; VIRT-22): a
+  single step's #DB finds BS in DR6; a fault in the shadow of a MOV to SS
+  with TF set is delivered (its entry failed under VMX); ring 3's MOV from
+  DR0 is #GP ("SPG"). Then a #AC whose frame goes to an odd stack, so that
+  it is #AC again with no end: 5000 of them must exit within 4 s, far
+  fewer than timer ticks would give, with RIP and RSP where they were.
+  QEMU's CPU checks no alignment: there the guest goes on ("N"). On a
+  kernel that does not see a #DB the guest prints "s" and halts before the
+  endless part, which could keep the machine: `tools/guest-fault-probe.py
+  --old` therefore shows the DR6 half only.
+- **`hv-guest-nmi`** (`hvtest_x86.cee`, `guest_nmi.S`; VIRT-22): a guest
+  with an APIC sends itself three NMIs one after another, then one whose
+  handler sends another, which must wait for the handler's IRET; then it
+  requests an interrupt with IF clear, raises the TPR over it and turns
+  interrupts on, where a window still asked for let it run no further;
+  and a handler halts with another NMI waiting, which only its timer ends
+  ("NNNabcdwVth"). SVM does not track the IRET: there the fifth NMI comes
+  within the fourth ("NNNcabdwVth"; VIRT-23).
 - **`hv-guest-state`** (`hvtest_x86.cee`, `guest_state.S`; VIRT-5): a
   real-mode guest with an APIC gives every kind of state a value, asks
   itself for an interrupt that IF holds back, starts its TSC-deadline

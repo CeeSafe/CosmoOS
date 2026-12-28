@@ -6,6 +6,7 @@
 
 @header("arch/hv.h")
 extern "C" {
+    struct arch_hv_vcpu;
     fn hv_msr_valid(index: u32, value: u64) -> bool;
 }
 
@@ -121,3 +122,93 @@ unsafe fn vintrRange(lo: *mut u32, hi: *mut u32) {
     lo.write(32);
     hi.write(255);
 }
+
+const CR4_DE: u64 = 1 << 3;
+const DR7_GD: u64 = 1 << 13;
+
+/// MOV to or from DR0-DR7 (exit 29; qualification bits 2:0 the register, bit 4 a MOV from it). DR4 and DR5 are DR6 and
+/// DR7 while CR4.DE is clear. Values written read back; DR6 and DR7 keep their fixed bits. Returns 0, the instruction
+/// done, or the exception it is: 6, #UD, or 13, #GP(0), outside ring 0, which the exit comes before.
+/// Safety: every pointer is to a live value of the exiting vCPU's state, under its run lock; `address` to DR0-DR3.
+@export("hv_x86_dr_access")
+unsafe fn drAccess(
+    qual: u64, reg: *mut u64, cr4: u64, longMode: bool, ring: u32, address: *mut u64, dr6: *mut u64, dr7: *mut u64,
+) -> u8 {
+    var dr = (qual & 7) as usize;
+    if (dr == 4 || dr == 5) {
+        if ((cr4 & CR4_DE) != 0) {
+            return 6;
+        }
+        dr += 2;
+    }
+    if (ring != 0) {
+        return 13;
+    }
+    let mask = if (longMode) 0xFFFFFFFFFFFFFFFFu64 else 0xFFFFFFFF;
+    let slot = if (dr < 4) address.add(dr) else if (dr == 6) dr6 else dr7;
+    if ((qual & 0x10) != 0) {
+        reg.write(slot.read() & mask);
+        return 0;
+    }
+    let value = reg.read() & mask;
+    if (dr == 6) {
+        slot.write((value & 0xF00F) | 0xFFFF0FF0);
+    } else if (dr == 7) {
+        slot.write((value & 0xFFFF27FF) | 0x400);
+    } else {
+        slot.write(value);
+    }
+    return 0;
+}
+
+/// The exceptions of a guest that must come to the host (VIRT-22): #DB and #AC. The delivery of either can raise it
+/// again, with no end and no instruction between, where the CPU looks at no interrupt: the host would not get it back.
+/// Each is given to the guest again with the next entry, and the host's interrupts are taken in between.
+@export("hv_x86_seen_exceptions")
+fn seenExceptions() -> u32 => 1 << 1 | 1 << 17;
+
+/// An exception exit under VMX (exit 0) by its interruption information: the event that gives it to the guest, or 0
+/// for what is not the guest's (an NMI). A #DB brings what DR6 is to say in the qualification, and ends DR7.GD, as its
+/// delivery without an exit does. INT1's (type 5) has nothing to say.
+/// Safety: `dr6` and `dr7` are the exiting vCPU's, under its run lock.
+@export("hv_x86_exception")
+unsafe fn exceptionEvent(info: u32, qual: u64, dr6: *mut u64, dr7: *mut u64) -> u32 {
+    let vector = info & 0xFF;
+    if ((info & 1 << 31) == 0 || (info & 0x700) == 0x200) {
+        return 0;
+    }
+    if (vector == 1 && (info & 0x700) == 0x300) {
+        dr6.write((dr6.read() & notBits(0xF)) | (qual & 0x600F));
+        dr7.write(dr7.read() & notBits(DR7_GD));
+    }
+    return info & 0x80000FFF;
+}
+
+const BLOCKED_BY_NMI: u64 = 1 << 3;
+
+/// The interruptibility state after an exit under VMX with virtual NMIs, where the CPU leaves the blocking of NMIs to be
+/// mended (SDM 27.2.3, 31.7.1): an NMI cut short (`cut`, the IDT-vectoring information) goes in again, which its own
+/// blocking would refuse; an IRET that an EPT violation (exit 48) cut short unblocked NMIs and is yet to run (bit 12 of
+/// the qualification). An IRET whose own exception is given to the guest did unblock them, as on hardware.
+@export("hv_x86_nmi_blocking")
+fn nmiBlocking(shadow: u64, cut: u32, reason: u32, qual: u64) -> u64 {
+    if ((cut & 1 << 31) != 0) {
+        return if ((cut & 0x700) == 0x200) shadow & notBits(BLOCKED_BY_NMI) else shadow;
+    }
+    return if (reason == 48 && (qual & 1 << 12) != 0) shadow | BLOCKED_BY_NMI else shadow;
+}
+
+/// An x86 guest's pending interrupt is a field in a control block, not a list register: there is no such state to report.
+/// Safety: nothing is touched.
+@export("arch_hv_vcpu_vgic_state")
+unsafe fn vgicState(v: *mut arch_hv_vcpu, lr0: *mut u64, elrsr: *mut u64) -> bool => false;
+
+/// Nor a timer's: an x86 guest's is its local APIC's.
+/// Safety: nothing is touched.
+@export("arch_hv_vcpu_timer_state")
+unsafe fn timerState(v: *mut arch_hv_vcpu, ctl: *mut u64, cntvoff: *mut u64) -> bool => false;
+
+/// Nor an interrupt controller's: a guest's local APIC is vlapic.cee's, which knows what waits.
+/// Safety: nothing is touched.
+@export("arch_hv_vcpu_irq_waiting")
+unsafe fn irqWaiting(v: *mut arch_hv_vcpu) -> bool => false;

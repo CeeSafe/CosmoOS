@@ -2,6 +2,8 @@
 //
 //   hv-guest-dr       the debug registers, RDPMC, WBINVD and RDTSCP (guest_dr.S prints "11GWT")
 //   hv-guest-msr      MSR and XCR0 values that a CPU refuses (guest_msr.S prints "LCKFGSIMTAPX"; VIRT-16, VIRT-21)
+//   hv-guest-fault    exceptions the host must see (guest_fault.S prints "SPG"; VIRT-22)
+//   hv-guest-nmi      NMIs held until an IRET, and a stale interrupt window (guest_nmi.S prints "NNNabcdwVth"; VIRT-22)
 //   hv-guest-state    a vCPU and its VM saved at an IN, made again and restored (guest_state.S prints "IGFXMQHDTVA";
 //                     VIRT-5); hv-state-refused, records that are none, and that no accepted one stops the host
 //   hv-guest-leaves   the CPUID leaves and the TSC a guest sees (guest_leaves.S prints "MVNASFTR" where the host is
@@ -27,7 +29,7 @@
 // uapi offsets (syscall.h: kind at 0, rip at 8, io.port at 16, size 18, write 19, string 20, rep 21, value at 24).
 
 @header(
-    "kernel/hv.h", "kernel/bootarchive.h", "kernel/object.h", "kernel/thread.h", "kernel/percpu.h", "kernel/selftest.h",
+    "kernel/hv.h", "kernel/bootarchive.h", "kernel/object.h", "kernel/thread.h", "kernel/percpu.h", "kernel/selftest.h", "kernel/string.h",
     "arch/hv.h", "x86/cpu.h", "kernel/eventfd.h", "hv_internal.h",
 )
 extern "C" {
@@ -43,6 +45,7 @@ extern "C" {
     struct cosmo_vm_exit;
     struct hv_caps {
         present: bool;
+        name: *CChar;
     }
     struct x86_cpu_info {
         tcg: bool;
@@ -93,6 +96,7 @@ extern "C" {
     fn cpuInfo() -> *x86_cpu_info;
     fn arch_hv_host_cpuid(leaf: u32, sub: u32, eax: *mut u32, ebx: *mut u32, ecx: *mut u32, edx: *mut u32);
     fn arch_clock_hz() -> u64;
+    fn clock_now_ns() -> u64;
     fn bootarchive_find(name: *CChar, data: *mut *void, size: *mut usize) -> bool;
     fn vm_create(ownerUid: u32, memLimit: u64, out: *mut *mut vm) -> i32;
     fn vm_mem_add(vm: *mut vm, gpa: u64, len: u64) -> i32;
@@ -119,6 +123,7 @@ extern "C" {
     fn hv_rdmsr(msr: u32) -> u64;
     fn arch_irq_save_hw() -> u64;
     fn arch_irq_restore_hw(state: u64);
+    fn strcmp(a: *CChar, b: *CChar) -> i32;
     fn vcpu_run_limited(v: *mut vcpu, exit: *mut cosmo_vm_exit, maxIntr: u32) -> i32;
     fn vcpu_state(v: *mut vcpu, buf: *mut void, len: usize, set: bool) -> i64;
     fn vm_state(vm: *mut vm, buf: *mut void, len: usize, set: bool) -> i64;
@@ -420,6 +425,75 @@ unsafe fn guestMsr(reason: *mut *CChar) -> bool {
         return failed(reason, "WRMSR took an address that is not canonical, or not one that is\0");
     }
     return haltsPrinting(reason, "hv-msr", "tests/hv/guest_msr.bin\0", "LCKFGSIMTAPX");
+}
+
+const FAULT_EXITS: u32 = 5000;
+const ETIMEDOUT: i32 = 110;
+
+/// Exceptions the host must see (VIRT-22; guest_fault.S): a single step's DR6, a fault in the shadow of a MOV to SS with
+/// TF set, ring 3's MOV from a debug register, and a #AC whose delivery is #AC again with
+/// no end. Its host must get the CPU back: each one is an exit, thousands of them in the time of a few timer ticks, and
+/// the guest has not moved. QEMU's CPU checks no alignment: 'N' and an I/O exit.
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_fault")
+unsafe fn guestFault(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    let g = makeGuest("tests/hv/guest_fault.bin\0") ?? {
+        return failed(reason, "the guest could not be made\0");
+    };
+    var e = Exit.create();
+    let start = clock_now_ns();
+    let rc = vcpu_run_limited(g.v, borrow mut e.w as *mut [u64; EXIT_WORDS] as *mut cosmo_vm_exit, FAULT_EXITS);
+    let took = clock_now_ns() - start;
+    var slot = [0u64; REGS_WORDS];
+    let regs = borrow mut slot as *mut [u64; REGS_WORDS] as *mut cosmo_vcpu_regs;
+    var got = vcpu_get_regs(g.v, regs);
+    let at = Ptr.toBorrow(regs as *cosmo_vcpu_regs).rip;
+    let ranOn = rc == 0 && e.kind() == EXIT_IO && e.port() == 0x80;
+    let consoleOk = consoleIs(g.vm, "hv-fault", if (ranOn) "SPGN" else "SPG");
+    if (!ranOn && rc == -ETIMEDOUT && got == 0) { // a little further: at the same instruction still
+        let _ = vcpu_run_limited(g.v, borrow mut e.w as *mut [u64; EXIT_WORDS] as *mut cosmo_vm_exit, 10);
+        got = vcpu_get_regs(g.v, regs);
+    }
+    dropGuest(g);
+    if (!consoleOk) {
+        return failed(reason, "the guest printed something else\0");
+    }
+    if (ranOn) {
+        return Ptr.toBorrow(cpuInfo()).tcg || failed(reason, "the CPU checked no alignment\0");
+    }
+    if (rc != -ETIMEDOUT || got != 0 || Ptr.toBorrow(regs as *cosmo_vcpu_regs).rsp != 0x6801 ||
+        Ptr.toBorrow(regs as *cosmo_vcpu_regs).rip != at) {
+        return failed(reason, "the guest did not stay at its alignment check\0");
+    }
+    // Timer ticks alone, with the exception unseen, would take seconds.
+    return took < 4000000000 || failed(reason, "the exceptions did not come to the host\0");
+}
+
+/// NMIs one after another, one held until the IRET of the one before it, and an interrupt window that is no longer
+/// wanted when interrupts are turned on, and a halt that an NMI held back does not end (VIRT-22; guest_nmi.S). SVM does not track a guest's IRET: there the fifth NMI
+/// may come within the fourth (VIRT-23).
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_nmi")
+unsafe fn guestNmi(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    let g = stateGuest("tests/hv/guest_nmi.bin\0", true) ?? {
+        return failed(reason, "the guest could not be made\0");
+    };
+    var e = Exit.create();
+    let rc = vcpu_run_limited(g.v, borrow mut e.w as *mut [u64; EXIT_WORDS] as *mut cosmo_vm_exit, FAULT_EXITS);
+    let ended = rc == 0 && e.kind() == EXIT_IO && e.port() == 0x80;
+    let onSvm = strcmp(Ptr.toBorrow(hvCaps()).name, "svm\0".ptr as *CChar) == 0;
+    let consoleOk = consoleIs(g.vm, "hv-nmi", if (onSvm) "NNNcabdwVth" else "NNNabcdwVth");
+    dropGuest(g);
+    if (!consoleOk) {
+        return failed(reason, "the guest printed something else\0");
+    }
+    return ended || failed(reason, "the guest did not get to its end\0");
 }
 
 /// One of the host's own CPUID leaves: EAX, EBX, ECX, EDX.

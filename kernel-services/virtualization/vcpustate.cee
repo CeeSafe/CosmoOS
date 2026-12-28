@@ -81,6 +81,7 @@ extern "C" {
         event_error: *mut u32;
         event_len: *mut u32;
         shadow: *mut u64;
+        nmi_shadow: u64;
         pdpte: *mut u64;
         tsc_offset: *mut u64;
     }
@@ -237,8 +238,8 @@ unsafe fn giveTsc(vm: *mut vm, v: *mut vcpu) -> bool {
     return true;
 }
 
-/// A struct hv_vcpu_parts' room: ten words, zeroed.
-const PARTS_WORDS: usize = 10;
+/// A struct hv_vcpu_parts' room: eleven words, zeroed.
+const PARTS_WORDS: usize = 11;
 
 /// Safety: none.
 unsafe fn backend() -> u64 => Ptr.toBorrow(Ptr.toBorrow(hvCaps()).name as *u8) as u64;
