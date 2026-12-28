@@ -112,6 +112,7 @@ extern "C" {
     fn user_range_ok(addr: u64, len: usize) -> bool;
     fn futex_wait(space: *mut vm_space, uaddr: u64, val: u32, timeoutNs: u64, isPrivate: bool) -> i32;
     fn futex_wake(space: *mut vm_space, uaddr: u64, n: u32, isPrivate: bool) -> i32;
+    fn futex_wake_two(space: *mut vm_space, first: u64, n: u32, second: u64, m: u32, isPrivate: bool) -> i32;
     fn futex_requeue(
         space: *mut vm_space,
         uaddr1: u64,
@@ -561,9 +562,10 @@ fn wakeOpAsks(code: u32, v: u32) -> bool? {
 
 /// FUTEX_WAKE_OP: changes the word at `second` in one step, wakes `n` waiters of `first`, and `m` of `second` where its
 /// old value is what `code` asks: how many it woke, or a negative errno. Qt's semaphores wake this way, and glibc's
-/// condition variables did. On Linux no other futex call comes between the change and the wakes. Here one may: a waiter
-/// that comes in between sleeps only if the word is what it expects after the change, and is woken for nothing at worst,
-/// which each of them allows for.
+/// condition variables did. No other futex call comes between the two wakes, so a waiter that is being moved from one
+/// word to the other is found by one of them. On Linux none comes between the change and the wakes either. Here one may:
+/// a waiter that comes in between sleeps only if the word is what it expects after the change, and is woken for nothing
+/// at worst, which each of them allows for.
 ///
 /// Safety: in a process's thread; both addresses are aligned words of the user window.
 unsafe fn wakeOp(first: u64, n: u32, second: u64, m: u32, code: u32, isPrivate: bool) -> i64 {
@@ -585,12 +587,7 @@ unsafe fn wakeOp(first: u64, n: u32, second: u64, m: u32, code: u32, isPrivate: 
     }
     let also = wakeOpAsks(code, old) ?? { return -ENOSYS as i64; };
     let space = Ptr.toBorrow(process_current() as *process).space;
-    let woken = futex_wake(space, first, n, isPrivate);
-    if (woken < 0 || !also) {
-        return woken as i64;
-    }
-    let more = futex_wake(space, second, m, isPrivate);
-    return if (more < 0) more as i64 else woken as i64 + more as i64;
+    return futex_wake_two(space, first, n, if (also) second else 0, m, isPrivate) as i64;
 }
 
 /// Safety: the dispatcher's.

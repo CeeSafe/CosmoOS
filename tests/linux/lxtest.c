@@ -453,6 +453,30 @@ static int t_adder(void *arg)
     return 0;
 }
 
+/* Moves whoever sleeps on one of two words to the other, and back. */
+static volatile uint32_t g_two[2];
+static volatile int g_move;
+static volatile long g_moved;
+
+static int t_mover(void *arg)
+{
+    (void)arg;
+    for (int i = 0; g_move; i ^= 1) {
+        long n = sc6(LX_futex, &g_two[i], LX_FUTEX_REQUEUE, 0, 1, &g_two[1 - i], 0);
+        g_moved += n > 0;
+        sc0(LX_sched_yield);
+    }
+    return 0;
+}
+
+static int t_sleeper(void *arg)
+{
+    (void)arg;
+    while (g_two[0] == 0)
+        sc6(LX_futex, &g_two[0], LX_FUTEX_WAIT, 0, 0, 0, 0);
+    return 0;
+}
+
 static void wake_op_tests(void)
 {
     static const struct { unsigned code; uint32_t from, to; } made[] = {
@@ -500,6 +524,24 @@ static void wake_op_tests(void)
     CHECKV(t > 0, t);
     t_adder(&bad[1]);
     CHECKV(lx_join(&g_tidword[2]) == 0 && g_sum == 10000 && bad[0] == 0 && bad[1] == 0, g_sum);
+    /* One sleeper that a third thread moves between the two words without end: it is on one of them at every moment, so
+     * each call wakes it. */
+    int lost = 0;
+    g_move = 1;
+    CHECKV(lx_clone(t_mover, g_stacks[2] + sizeof(g_stacks[2]), (void *)0, THREAD_FLAGS, &ptid, &g_tidword[2], g_tcb) > 0, 0);
+    CHECKV(lx_clone(t_sleeper, g_stacks[1] + sizeof(g_stacks[1]), (void *)0, THREAD_FLAGS, &ptid, &g_tidword[1], g_tcb) > 0, 0);
+    for (int i = 0; i < 3000 && !lost; i++) {
+        while (sc6(LX_futex, &g_two[i & 1], LX_FUTEX_REQUEUE, 0, 1, &g_two[i & 1], 0) != 1)
+            sc0(LX_sched_yield);   /* counted where it is: it is asleep, and nobody else wakes it */
+        lost = sc6(LX_futex, &g_two[0], LX_FUTEX_WAKE_OP, 1, 1, &g_two[1], WAKE_OP(OP_ADD, 0, IS_EQ, 0)) != 1;
+    }
+    CHECKV(lost == 0 && g_moved > 0, g_moved);
+    g_move = 0;
+    g_two[0] = 1;
+    do
+        nap_ms(1);
+    while (sc6(LX_futex, &g_two[0], LX_FUTEX_WAKE_OP, 1, 1, &g_two[1], WAKE_OP(OP_ADD, 0, IS_EQ, 0)) > 0);
+    CHECKV(lx_join(&g_tidword[2]) == 0 && lx_join(&g_tidword[1]) == 0, 0);
     g_futex_a = 0;
 }
 
