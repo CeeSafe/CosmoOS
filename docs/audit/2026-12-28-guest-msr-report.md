@@ -23,7 +23,7 @@ the VM's entry. `hv_xcr0_valid` is the one rule for XCR0, for both backends. XSE
 ## Tests
 
 - `hv-guest-msr` (`guest_msr.S`): eleven checks, each a value that is taken and one that is not, which must be one #GP
-  and leave the first. Its bad addresses are not canonical at 57 bits either.
+  and leave the first (TSC_AUX: only the bad one, VIRT-18). Its bad addresses are not canonical at 57 bits either.
 - `tools/guest-msr-probe.py`, and `--old`, under Hyper-V with nested VT-x.
 
 ## Validation
