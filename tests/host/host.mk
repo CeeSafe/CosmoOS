@@ -45,7 +45,7 @@ HOST_MBUF_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/mbuf.c kernel-serv
 HOST_LOOPBACK_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/loopback.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_loopback.c
 HOST_ETHER_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/ether.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
-	kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_ether.c
+	kernel-services/network/cksum.c kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_ether.c
 HOST_ARP_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/arp.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_arp.c
 HOST_ND_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/nd.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
