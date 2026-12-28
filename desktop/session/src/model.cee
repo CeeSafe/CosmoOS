@@ -1,0 +1,268 @@
+// model.cee - What the desktop knows of its clients: their objects, their surfaces and their windows.
+//
+// Everything a client makes lives in one of Desk's keyed collections and is named by its handle, which finds nothing once
+// the thing is gone. A client's own numbers for its objects are looked up in its table (Client.objects), so nothing that
+// a client says can reach another client's things.
+
+import cosmo_wire;
+import cosmo_keys;
+
+@derive(Equal)
+public struct Rect {
+    x: i32;
+    y: i32;
+    w: i32;
+    h: i32;
+
+    fn of(x: i32, y: i32, w: i32, h: i32) -> Rect => Rect { x: x, y: y, w: w, h: h };
+    fn none() -> Rect => Rect { x: 0, y: 0, w: 0, h: 0 };
+    fn isEmpty(this) -> bool => this.w <= 0 || this.h <= 0;
+    fn right(this) -> i32 => this.x.saturatingAdd(this.w);
+    fn bottom(this) -> i32 => this.y.saturatingAdd(this.h);
+    fn has(this, x: i32, y: i32) -> bool => x >= this.x && y >= this.y && x < this.right() && y < this.bottom();
+    fn moved(this, dx: i32, dy: i32) -> Rect => Rect { x: this.x + dx, y: this.y + dy, w: this.w, h: this.h };
+    fn grown(this, by: i32) -> Rect => Rect { x: this.x - by, y: this.y - by, w: this.w + by * 2, h: this.h + by * 2 };
+
+    fn with(this, o: Rect) -> Rect {
+        let x = this.x.max(o.x);
+        let y = this.y.max(o.y);
+        return Rect { x: x, y: y, w: this.right().min(o.right()) - x, h: this.bottom().min(o.bottom()) - y };
+    }
+
+    /// The least rectangle around both; an empty one counts for nothing.
+    fn around(this, o: Rect) -> Rect {
+        if (this.isEmpty()) {
+            return o;
+        }
+        if (o.isEmpty()) {
+            return this;
+        }
+        let x = this.x.min(o.x);
+        let y = this.y.min(o.y);
+        return Rect { x: x, y: y, w: this.right().max(o.right()) - x, h: this.bottom().max(o.bottom()) - y };
+    }
+}
+
+/// What an object of a client's is.
+enum Thing {
+    None,
+    Display,
+    Registry,
+    Callback,
+    Compositor,
+    Subcompositor,
+    Subsurface(Handle<Surface>),
+    Shm,
+    Pool(Handle<Shared>),
+    Buffer(Handle<Buffer>),
+    Surface(Handle<Surface>),
+    Region(Handle<Region>),
+    Seat,
+    Pointer,
+    Keyboard,
+    Touch,
+    Output,
+    WmBase,
+    Positioner(Handle<Positioner>),
+    XdgSurface(Handle<Surface>),
+    Toplevel(Handle<Window>),
+    Popup(Handle<Popup>),
+    Decorations,
+    Decoration(Handle<Window>),
+    DataManager,
+    DataDevice,
+    Source(Handle<Source>),
+    Offer(Handle<Source>),
+    Viewporter,
+    Viewport(Handle<Surface>),
+    CursorShapes,
+    CursorShape,
+}
+
+struct Object {
+    thing: Thing;
+    version: u32;
+}
+
+/// The first number of the objects that the server makes.
+const MADE: u32 = 0xff000000;
+/// The most objects a client may have, and the most windows, surfaces and the like go with that.
+const OBJECTS_MOST: usize = 65536;
+
+struct Client {
+    link: Link;
+    objects: Vector<Object>; // by the client's number for it
+    made: Vector<Object>;    // by the server's, from MADE
+    gone: bool;
+    dots: usize; // of its pictures, which the desktop keeps
+}
+
+/// A file of pixels that a client shares. It stays while a buffer in it does.
+struct Shared {
+    file: OwnedFile;
+    size: usize;
+    users: u32;
+}
+
+struct Buffer {
+    client: Handle<Client>;
+    id: u32;
+    pool: Handle<Shared>;
+    offset: usize;
+    w: i32;
+    h: i32;
+    stride: usize;
+    opaque: bool;
+}
+
+struct Region {
+    parts: Vector<Rect>;
+}
+
+enum Role {
+    None,
+    Cursor,
+    Child(Handle<Surface>),  // a subsurface, of its parent
+    Shell,                   // an xdg_surface that is not yet a window or a popup
+    Window(Handle<Window>),
+    Popup(Handle<Popup>),
+}
+
+impl Role {
+    /// A subsurface's parent.
+    fn parent(this) -> Handle<Surface>? => if (this is Role.Child(p)) Some(p) else null;
+}
+
+/// What a client attached since the last commit.
+enum Attached {
+    Same,
+    Nothing,
+    One(Handle<Buffer>),
+}
+
+struct Surface {
+    client: Handle<Client>;
+    id: u32;
+    role: Role;
+    xdg: u32; // the xdg_surface's number, 0 for none
+    acked: bool; // it has answered a configure, so it may show itself
+
+    // What the next commit makes so.
+    attached: Attached;
+    changed: Rect;     // of the buffer
+    changedAll: bool;
+    asked: Vector<u32>; // callbacks to call once this is shown
+    nextScale: i32;
+    nextSize: Size?;
+    nextInput: Vector<Rect>?; // null: all of it
+    nextGeometry: Rect;
+
+    // What is so.
+    fresh: bool;         // the memory for them is new, and nothing in it yet
+    pixels: Vector<u32>; // 0xAARRGGBB, each colour times its alpha
+    bw: i32;
+    bh: i32;
+    opaque: bool;
+    scale: i32;
+    size: Size?;       // from a viewport
+    w: i32;            // in the desktop's units; 0 while nothing is shown
+    h: i32;
+    input: Vector<Rect>?;
+    geometry: Rect;    // the window without the shadow that the client draws; empty for all of it
+    waiting: Vector<u32>;
+    children: Vector<Handle<Surface>>; // subsurfaces, from the lowest up
+    under: usize;      // how many of them are below this
+    x: i32;            // a subsurface's place in its parent
+    y: i32;
+}
+
+struct Size {
+    w: i32;
+    h: i32;
+}
+
+struct Window {
+    client: Handle<Client>;
+    surface: Handle<Surface>;
+    id: u32;
+    title: String;
+    app: String;
+    x: i32; // of the title bar, or of the window's geometry where it has none
+    y: i32;
+    framed: bool;      // the desktop draws its title bar
+    shown: bool;
+    placed: bool;
+    maximized: bool;
+    full: bool;
+    minimized: bool;
+    before: Rect;      // where it was before it was maximized or filled the screen: x, y and the client's size
+    least: Size;
+    most: Size;        // 0 for no limit
+    pull: Pull;        // the edges that stay where they are while it is resized
+    asked: Size;       // what the last configure asked for
+    parent: Handle<Window>?;
+    bar: Vector<u32>;  // the title bar as it is drawn
+    barFor: u64;       // what `bar` shows (frame.cee)
+}
+
+/// The edges that move while a window is resized, as xdg_toplevel's resize_edge has them.
+struct Pull {
+    left: bool;
+    top: bool;
+    right: bool;
+    bottom: bool;
+
+    fn none() -> Pull => Pull { left: false, top: false, right: false, bottom: false };
+    fn any(this) -> bool => this.left || this.top || this.right || this.bottom;
+}
+
+struct Popup {
+    client: Handle<Client>;
+    surface: Handle<Surface>;
+    id: u32;
+    parent: Handle<Surface>;
+    at: Rect; // in the parent's geometry
+    grabs: bool;
+    shown: bool;
+}
+
+struct Positioner {
+    size: Size;
+    anchor: Rect;
+    edge: u32;
+    gravity: u32;
+    adjust: u32;
+    offset: Size;
+}
+
+/// What a client offers to paste.
+struct Source {
+    client: Handle<Client>;
+    id: u32;
+    kinds: Vector<String>;
+}
+
+/// The parts of the screen that must be drawn again.
+struct Damage {
+    parts: Vector<Rect>;
+
+    fn create() -> Damage => Damage { parts: Vector<Rect>.create() };
+
+    fn add(borrow mut this, r: Rect) {
+        if (r.isEmpty()) {
+            return;
+        }
+        for (i in 0..this.parts.length) {
+            let one = this.parts[i];
+            let both = one.around(r);
+            // One rectangle for two where that costs little, and always when there are many.
+            let apart = one.w as i64 * one.h as i64 + r.w as i64 * r.h as i64;
+            if (both.w as i64 * both.h as i64 <= apart + 4096 || this.parts.length >= 12) {
+                let _ = this.parts.swapRemove(i);
+                this.add(both);
+                return;
+            }
+        }
+        this.parts.push(r);
+    }
+}

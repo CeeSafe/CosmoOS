@@ -1,0 +1,507 @@
+// paint.cee - Puts the picture together: the wallpaper, the windows with their shadows and round corners, the glass of
+// the bar and the dock, and the pointer.
+//
+// There are two pictures. `scene` holds the wallpaper and the windows. `frame` is what the screen shows: the scene, with
+// the glass that blurs it, the shell's sheet and the pointer over it. So the pointer, or a menu, costs no window being
+// drawn again, and the glass is blurred again only when something under it has changed.
+//
+// A dot is 0xAARRGGBB, each colour times its alpha. In the two pictures the alpha is always whole.
+
+import cosmo_look;
+
+/// How far a blur reaches, and how much smaller the picture is that it is made on.
+const REACH: i32 = 24;
+const COARSE: i32 = 4;
+
+/// A pane of glass: where it is, how round, and what it shows of the scene.
+struct Glass {
+    at: Rect;
+    round: i32;
+    blurred: Vector<u32>;
+    fresh: bool;
+}
+
+/// The pointer's picture.
+struct Arrow {
+    dots: Vector<u32>;
+    w: i32;
+    h: i32;
+    hx: i32; // the point of it that points
+    hy: i32;
+}
+
+struct Paint {
+    width: i32;
+    height: i32;
+    wall: Vector<u32>;
+    scene: Vector<u32>;
+    sheet: Vector<u32>; // the shell's
+    frame: Vector<u32>;
+    glass: Vector<Glass>;
+    corner: [u8; 144];  // how much of each dot is inside a round corner, ROUND by ROUND, from the outside
+    ramp: [u8; 128];    // a shadow's strength from outside its edge to inside
+    news: Damage;       // of the frame, beside what changed in the scene
+
+    fn create(width: i32, height: i32) -> Paint {
+        var p = Paint {
+            width: width,
+            height: height,
+            wall: Vector<u32>.create(),
+            scene: Vector<u32>.create(),
+            sheet: Vector<u32>.create(),
+            frame: Vector<u32>.create(),
+            glass: Vector<Glass>.create(),
+            corner: cornerTable(),
+            ramp: rampTable(),
+            news: Damage.create(),
+        };
+        p.resize(width, height);
+        return p;
+    }
+
+    fn resize(borrow mut this, width: i32, height: i32) {
+        let dots = truncate<usize>(width) * truncate<usize>(height);
+        this.width = width;
+        this.height = height;
+        for (v in [0usize, 1, 2, 3]) {
+            let one = match (v) {
+                0 => borrow mut this.wall,
+                1 => borrow mut this.scene,
+                2 => borrow mut this.sheet,
+                _ => borrow mut this.frame,
+            };
+            one.clear();
+            one.resize(dots, if (v == 2) 0 else 0xff000000);
+        }
+        this.glass.clear();
+    }
+
+    /// The panes of glass are these now. One that moved or is another size is blurred anew, and where one was is drawn.
+    fn setGlass(borrow mut this, panes: borrow Vector<Pane>) {
+        var same = panes.length == this.glass.length;
+        for (i in 0..panes.length) {
+            same = same && this.glass[i].at == panes[i].at && this.glass[i].round == panes[i].round;
+        }
+        if (same) {
+            return;
+        }
+        for (g in this.glass.view()) {
+            this.news.add(g.at);
+        }
+        this.glass.clear();
+        for (p in panes.view()) {
+            this.news.add(p.at);
+            this.glass.push(Glass { at: p.at, round: p.round, blurred: Vector<u32>.create(), fresh: false });
+        }
+    }
+
+    /// Draws what changed: `changed` of the scene, and what `news` says beside it. The parts of the frame that are new are
+    /// left in `out`.
+    fn draw(borrow mut this, desk: borrow Desk, changed: borrow Vector<Rect>, pointer: borrow Pointing, out: borrow mut Vector<Rect>) {
+        let all = Rect.of(0, 0, this.width, this.height);
+        for (r in changed.view()) {
+            let part = r.with(all);
+            if (!part.isEmpty()) {
+                this.drawScene(desk, part);
+                this.news.add(part);
+            }
+        }
+        for (i in 0..this.glass.length) {
+            let near = this.glass[i].at.grown(REACH);
+            var stale = !this.glass[i].fresh;
+            for (r in changed.view()) {
+                stale = stale || !r.with(near).isEmpty();
+            }
+            if (stale) {
+                let at = this.glass[i].at.with(all);
+                blur(borrow this.scene, this.width, this.height, at, mut this.glass[i].blurred);
+                this.glass[i].at = at;
+                this.glass[i].fresh = true;
+                this.news.add(at);
+            }
+        }
+        out.clear();
+        for (r in this.news.parts.view()) {
+            let part = r.with(all);
+            if (!part.isEmpty()) {
+                out.push(part);
+            }
+        }
+        this.news.parts.clear();
+        for (r in out.view()) {
+            this.drawFrame(r, pointer);
+        }
+    }
+
+    // ---- The scene ----
+
+    fn drawScene(borrow mut this, desk: borrow Desk, part: Rect) {
+        for (y in part.y..part.bottom()) {
+            let a = this.at(part.x, y);
+            let b = a + truncate<usize>(part.w);
+            this.scene[a..b].copyFrom(this.wall[a..b]);
+        }
+        for (w in desk.order.view()) {
+            let window = desk.windows.get(w) ?? { continue; };
+            if (!window.shown || window.minimized) {
+                continue;
+            }
+            let frame = desk.frameOf(w);
+            let round = window.framed && !window.full && !window.maximized;
+            if (window.framed && !window.full) {
+                if (round) {
+                    this.shadow(frame, part, desk.focus == w);
+                }
+                this.titleBar(window, frame, part, round);
+            }
+            let at = desk.placeOf(window.surface) ?? { continue; };
+            this.tree(desk, window.surface, at.w, at.h, part, if (round) frame else Rect.none(), 0);
+        }
+        for (p in desk.open.view()) {
+            let popup = desk.popups.get(p) ?? { continue; };
+            if (popup.shown && desk.placeOf(popup.surface) is Some(at)) {
+                this.tree(desk, popup.surface, at.w, at.h, part, Rect.none(), 0);
+            }
+        }
+    }
+
+    fn at(borrow this, x: i32, y: i32) -> usize => truncate<usize>(y) * truncate<usize>(this.width) + truncate<usize>(x);
+
+    /// A window's shadow: a rectangle blurred, which is the product of one edge's ramp each way, a little below the window.
+    fn shadow(borrow mut this, window: Rect, part: Rect, front: bool) {
+        let cast = Rect.of(window.x, window.y + 10, window.w, window.h);
+        let area = cast.grown(SHADOW - 10).with(part);
+        if (area.isEmpty()) {
+            return;
+        }
+        let strength: u32 = if (front) 120 else 70;
+        for (y in area.y..area.bottom()) {
+            let along = this.rampAt(y - cast.y, cast.bottom() - 1 - y);
+            if (along == 0) {
+                continue;
+            }
+            // Under the window nothing of it shows, but for its round corners.
+            var from = area.right();
+            var to = area.right();
+            if (y >= window.y && y < window.bottom()) {
+                let inset = if (y < window.y + ROUND || y >= window.bottom() - ROUND) ROUND else 0;
+                from = window.x + inset;
+                to = window.right() - inset;
+            }
+            var x = area.x;
+            while (x < area.right()) {
+                if (x >= from && x < to) {
+                    x = to;
+                    continue;
+                }
+                let dark = this.rampAt(x - cast.x, cast.right() - 1 - x) * along / 255 * strength / 255;
+                let i = this.at(x, y);
+                this.scene[i] = 0xff000000 | scaled(this.scene[i], 255 - dark);
+                x += 1;
+            }
+        }
+    }
+
+    /// The ramps of two edges, `a` inside the one and `b` inside the other.
+    fn rampAt(borrow this, a: i32, b: i32) -> u32 {
+        let i = truncate<usize>((a + 34).max(0).min(127));
+        let k = truncate<usize>((b + 34).max(0).min(127));
+        return this.ramp[i] as u32 * this.ramp[k] as u32 / 255;
+    }
+
+    fn titleBar(borrow mut this, window: borrow Window, frame: Rect, part: Rect, round: bool) {
+        let area = Rect.of(frame.x, frame.y, frame.w, BAR).with(part);
+        if (area.isEmpty() || window.bar.length != truncate<usize>(frame.w) * truncate<usize>(BAR)) {
+            return;
+        }
+        for (y in area.y..area.bottom()) {
+            for (x in area.x..area.right()) {
+                let from = window.bar[truncate<usize>(y - frame.y) * truncate<usize>(frame.w) + truncate<usize>(x - frame.x)];
+                let i = this.at(x, y);
+                let cover = if (round) this.cover(frame, x, y) else 255;
+                this.scene[i] = if (cover == 255) over(from, this.scene[i]) else over(scaled(from, cover), this.scene[i]);
+            }
+        }
+    }
+
+    /// How much of the dot at x, y a window with round corners covers.
+    fn cover(borrow this, r: Rect, x: i32, y: i32) -> u32 {
+        let dx = (x - r.x).min(r.right() - 1 - x);
+        let dy = (y - r.y).min(r.bottom() - 1 - y);
+        return if (dx >= ROUND || dy >= ROUND) 255 else this.corner[truncate<usize>(dy * ROUND + dx)] as u32;
+    }
+
+    /// A surface with its subsurfaces, those below it first.
+    fn tree(borrow mut this, desk: borrow Desk, s: Handle<Surface>, x: i32, y: i32, part: Rect, round: Rect, deep: u32) {
+        let one = desk.surfaces.get(s) ?? { return; };
+        if (deep > 32 || one.w == 0) {
+            return;
+        }
+        for (i in 0..one.children.length + 1) {
+            if (i == one.under) {
+                this.surface(one, x, y, part, round);
+            }
+            if (i < one.children.length) {
+                let kid = desk.surfaces.get(one.children[i]) ?? { continue; };
+                this.tree(desk, one.children[i], x + kid.x, y + kid.y, part, round, deep + 1);
+            }
+        }
+    }
+
+    fn surface(borrow mut this, s: borrow Surface, x: i32, y: i32, part: Rect, round: Rect) {
+        var area = Rect.of(x, y, s.w, s.h).with(part);
+        if (!round.isEmpty()) {
+            area = area.with(round);
+        }
+        if (area.isEmpty() || s.pixels.length == 0) {
+            return;
+        }
+        let wide = truncate<usize>(s.bw);
+        let straight = s.w == s.bw && s.h == s.bh;
+        for (row in area.y..area.bottom()) {
+            let sy = if (straight) row - y else (row - y) * s.bh / s.h;
+            let from = truncate<usize>(sy) * wide;
+            var x0 = area.x;
+            var x1 = area.right();
+            if (!round.isEmpty() && (row < round.y + ROUND || row >= round.bottom() - ROUND)) {
+                // The dots at the corners one by one, and what is between them as any other row.
+                for (cx in x0..x1.min(round.x + ROUND)) {
+                    this.dot(s, cx, row, from, x, straight, this.cover(round, cx, row));
+                }
+                for (cx in x0.max(round.right() - ROUND).max(round.x + ROUND)..x1) {
+                    this.dot(s, cx, row, from, x, straight, this.cover(round, cx, row));
+                }
+                x0 = x0.max(round.x + ROUND);
+                x1 = x1.min(round.right() - ROUND);
+            }
+            if (x0 >= x1) {
+                continue;
+            }
+            let to = this.at(x0, row);
+            let n = truncate<usize>(x1 - x0);
+            if (straight && s.opaque) {
+                let a = from + truncate<usize>(x0 - x);
+                this.scene[to..to + n].copyFrom(s.pixels[a..a + n]);
+            } else if (straight) {
+                let a = from + truncate<usize>(x0 - x);
+                let source = s.pixels[a..a + n];
+                for (i in 0..n) {
+                    let p = source[i];
+                    let alpha = p >> 24;
+                    if (alpha == 255) {
+                        this.scene[to + i] = p;
+                    } else if (p != 0) {
+                        this.scene[to + i] = over(p, this.scene[to + i]);
+                    }
+                }
+            } else {
+                for (cx in x0..x1) {
+                    this.dot(s, cx, row, from, x, false, 255);
+                }
+            }
+        }
+    }
+
+    /// One dot of a surface, `cover` of 255 of it.
+    fn dot(borrow mut this, s: borrow Surface, x: i32, y: i32, row: usize, left: i32, straight: bool, cover: u32) {
+        let sx = if (straight) x - left else (x - left) * s.bw / s.w;
+        let p = s.pixels[row + truncate<usize>(sx)];
+        let i = this.at(x, y);
+        this.scene[i] = over(if (cover == 255) p else scaled(p, cover), this.scene[i]);
+    }
+
+    // ---- The frame ----
+
+    fn drawFrame(borrow mut this, part: Rect, pointer: borrow Pointing) {
+        let n = truncate<usize>(part.w);
+        for (y in part.y..part.bottom()) {
+            let a = this.at(part.x, y);
+            this.frame[a..a + n].copyFrom(this.scene[a..a + n]);
+        }
+        for (k in 0..this.glass.length) {
+            let r = this.glass[k].at;
+            let area = r.with(part);
+            let round = this.glass[k].round;
+            for (y in area.y..area.bottom()) {
+                let from = truncate<usize>(y - r.y) * truncate<usize>(r.w);
+                for (x in area.x..area.right()) {
+                    let i = this.at(x, y);
+                    let cover = roundCover(r, round, x, y);
+                    let p = this.glass[k].blurred[from + truncate<usize>(x - r.x)];
+                    this.frame[i] = if (cover == 255) p else over(scaled(p, cover), this.frame[i]);
+                }
+            }
+        }
+        for (y in part.y..part.bottom()) {
+            let a = this.at(part.x, y);
+            for (i in a..a + n) {
+                let p = this.sheet[i];
+                if (p != 0) {
+                    this.frame[i] = over(p, this.frame[i]);
+                }
+            }
+        }
+        let area = pointer.at.with(part);
+        for (y in area.y..area.bottom()) {
+            for (x in area.x..area.right()) {
+                let p = pointer.dots[truncate<usize>((y - pointer.at.y) * pointer.at.w + x - pointer.at.x)];
+                if (p != 0) {
+                    let i = this.at(x, y);
+                    this.frame[i] = over(p, this.frame[i]);
+                }
+            }
+        }
+    }
+}
+
+/// Where glass is due.
+struct Pane {
+    at: Rect;
+    round: i32;
+}
+
+/// The pointer as it is drawn now: where, and its dots.
+struct Pointing<region r> {
+    at: Rect;
+    dots: Slice<r, u32>;
+}
+
+/// `p` over `q`, which is whole.
+fn over(p: u32, q: u32) -> u32 {
+    let rest = 255 - (p >> 24);
+    if (rest == 0) {
+        return p;
+    }
+    let rb = (q & 0xff00ff) * rest + 0x800080;
+    let g = ((q >> 8) & 0xff) * rest + 0x80;
+    return 0xff000000 | (((p & 0xff00ff) + (((rb + ((rb >> 8) & 0xff00ff)) >> 8) & 0xff00ff)) & 0xff00ff) |
+        (((p & 0xff00) + (((g + (g >> 8)) >> 8) << 8)) & 0xff00);
+}
+
+/// `share` of 255 of a dot, its alpha too.
+fn scaled(p: u32, share: u32) -> u32 {
+    let rb = (p & 0xff00ff) * share + 0x800080;
+    let ag = ((p >> 8) & 0xff00ff) * share + 0x800080;
+    return (((rb + ((rb >> 8) & 0xff00ff)) >> 8) & 0xff00ff) | ((ag + ((ag >> 8) & 0xff00ff)) & 0xff00ff00);
+}
+
+/// How much of the dot at x, y a pane with corners of `round` covers.
+fn roundCover(r: Rect, round: i32, x: i32, y: i32) -> u32 {
+    let dx = (x - r.x).min(r.right() - 1 - x);
+    let dy = (y - r.y).min(r.bottom() - 1 - y);
+    return if (dx >= round || dy >= round) 255 else cornerCover(round, dx, dy);
+}
+
+/// The part, of 255, of the dot dx, dy from a corner's edges that a circle of `round` covers.
+fn cornerCover(size: i32, dx: i32, dy: i32) -> u32 {
+    let r = round<f32>(size);
+    let x = r - round<f32>(dx) - 0.5;
+    let y = r - round<f32>(dy) - 0.5;
+    let inside = r - (x * x + y * y).sqrt() + 0.5;
+    return saturatingTruncate<u32>(inside.max(0.0).min(1.0) * 255.0);
+}
+
+fn cornerTable() -> [u8; 144] {
+    var t = [0u8; 144];
+    for (y in 0i32..ROUND) {
+        for (x in 0i32..ROUND) {
+            t[truncate<usize>(y * ROUND + x)] = truncate<u8>(cornerCover(ROUND, x, y));
+        }
+    }
+    return t;
+}
+
+/// From 34 dots outside an edge to as far inside it, as smooth as a blur is.
+fn rampTable() -> [u8; 128] {
+    var t = [255u8; 128];
+    for (i in 0usize..68) {
+        let v = round<f32>(i) / 67.0;
+        t[i] = truncate<u8>(saturatingTruncate<u32>(v * v * (3.0 - 2.0 * v) * 255.0));
+    }
+    return t;
+}
+
+/// Blurs the part `at` of a picture into `into`: made COARSE times smaller with what is around it, averaged three times
+/// each way, and made large again.
+fn blur(from: borrow Vector<u32>, width: i32, height: i32, at: Rect, into: borrow mut Vector<u32>) {
+    let area = at.grown(REACH).with(Rect.of(0, 0, width, height));
+    let cw = (area.w + COARSE - 1) / COARSE;
+    let ch = (area.h + COARSE - 1) / COARSE;
+    into.clear();
+    into.resize(truncate<usize>(at.w.max(0)) * truncate<usize>(at.h.max(0)), 0);
+    if (at.isEmpty()) {
+        return;
+    }
+    let cells = truncate<usize>(cw) * truncate<usize>(ch);
+    var a = Vector<u32>.create();
+    var b = Vector<u32>.create();
+    a.resize(cells, 0);
+    b.resize(cells, 0);
+    for (cy in 0..ch) {
+        for (cx in 0..cw) {
+            // Four of the sixteen dots stand for them all.
+            let x = area.x + cx * COARSE;
+            let y = area.y + cy * COARSE;
+            var sum = [0u32; 3];
+            for (k in 0..4) {
+                let px = (x + (k % 2) * 2).min(area.right() - 1);
+                let py = (y + (k / 2) * 2).min(area.bottom() - 1);
+                let p = from[truncate<usize>(py) * truncate<usize>(width) + truncate<usize>(px)];
+                sum[0] += p >> 16 & 0xff;
+                sum[1] += p >> 8 & 0xff;
+                sum[2] += p & 0xff;
+            }
+            a[truncate<usize>(cy * cw + cx)] = 0xff000000 | (sum[0] / 4) << 16 | (sum[1] / 4) << 8 | sum[2] / 4;
+        }
+    }
+    for (_ in 0..3) {
+        average(borrow a, mut b, truncate<usize>(cw), truncate<usize>(ch), 1);
+        average(borrow b, mut a, truncate<usize>(cw), truncate<usize>(ch), truncate<usize>(cw));
+    }
+    for (y in 0..at.h) {
+        // Between the middles of four cells.
+        let fy = (at.y - area.y + y) * 2 + 1 - COARSE;
+        let y0 = (fy.max(0) / (COARSE * 2)).min(ch - 1);
+        let y1 = (y0 + 1).min(ch - 1);
+        let sy = truncate<u32>(fy.max(0) % (COARSE * 2)) * 256 / truncate<u32>(COARSE * 2);
+        for (x in 0..at.w) {
+            let fx = (at.x - area.x + x) * 2 + 1 - COARSE;
+            let x0 = (fx.max(0) / (COARSE * 2)).min(cw - 1);
+            let x1 = (x0 + 1).min(cw - 1);
+            let sx = truncate<u32>(fx.max(0) % (COARSE * 2)) * 256 / truncate<u32>(COARSE * 2);
+            let up = between(a[truncate<usize>(y0 * cw + x0)], a[truncate<usize>(y0 * cw + x1)], sx);
+            let low = between(a[truncate<usize>(y1 * cw + x0)], a[truncate<usize>(y1 * cw + x1)], sx);
+            into[truncate<usize>(y * at.w + x)] = between(up, low, sy);
+        }
+    }
+}
+
+/// `share` of 256 of the way from p to q, both whole.
+fn between(p: u32, q: u32, share: u32) -> u32 {
+    let rb = ((p & 0xff00ff) * (256 - share) + (q & 0xff00ff) * share) >> 8 & 0xff00ff;
+    let g = ((p & 0xff00) * (256 - share) + (q & 0xff00) * share) >> 8 & 0xff00;
+    return 0xff000000 | rb | g;
+}
+
+/// Averages each cell with the two on either side of it, one way: `step` is 1 along the rows and the width along the columns.
+fn average(from: borrow Vector<u32>, into: borrow mut Vector<u32>, w: usize, h: usize, step: usize) {
+    let lines = if (step == 1) h else w;
+    let long = if (step == 1) w else h;
+    let next = if (step == 1) w else 1;
+    for (line in 0..lines) {
+        let start = line * next;
+        for (i in 0..long) {
+            var r: u32 = 0;
+            var g: u32 = 0;
+            var b: u32 = 0;
+            for (k in 0usize..5) {
+                let at = (i + k).max(2) - 2;
+                let p = from[start + at.min(long - 1) * step];
+                r += p >> 16 & 0xff;
+                g += p >> 8 & 0xff;
+                b += p & 0xff;
+            }
+            into[start + i * step] = 0xff000000 | (r / 5) << 16 | (g / 5) << 8 | b / 5;
+        }
+    }
+}

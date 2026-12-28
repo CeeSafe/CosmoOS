@@ -1,0 +1,257 @@
+// screen.cee - The screen, the keyboard and the pointer.
+//
+// They are CosmoOS's /dev/display and /dev/input, for the program that holds them (docs/kernel/diagnostics/design.md). In
+// a test they are none of these: the picture stays in memory, COSMO_DESKTOP_SCREEN gives its size, and the test sends
+// lines on a socket, COSMO_DESKTOP_CONTROL:
+//
+//     move X Y | by X Y | button NUMBER 0|1 | wheel NOTCHES | key NUMBER 0|1 | size W H | redraw | shot FILE | quit
+//
+// each answered by "ok" once it has been done and drawn. A shot is a PPM file of what the screen would show.
+
+import cosmo_wire;
+import cosmo_keys;
+
+@header("fcntl.h", "unistd.h")
+extern "C" {
+    fn open(path: *CChar, flags: i32, ...) -> i32;
+}
+
+/// O_RDWR, O_NONBLOCK and O_CLOEXEC, as Linux numbers them; the C libraries hide the last from strict C.
+const DEVICE_FLAGS: i32 = 0o2004002;
+
+/// The dots of one write, which with where they go are 64 KiB.
+const PIECE: i64 = 16382;
+
+/// What a hand does, as the desktop takes it.
+enum Event {
+    Moves(i32, i32), // so far
+    Place(i32, i32), // there
+    Button(u32, bool),
+    Wheel(i32),
+    Key(u32, bool),
+    Size(i32, i32),
+    Shot(String),
+    Redraw, // all of it, as if nothing were there
+    Quit,
+}
+
+struct Screen {
+    display: OwnedFile?;
+    input: OwnedFile?;
+    width: i32;
+    height: i32;
+    shifts: [u32; 3];
+    out: Vector<u32>;
+    held: u8;       // the pointer's buttons
+    waiting: String; // of the control's lines
+
+    /// The machine's screen, or a test's. Null when there is none, or another program holds it.
+    fn take() -> Screen? {
+        var s = Screen {
+            display: null, input: null, width: 0, height: 0, shifts: [16, 8, 0], out: Vector<u32>.create(), held: 0,
+            waiting: String.from(""),
+        };
+        if (Environment.variable("COSMO_DESKTOP_SCREEN") is Some(size)) {
+            let at = size.indexOf("x") ?? { return null; };
+            s.width = numberAt(size[0..at], 0) ?? { return null; };
+            s.height = numberAt(size[at + 1..], 0) ?? { return null; };
+        } else {
+            s.display = openDevice(c"/dev/display");
+            s.input = openDevice(c"/dev/input");
+            if (s.input == null || !s.look()) {
+                return null;
+            }
+        }
+        return if (s.width < 320 || s.height < 200 || s.width > SIDE_MOST || s.height > SIDE_MOST) null else Some(s);
+    }
+
+    fn real(borrow this) -> bool => match (borrow this.display) { Some(_) => true, null => false, };
+    fn inputFd(borrow this) -> i32 => match (borrow this.input) { Some(f) => f.fd, null => -1, };
+
+    /// Reads the screen's shape.
+    fn look(borrow mut this) -> bool {
+        let fd = match (borrow this.display) { Some(f) => f.fd, null => -1, };
+        var b = [0u8; 16];
+        if (readBytes(fd, mut b[..]) != 16) {
+            return false;
+        }
+        this.width = saturatingTruncate<i32>(b[0..4].readLE<u32>(0));
+        this.height = saturatingTruncate<i32>(b[4..8].readLE<u32>(0));
+        this.shifts = [b[12] as u32, b[13] as u32, b[14] as u32];
+        return true;
+    }
+
+    /// Shows a part of the picture, whose rows are the screen's width long. The kernel takes up to 64 KiB in one piece, and
+    /// less when its memory is short: then the halves are tried, down to a piece that always goes.
+    fn show(borrow mut this, picture: borrow Vector<u32>, part: Rect) {
+        let fd = match (borrow this.display) { Some(f) => f.fd, null => -1, };
+        if (fd < 0 || part.isEmpty()) {
+            return;
+        }
+        let dots = part.w as i64 * part.h as i64;
+        if (dots <= PIECE && this.send(fd, picture, part)) {
+            return;
+        }
+        if (dots <= 254) {
+            return; // the screen has another shape now, and an event says so
+        }
+        var first = part;
+        var second = part;
+        if (part.h > 1) {
+            first.h = part.h / 2;
+            second.y += first.h;
+            second.h -= first.h;
+        } else {
+            first.w = part.w / 2;
+            second.x += first.w;
+            second.w -= first.w;
+        }
+        this.show(picture, first);
+        this.show(picture, second);
+    }
+
+    /// One rectangle in one write. False when it was not taken.
+    fn send(borrow mut this, fd: i32, picture: borrow Vector<u32>, part: Rect) -> bool {
+        let straight = this.shifts == [16u32, 8, 0];
+        this.out.clear();
+        this.out.push(truncate<u32>(part.x) | truncate<u32>(part.y) << 16);
+        this.out.push(truncate<u32>(part.w) | truncate<u32>(part.h) << 16);
+        for (row in part.y..part.bottom()) {
+            let at = truncate<usize>(row) * truncate<usize>(this.width) + truncate<usize>(part.x);
+            this.out.extend(picture[at..at + truncate<usize>(part.w)]);
+        }
+        if (!straight) {
+            for (i in 2..this.out.length) {
+                let p = this.out[i];
+                this.out[i] = (p >> 16 & 0xff) << this.shifts[0] | (p >> 8 & 0xff) << this.shifts[1] | (p & 0xff) << this.shifts[2];
+            }
+        }
+        return writeDots(fd, this.out.view());
+    }
+
+    /// What the hands did since the last time.
+    fn hear(borrow mut this, out: borrow mut Vector<Event>) {
+        let fd = this.inputFd();
+        var b = [0u8; 512];
+        loop {
+            let n = readBytes(fd, mut b[..]);
+            if (n < 8) {
+                return;
+            }
+            for (i in 0..n / 8) {
+                let e = b[i * 8..i * 8 + 8];
+                match (e[0]) {
+                    1 => {
+                        let number = numberOf(e[1]);
+                        if (number != 0) {
+                            out.push(Event.Key(number, e[2] != 0));
+                        }
+                    }
+                    2 | 4 => {
+                        if (e[0] == 2) {
+                            out.push(Event.Moves(e.readLE<i16>(4) as i32, e.readLE<i16>(6) as i32));
+                        } else {
+                            out.push(Event.Place(
+                                e.readLE<u16>(4) as i32 * (this.width - 1) / 65535, e.readLE<u16>(6) as i32 * (this.height - 1) / 65535,
+                            ));
+                        }
+                        for (k in 0u32..3) {
+                            let bit = (1u8) << truncate<u8>(k);
+                            if ((e[1] & bit) != (this.held & bit)) {
+                                out.push(Event.Button(BUTTON_LEFT + k, (e[1] & bit) != 0));
+                            }
+                        }
+                        this.held = e[1];
+                        if (e[3] != 0) {
+                            out.push(Event.Wheel(-(e.readLE<i8>(3) as i32)));
+                        }
+                    }
+                    3 => {
+                        if (this.look()) {
+                            out.push(Event.Size(this.width, this.height));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// A test's lines, as far as they are whole.
+    fn told(borrow mut this, bytes: Slice<u8>, out: borrow mut Vector<Event>) {
+        this.waiting.append(StringView.fromUtf8(bytes) ?? "");
+        loop {
+            let end = this.waiting.view().indexOf("\n") ?? { return; };
+            let line = String.from(this.waiting.view()[0..end]);
+            let rest = String.from(this.waiting.view()[end + 1..]);
+            this.waiting = rest;
+            let text = line.view();
+            let a = numberAt(text, 1) ?? 0;
+            let b = numberAt(text, 2) ?? 0;
+            if (text.startsWith("move ")) {
+                out.push(Event.Place(a, b));
+            } else if (text.startsWith("by ")) {
+                out.push(Event.Moves(a, b));
+            } else if (text.startsWith("button ")) {
+                out.push(Event.Button(truncate<u32>(a), b != 0));
+            } else if (text.startsWith("wheel ")) {
+                out.push(Event.Wheel(a));
+            } else if (text.startsWith("key ")) {
+                out.push(Event.Key(truncate<u32>(a), b != 0));
+            } else if (text.startsWith("size ")) {
+                this.width = a;
+                this.height = b;
+                out.push(Event.Size(a, b));
+            } else if (text.startsWith("shot ")) {
+                out.push(Event.Shot(String.from(text[5..])));
+            } else if (text == "redraw") {
+                out.push(Event.Redraw);
+            } else if (text == "quit") {
+                out.push(Event.Quit);
+            }
+        }
+    }
+}
+
+/// The whole number that is word `which` of a line.
+fn numberAt(line: StringView, which: usize) -> i32? {
+    var at: usize = 0;
+    for (word in line.split(" ")) {
+        if (at == which) {
+            let minus = word.startsWith("-");
+            var v: i32 = 0;
+            for (b in word.bytes()[(if (minus) 1usize else 0)..]) {
+                if (b < '0' || b > '9' || v > 1000000) {
+                    return null;
+                }
+                v = v * 10 + (b - '0') as i32;
+            }
+            return if (minus) -v else v;
+        }
+        at += 1;
+    }
+    return null;
+}
+
+/// Writes the picture to a file, as a PPM.
+fn writeShot(path: StringView, picture: borrow Vector<u32>, width: i32, height: i32) {
+    var out = Vector<u8>.create();
+    var head = String.create();
+    let _ = head.format($"P6\n{width} {height}\n255\n");
+    out.extend(head.bytes());
+    for (p in picture.view()) {
+        out.push(truncate<u8>(p >> 16));
+        out.push(truncate<u8>(p >> 8));
+        out.push(truncate<u8>(p));
+    }
+    if (File.create(path) is Ok(f)) {
+        var file = f;
+        let _ = file.write(out.view());
+    }
+}
+
+/// Safety: a path that ends in a zero byte.
+fn openDevice(path: CStr) -> OwnedFile? {
+    let fd = unsafe { open(path.ptr(), DEVICE_FLAGS) };
+    return if (fd < 0) null else Some(OwnedFile.of(fd));
+}

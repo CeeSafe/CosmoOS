@@ -1,0 +1,17 @@
+# Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
+
+[[package]]
+name = "ceeui"
+source = "path+../../out/desktop/ceeui"
+
+[[package]]
+name = "cosmo_keys"
+source = "path+../keyboard"
+
+[[package]]
+name = "cosmo_look"
+source = "path+../look"
+
+[[package]]
+name = "cosmo_wire"
+source = "path+../wire"
