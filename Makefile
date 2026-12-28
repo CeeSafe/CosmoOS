@@ -92,6 +92,7 @@ include $(ROOT)/ports/valkey/valkey.mk
 include $(ROOT)/ports/openssl/openssl.mk
 include $(ROOT)/ports/python/python.mk
 include $(ROOT)/ports/make/make.mk
+include $(ROOT)/ports/perl/perl.mk
 include $(ROOT)/ports/ceesafec/ceesafec.mk
 include $(ROOT)/ports/ports/ports.mk
 include $(ROOT)/ports/curl/curl.mk

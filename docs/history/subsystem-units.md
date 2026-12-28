@@ -5650,3 +5650,8 @@ See the [history index](README.md).
   - A process that was waited for is in no group and no user's any more (SMP-13):
     `tools/reaped-group-probe.py`.
   - Report: `docs/audit/2026-12-24-pkg-build-report.md`.
+- **Perl as a package** (2026-12-24, `perl-package`):
+  - `ports/perl` (5.40.2, with perl-cross 1.6.2): a static perl with every extension linked
+    in, its scripts and its library.
+  - `make test-ports`, step l (`tests/perlport/check.pl`).
+  - Report: `docs/audit/2026-12-24-perl-package-report.md`.

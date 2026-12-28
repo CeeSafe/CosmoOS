@@ -243,6 +243,7 @@ are not packages of their own:
 | Valkey | `valkey` (`valkey-server`, `valkey-cli`, `valkey-benchmark`, a service definition) | the libraries its source carries, Lua among them |
 | OpenSSL | `openssl` (the command and its configuration) | nothing |
 | CPython | `python` (`python3` and the standard library, compiled ahead of time) | zlib, OpenSSL, SQLite, ncurses |
+| Perl | `perl` (its scripts and the standard library) | nothing |
 | GNU make | `make` | nothing |
 | CeeSafe | `ceesafec` (the compiler, and a header its runtime wants) | nothing |
 | ceessh | `ceessh` (`ceesshd`, with its SFTP server and key generator) | nothing: its cryptography is CeeSafe's |
