@@ -16,9 +16,11 @@ owner's.
 
 ## The build (`desktop.mk`)
 
-`make desktop` builds the programs with the pinned `ceesafec`, static against the BusyBox port's musl sysroot and
-compiler-rt builtins, through its `cc` wrapper. `-ffile-prefix-map` keeps the build directory out of them. CeeUI is
-unpacked into `out/desktop/`, which the packages of `desktop/` name by a relative path.
+`make desktop` has the pinned `ceesafec` make the programs' C once, in `out/desktop/c/`, and builds it for the
+architecture, static against the BusyBox port's musl sysroot and compiler-rt builtins, through its `cc` wrapper, with the C
+flags that `ceesafec` gives. A `make dist` tree carries that C in `desktop/c/` and needs no `ceesafec`; `make
+reproducible` compares the two. CeeUI is unpacked into `out/desktop/`, which the packages of `desktop/` name by a relative
+path.
 
 `make server-ports` packs it with the other ports. `make test-desktop` packs it into a repository of its own and tests it
 in CosmoOS; `make test-desktop-host` tests its programs on the build computer
