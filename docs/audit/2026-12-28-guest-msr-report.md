@@ -2,6 +2,8 @@
 
 Branch `guest-msr-check`, from main `0ac2ad64`. Backlog VIRT-16. Scope: which values a guest may give the MSRs and the
 XCR0 that the hypervisor's x86 backends load into the CPU. Found while VIRT-5 (a vCPU's whole state) was designed.
+Why now: the owner chose VIRT-5 as the next unit, and it cannot be accepted without this. Its restore gives the kernel
+these same MSRs from a record that the VM's owner wrote, so a bad record would stop the host in the same place.
 
 ## The defect (VIRT-16)
 
@@ -33,7 +35,8 @@ the VM's entry. `hv_xcr0_valid` is the one rule for XCR0, for both backends. XSE
 - `make ARCH=x86_64 BUILD=debug test` in QEMU (nested SVM): passed, 556 self-tests.
 - `make ARCH=aarch64 BUILD=debug test`: passed, with the commit's first version; what changed after it is x86's alone.
 - `make host-test`: passed. `check-docs.py` and the `cee-share.py` gate pass.
-- Not run: the full matrix.
+- Not run: the full matrix. The owner's rule for these units is the self-tests under Hyper-V and one QEMU boot test for
+  what Hyper-V does not reach (SVM, AArch64).
 
 ## Review
 
