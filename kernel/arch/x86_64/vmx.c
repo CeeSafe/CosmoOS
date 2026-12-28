@@ -1211,9 +1211,7 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
         /* The guest's XCR0 is validated by the same rule as on SVM. */
         {
             uint64_t want = (v->gprs.rdx << 32) | (uint32_t)v->gprs.rax;
-            uint64_t host = arch_hv_host_xstate();
-            if (v->gprs.rcx != 0 || (want & ~host) || !(want & XCR0_X87) ||
-                ((want & XCR0_AVX) && !(want & XCR0_SSE))) {
+            if ((uint32_t)v->gprs.rcx != 0 || !hv_xcr0_valid(want)) {
                 vmx_be_vcpu_inject_exception(v, 13, true, 0);   /* #GP */
             } else {
                 v->guest_xcr0 = want;
