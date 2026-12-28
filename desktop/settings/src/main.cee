@@ -55,7 +55,8 @@ fn main() -> i32 {
             window.copy(feed.copied.view());
         }
         while (out.take() is Some(act)) {
-            var c = shown.choices;
+            var c = file.latest(); // another program may have changed one of them a moment ago
+            shown.choices = c;
             match (act) {
                 Act.Go(page) => { shown.page = page; }
                 Act.Look(v) => { c.look = v; }

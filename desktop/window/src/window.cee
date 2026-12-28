@@ -62,6 +62,7 @@ public struct Window {
     public mostHeight: i32;
     /// The desktop asked it to close, or the desktop has gone.
     public closing: bool;
+    lost: bool; // the desktop is gone
     public front: bool;
     told: bool;   // a configure is to be answered
     serial: u32;  // of the last thing the person did
@@ -149,7 +150,7 @@ impl Window {
             height: height,
             mostWidth: 4096,
             mostHeight: 4096,
-            closing: false,
+            closing: false, lost: false,
             front: false,
             told: false,
             serial: 0,
@@ -291,12 +292,19 @@ impl Window {
         }
         if (list[0].ready() && !this.link.receive()) {
             this.closing = true;
+            this.lost = true;
         }
         this.hear(mut feed);
         if (this.again != 0 && Timer.now() >= this.againAt) {
             this.againAt = Timer.now() + this.every;
             this.press(mut feed, this.again, true);
         }
+    }
+
+    /// The window was asked to close, and does not yet. False when the desktop is gone, and the window with it.
+    public fn stay(borrow mut this) -> bool {
+        this.closing = this.lost || this.link.broken;
+        return !this.closing;
     }
 
     /// Whether the desktop is ready for a frame. A frame that is drawn sooner is seen by nobody.
@@ -518,6 +526,7 @@ impl Window {
             DISPLAY => {
                 if (number == 0) {
                     this.closing = true; // a fault of ours
+                    this.lost = true;
                 } else {
                     let id = a.uint();
                     if (id >= FREE) {

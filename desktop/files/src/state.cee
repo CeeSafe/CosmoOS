@@ -17,17 +17,19 @@ struct Job {
     progress: Arc<Progress>;
     thread: Thread<Report>;
     ended: Arc<AtomicU32>;
+    clip: u32; // what was copied or cut when it began
 }
 
 /// How a job went: what could not be done, and why.
 struct Report {
     fault: String;
     done: usize;
+    stopped: bool;
 }
 
 enum Act {
-    Tap(usize),      // a file, by its place in what is shown
-    Second(usize),   // the same with the second button
+    Tap(u64),        // a file, by its number
+    Second(u64),     // the same with the second button
     Menu(bool, f32, f32), // opens the menu there, of the files that are chosen or of the folder
     MenuGone,
     TapNothing,
@@ -54,7 +56,8 @@ enum Act {
     Info,
     StopWork,
     QuietNote,
-    Ask(u32), // to be sure first: 1 to empty the trash, 2 to delete what is chosen, 0 not to
+    Ask(u32), // to be sure first: 1 to empty the trash, 2 to delete what is chosen, 3 to stop the work and close, 0 not to
+    Close,
 }
 
 /// A place of the column beside.
@@ -82,13 +85,14 @@ struct Files {
     asked: String;        // the search that `shown` is for
     at: usize;            // where the keys are, and where a range of files begins
     from: usize;
-    tapped: usize;        // the last tap, for a second one
+    tapped: u64;          // the last tap, for a second one
     tappedAt: u64;
     naming: bool;
     name: FieldText;
     nameNew: bool;        // the field was just opened
     nameAll: bool;        // and all of its text is to be chosen, so that typing takes its place
     clip: Vector<String>; // files that were copied or cut
+    clips: u32;           // how often something was
     cut: bool;
     note: String;         // the last thing that went wrong
     job: Job?;
@@ -100,6 +104,7 @@ struct Files {
     menuY: f32;
     changed: UnixTime?;   // the folder's own time, to notice what others do in it
     look: u64;
+    leave: bool;          // the window is to close
     free: u64;
     columns: usize;       // of pictures, as the window last had them
     scroll: bool;         // bring `at` into sight
@@ -121,7 +126,7 @@ impl Files {
             hidden: false, icons: true, left: 0, fault: String.from(""), behind: Vector<String>.create(),
             ahead: Vector<String>.create(), places: Vector<Place>.create(), query: FieldText.empty(), asked: String.from(""),
             at: 0, from: 0, tapped: 0, tappedAt: 0, naming: false, name: FieldText.empty(), nameNew: false, nameAll: false,
-            clip: Vector<String>.create(), cut: false, note: String.from(""), job: null, info: false, asking: 0, doomed: Vector<String>.create(), menu: 0, menuX: 0.0, menuY: 0.0, changed: null, look: 0, free: 0,
+            clip: Vector<String>.create(), clips: 0, cut: false, note: String.from(""), job: null, info: false, asking: 0, doomed: Vector<String>.create(), menu: 0, menuX: 0.0, menuY: 0.0, changed: null, look: 0, leave: false, free: 0,
             columns: 1, scroll: false, trash: joined(trashPlace().view(), "files"), picture: String.from(""), pictureW: 0.0,
             pictureH: 0.0, text: String.from(""), beside: String.from(""), begun: String.from(""), begunAt: 0, open: String.from(""),
         };
@@ -224,6 +229,28 @@ impl Files {
         this.from = this.at;
     }
 
+    /// Reads the folder again and chooses the file of this name, or none where it is not shown.
+    fn readFor(borrow mut this, name: StringView) -> bool {
+        this.read(name);
+        this.chooseNone();
+        this.scroll = true;
+        if (this.atName().view() != name) {
+            return false;
+        }
+        this.choose(this.at, 0);
+        return true;
+    }
+
+    /// Where a file is in what is shown, by its number.
+    fn placeOf(borrow this, id: u64) -> usize? {
+        for (k in 0..this.shown.length) {
+            if (this.items[this.shown[k]].id == id) {
+                return Some(k);
+            }
+        }
+        return null;
+    }
+
     /// To another folder.
     fn go(borrow mut this, path: StringView) {
         if (path == this.place.view()) {
@@ -238,6 +265,7 @@ impl Files {
         this.query.clear();
         this.items.clear();
         this.naming = false;
+        this.tappedAt = 0;
         this.read(keep);
         this.scroll = true;
     }
@@ -251,7 +279,7 @@ impl Files {
         this.behind.push(replace(mut this.place, above));
         this.ahead.clear();
         this.arrive(was.view());
-        this.choose(this.at, 0);
+        let _ = this.readFor(was.view());
     }
 
     fn chosenCount(borrow this) -> usize {
@@ -315,11 +343,9 @@ impl Files {
         }
     }
 
-    fn openAt(borrow mut this, k: usize) {
-        if (k >= this.shown.length) {
-            return;
-        }
-        let i = this.shown[k];
+    /// Opens the file that is chosen, where it is the only one.
+    fn openChosen(borrow mut this) {
+        let i = this.onlyChosen() ?? { return; };
         let path = joined(this.place.view(), this.items[i].name.view());
         if (this.items[i].sort == Sort.Folder && this.items[i].link && this.inTrash()) {
             this.note = String.from("This is a link to a folder that is not in the trash.");
@@ -352,7 +378,7 @@ impl Files {
             return report;
         });
         match (spawned) {
-            Ok(thread) => { this.job = Some(Job { work: work, progress: progress, thread: thread, ended: ended }); }
+            Ok(thread) => { this.job = Some(Job { work: work, progress: progress, thread: thread, ended: ended, clip: this.clips }); }
             Err(_) => { this.note = String.from("There is no memory for this now."); }
         }
     }
@@ -369,11 +395,15 @@ impl Files {
             let report = job.thread.join();
             if (report.fault.length > 0) {
                 this.note = report.fault;
-            } else if (job.work is Work.Move) {
+            } else if (job.work is Work.Move && !report.stopped && job.clip == this.clips) {
                 this.clip.clear();
             }
             let keep = this.atName();
             this.read(keep.view());
+            if (this.asking == 3) {
+                this.asking = 0;
+                this.leave = true; // to close the window was asked for while it was at work
+            }
         }
         let now = Timer.now();
         if (now >= this.look) {
@@ -396,22 +426,27 @@ impl Files {
 
     fn act(borrow mut this, act: Act, held: u32) {
         match (act) {
-            Act.Tap(k) => {
+            Act.Tap(id) => {
                 let now = Timer.now();
                 if (this.naming) {
                     this.endNaming(true);
                 }
-                if (this.tapped == k && now < this.tappedAt + 450 && (held & (1 | 4 | 64)) == 0) {
-                    this.tappedAt = 0;
-                    this.openAt(k);
-                    return;
-                }
-                this.tapped = k;
-                this.tappedAt = now;
+                let k = this.placeOf(id) ?? { return; };
+                let alone = (held & (1 | 4 | 64)) == 0;
+                let again = this.tapped == id && now < this.tappedAt + 450 && alone;
+                this.tapped = id;
+                this.tappedAt = if (again || !alone) 0 else now;
                 this.choose(k, held);
+                if (again) {
+                    this.openChosen();
+                }
             }
-            Act.Second(k) => {
-                if (k < this.shown.length && !this.items[this.shown[k]].chosen) {
+            Act.Second(id) => {
+                if (this.naming) {
+                    this.endNaming(true);
+                }
+                let k = this.placeOf(id) ?? { return; };
+                if (!this.items[this.shown[k]].chosen) {
                     this.choose(k, 0);
                 }
             }
@@ -463,7 +498,7 @@ impl Files {
                 let keep = this.atName();
                 this.read(keep.view());
             }
-            Act.Open => { this.openAt(this.at); }
+            Act.Open => { this.openChosen(); }
             Act.Rename => {
                 if (this.onlyChosen() is Some(i) && !this.inTrash()) {
                     this.name.set(this.items[i].name.view());
@@ -477,6 +512,7 @@ impl Files {
                 let paths = this.chosenPaths();
                 if (paths.length > 0) {
                     this.clip = paths;
+                    this.clips = this.clips.wrappingAdd(1);
                     this.cut = act is Act.Cut;
                 }
             }
@@ -486,7 +522,12 @@ impl Files {
                     paths.push(p.clone());
                 }
                 let place = this.place.clone();
-                this.start(if (this.cut) Work.Move else Work.Copy, paths, place.view());
+                if (this.inTrash() && !this.cut) {
+                    this.note = String.from("A copy has no place that it was thrown away from: nothing is copied into the trash.");
+                    return;
+                }
+                // What is moved into the trash is thrown away as from anywhere, so that it can be put back.
+                this.start(if (this.inTrash()) Work.Trash else if (this.cut) Work.Move else Work.Copy, paths, place.view());
             }
             Act.Trash => {
                 if (this.inTrash()) {
@@ -499,6 +540,15 @@ impl Files {
                 let paths = this.chosenPaths();
                 this.start(Work.PutBack, paths, "");
             }
+            Act.Close => {
+                // Not in the middle of something, unless it is to be stopped.
+                if (this.job == null || this.asking == 3) {
+                    this.act(Act.StopWork, 0);
+                    this.leave = true;
+                } else {
+                    this.asking = 3;
+                }
+            }
             Act.Ask(what) => {
                 // What is asked about is what is deleted, whatever is chosen, or comes into the trash, meanwhile.
                 this.doomed = if (!this.inTrash() || what == 0) Vector<String>.create() else if (what == 1) allTrashed() else this.chosenPaths();
@@ -510,14 +560,16 @@ impl Files {
                 this.start(Work.Delete, paths, "");
             }
             Act.NewFolder => {
+                if (this.inTrash()) {
+                    return;
+                }
                 let name = freeName(this.place.view(), "New folder");
                 match (Directory.create(joined(this.place.view(), name.view()).view())) {
                     Ok(_) => {
                         this.query.clear();
-                        this.read(name.view());
-                        this.choose(this.at, 0);
-                        this.act(Act.Rename, 0);
-                        this.scroll = true;
+                        if (this.readFor(name.view())) {
+                            this.act(Act.Rename, 0);
+                        }
                     }
                     Err(e) => { this.complain("The folder was not made", e); }
                 }
@@ -553,7 +605,7 @@ impl Files {
         this.naming = false;
         let i = this.onlyChosen() ?? { return; };
         let name = String.from(this.name.view().trim());
-        if (!give || name.view() == this.items[i].name.view()) {
+        if (!give || this.name.view() == this.items[i].name.view() || name.view() == this.items[i].name.view()) {
             return;
         }
         if (wrongName(name.view()) is Some(why)) {
@@ -568,10 +620,7 @@ impl Files {
         }
         match (rename(from.view(), to.view())) {
             Ok(_) => {
-                this.items[i].chosen = false;
-                this.read(name.view());
-                this.choose(this.at, 0);
-                this.scroll = true;
+                let _ = this.readFor(name.view()); // it may not be shown by that name
             }
             Err(e) => { this.complain("It keeps its name", e); }
         }
@@ -682,6 +731,7 @@ fn perform(work: Work, paths: borrow Vector<String>, place: StringView, p: borro
     var fault = String.from("");
     var failed: usize = 0;
     for (path in paths.view()) {
+        p.why.store(0);
         let result = one(work, path.view(), place, p);
         if (p.stop.load() != 0) {
             break;
@@ -694,7 +744,8 @@ fn perform(work: Work, paths: borrow Vector<String>, place: StringView, p: borro
                     fault.append("“");
                     fault.append(nameOf(path.view()));
                     fault.append("”: ");
-                    fault.append(meaning(e));
+                    let why = p.why.load();
+                    fault.append(if (why == CHANGED) "something in it was changed while it was copied, and stays in the old place too" else if (why == NO_DISK) "the disk that it was on is not there" else meaning(e));
                 }
             }
         }
@@ -706,13 +757,13 @@ fn perform(work: Work, paths: borrow Vector<String>, place: StringView, p: borro
     if (failed > 0) {
         fault.append(".");
     }
-    return Report { fault: fault, done: done };
+    return Report { fault: fault, done: done, stopped: p.stop.load() != 0 };
 }
 
 fn one(work: Work, path: StringView, place: StringView, p: borrow Progress) -> Result<void, IoError> {
     match (work) {
         Work.Copy | Work.Move => {
-            if (within(place, path)) {
+            if (liesIn(place, path)) {
                 return Err(IoError.InvalidInput); // a folder can't go into itself
             }
             if (work is Work.Move && aboveOf(path) == place) {

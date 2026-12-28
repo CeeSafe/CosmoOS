@@ -239,9 +239,10 @@ fn twoLines(name: StringView, most: usize) -> String {
 @builder fn iconCell(ui: borrow mut Ui, f: borrow Files, field: borrow mut FieldText, k: usize, t: Theme, out: borrow Outbox<Act>) {
     let item = borrow f.items[f.shown[k]];
     let chosen = item.chosen;
-    let key = hashId("file") ^ truncate<u32>(f.shown[k]).wrappingMul(2654435761);
+    let id = item.id;
+    let key = hashId("file") ^ truncate<u32>((item.id ^ item.id >> 32) & 0xffffffff);
     if (ui.secondaryPressedOn(key)) {
-        out.send(Act.Second(k));
+        out.send(Act.Second(id));
         out.send(Act.Menu(true, ui.pointer().position.x, ui.pointer().position.y));
     }
     VStack {
@@ -253,15 +254,16 @@ fn twoLines(name: StringView, most: usize) -> String {
         }.frame(58.0, 52.0).cornerRadius(9.0).background(if (chosen) t.line else 0x00000000);
         nameView(mut ui, item.name.view(), mut field, f.naming && chosen, chosen, t, CELL_W - 8.0, true, out);
     }.spacing(3.0).center().frame(CELL_W, CELL_H).idHash(key)
-     .onTapGesture { out.send(Act.Tap(k)); };
+     .onTapGesture { out.send(Act.Tap(id)); };
 }
 
 @builder fn rowCell(ui: borrow mut Ui, f: borrow Files, field: borrow mut FieldText, k: usize, t: Theme, wide: f32, out: borrow Outbox<Act>) {
     let item = borrow f.items[f.shown[k]];
     let chosen = item.chosen;
-    let key = hashId("file") ^ truncate<u32>(f.shown[k]).wrappingMul(2654435761);
+    let id = item.id;
+    let key = hashId("file") ^ truncate<u32>((item.id ^ item.id >> 32) & 0xffffffff);
     if (ui.secondaryPressedOn(key)) {
-        out.send(Act.Second(k));
+        out.send(Act.Second(id));
         out.send(Act.Menu(true, ui.pointer().position.x, ui.pointer().position.y));
     }
     let size = if (item.sort == Sort.Folder) String.from("") else sizeText(item.size);
@@ -274,7 +276,7 @@ fn twoLines(name: StringView, most: usize) -> String {
         HStack { Text(time.view()).size(12.0).foregroundColor(quiet); }.paddingLeading(18.0).width(150.0);
     }.spacing(8.0).paddingX(10.0).frame(wide - 16.0, ROW).cornerRadius(6.0)
      .background(if (chosen) t.accent else if (k % 2 == 1) (t.line & 0xffffff00) | 9 else 0x00000000).idHash(key)
-     .onTapGesture { out.send(Act.Tap(k)); };
+     .onTapGesture { out.send(Act.Tap(id)); };
 }
 
 @builder fn heading(ui: borrow mut Ui, f: borrow Files, t: Theme, name: StringView, order: Order, wide: f32, end: bool, out: borrow Outbox<Act>) {
@@ -470,15 +472,16 @@ fn twoLines(name: StringView, most: usize) -> String {
         menuView(mut ui, f, t, out);
     }
     if (f.asking != 0) {
+        let stop = f.asking == 3;
         VStack {
             HStack {}.frame(1.0, (size.h * 0.3).max(4.0));
             VStack {
-                Text(if (f.asking == 1) "Empty the trash?" else "Delete this for good?").size(15.0).bold().foregroundColor(t.ink);
-                Text("What is deleted from the trash can't be put back.").size(12.5).foregroundColor(t.soft);
+                Text(if (stop) "Stop the work and close?" else if (f.asking == 1) "Empty the trash?" else "Delete this for good?").size(15.0).bold().foregroundColor(t.ink);
+                Text(if (stop) "Files is not done yet. It closes by itself when it is." else "What is deleted from the trash can't be put back.").size(12.5).foregroundColor(t.soft);
                 HStack {
                     Spacer();
-                    pill(mut ui, "Keep it", t.ink, t.line, Act.Ask(0), out);
-                    pill(mut ui, "Delete", 0xFFFFFFFF, 0xD0435DFF, Act.Delete, out);
+                    pill(mut ui, if (stop) "Go on" else "Keep it", t.ink, t.line, Act.Ask(0), out);
+                    pill(mut ui, if (stop) "Stop" else "Delete", 0xFFFFFFFF, 0xD0435DFF, if (stop) Act.Close else Act.Delete, out);
                 }.spacing(8.0).paddingTop(8.0).width(300.0);
             }.spacing(8.0).leading().padding(18.0).background(t.card).border(t.rim, 1.0).cornerRadius(12.0).shadow(ShadowSize.Xl);
         }.center().frame(size.w, size.h).background(0x00000040).id("asking").onTapGesture { out.send(Act.Ask(0)); }

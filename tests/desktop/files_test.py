@@ -17,7 +17,7 @@ from wl import Window  # noqa: E402
 
 FILES = ""
 CONTROL, SHIFT, ENTER, ESCAPE, F2, DELETE, HOME, END, BACKSPACE = 29, 42, 28, 1, 60, 111, 102, 107, 14
-A, C, F, H, N, V, X = 30, 46, 33, 35, 49, 47, 45
+A, C, F, H, N, V, W, X, COMMAND = 30, 46, 33, 35, 49, 47, 17, 45, 125
 
 
 def wait(what, name, seconds=8):
@@ -268,6 +268,115 @@ def check_text(d):
         c.close()
         d.do("move 3 300")
         settle(d)
+
+
+def check_which(d):
+    """What is chosen is a file and not a place: a new name or another order gives nothing else to Delete or Enter."""
+    home = files(d, "a.txt", "b.txt", "c.txt", "d.txt", "ran.sh")
+    (home / "ran.sh").write_text(f"#!/bin/sh\necho started >> {d.dir}/ran\n")
+    (home / "ran.sh").chmod(0o755)
+    d.press(*cell(0))
+    d.key(F2)
+    d.type("z.txt")
+    d.press(*cell(1))  # b, before a takes the last place
+    settle(d)
+    d.key(DELETE)
+    wait(lambda: not (home / "b.txt").exists(), "the file that was pressed")
+    same(names(home), ["c.txt", "d.txt", "ran.sh", "z.txt"], "the others")
+    settle(d)
+    d.press(*cell(0))
+    d.key(F2)
+    d.type(".c\n")
+    wait(lambda: (home / ".c").exists(), "a name that isn't shown")
+    settle(d)
+    d.key(DELETE)
+    d.key(ENTER)
+    settle(d)
+    same(names(home), ["d.txt", "ran.sh", "z.txt"], "with nothing chosen")
+    # Of one that is chosen with Control and one that is not any more, Open means the first.
+    d.do(f"key {CONTROL} 1")
+    for k in (1, 0, 0):
+        d.press(*cell(k))
+    d.do(f"key {CONTROL} 0")
+    d.key(ENTER)
+    wait(lambda: (d.dir / "ran").exists(), "the one that is chosen")
+
+
+def check_spaces(d):
+    """A name that begins and ends with a space keeps them where nothing is typed."""
+    home = files(d, " a .txt ")
+    d.press(*cell(0))
+    d.key(F2)
+    d.key(ENTER)
+    settle(d)
+    same([p.name for p in home.iterdir()], [" a .txt "], "the name")
+
+
+def check_into_trash(d):
+    """What is cut and pasted into the trash is thrown away, with its note; a copy isn't made there, nor a folder."""
+    home = files(d, "a.txt", "b.txt")
+    trash = trashed(home, "old")
+    d.press(*cell(0))
+    d.key(CONTROL, X)
+    d.press(150, 201)
+    settle(d)
+    d.key(CONTROL, N)
+    d.key(CONTROL, V)
+    wait(lambda: in_trash(trash) == ["a.txt", "old"], "in the trash")
+    settle(d)
+    d.press(*cell(1))
+    d.key(CONTROL, C)
+    d.key(CONTROL, V)
+    settle(d)
+    same(in_trash(trash), ["a.txt", "old"], "after a copy")
+    x, y = cell(0)
+    d.press(x, y, RIGHT)
+    settle(d)
+    d.press(x + 60, y + 18)
+    wait(lambda: names(home) == ["a.txt", "b.txt"], "put back")
+
+
+def check_close(d):
+    """Closed while it copies, it asks; it goes on, or stops at once and leaves no half."""
+    home = files(d, "to/", "large")
+    with open(home / "large", "wb") as f:
+        f.truncate(1 << 40)  # nothing on the disk, and long to read
+    settle(d)
+    d.press(*cell(1))
+    d.key(CONTROL, C)
+    d.press(*cell(0))
+    d.press(*cell(0))
+    wait(lambda: (d.do("move 400 640"), d.key(CONTROL, V), list((home / "to").iterdir()))[-1], "the copy")
+    same([p.name for p in (home / "to").iterdir()], [".copying"], "its name until it is whole")
+    p = d.programs[-1]
+    d.key(COMMAND, W)
+    time.sleep(0.3)
+    assert p.poll() is None, "it didn't ask"
+    d.press(560, 325)  # Go on
+    time.sleep(0.3)
+    assert p.poll() is None and list((home / "to").iterdir()), "it didn't go on"
+    d.key(COMMAND, W)
+    time.sleep(0.3)
+    d.press(622, 325)  # Stop
+    wait(lambda: p.poll() is not None, "its end")
+    same((p.returncode, list((home / "to").iterdir())), (0, []), "what is left")
+
+
+def check_documents(d):
+    """A disk that calls every file a program: a text goes to who opens texts, and only a program starts."""
+    home = files(d, "notes.txt", "photo.xyz", COSMO_DESKTOP_APPLICATIONS=str(d.dir / "apps"))
+    for f in home.iterdir():
+        f.chmod(0o755)
+    (d.dir / "apps" / "view.desktop").write_text(
+        f"[Desktop Entry]\nName=View\nExec=sh -c 'echo \"$1\" > {d.dir}/viewed' view %f\nMimeType=text/plain;\n")
+    settle(d)
+    d.press(*cell(0))
+    d.key(ENTER)
+    wait(lambda: (d.dir / "viewed").exists() and (d.dir / "viewed").read_text(), "the viewer")
+    d.press(*cell(1))
+    d.key(ENTER)
+    settle(d)
+    same((d.dir / "viewed").read_text(), f"{home}/notes.txt\n", "what was opened")
 
 
 def check_search(d):

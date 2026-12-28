@@ -44,5 +44,5 @@ test-display`, check h.
 new name that is taken is refused, a copy takes a free one, and a copy that fails takes away only what it
 made itself. What is asked about is what is deleted, whatever is chosen while the question waits. In the
 trash is what lies there by the real folders on its way: a link in it leads nowhere from which anything
-can be deleted. Check: `folder_tests.cee`; `files_test.py`, `rename`, `copy`, `trash`, `question`. A name is taken by a rename that does not replace, so another program cannot
+can be deleted. Check: `folder_tests.cee`; `files_test.py`, `rename`, `copy`, `trash`, `question`, `which`, `into_trash`, `close`. A name is taken by a rename that does not replace, so another program cannot
 come in between; where a system has none (CosmoOS and Linux have), Files looks first, and then it can.

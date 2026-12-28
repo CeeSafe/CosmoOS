@@ -215,7 +215,7 @@ struct Desktop<region r> {
                 }
             }
             Ask.Layout(i) => {
-                var c = this.choices.now;
+                var c = this.choices.latest();
                 c.layout = truncate<u32>(i);
                 let _ = this.choices.keep(c);
                 this.follow();

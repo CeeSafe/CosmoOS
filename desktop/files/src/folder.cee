@@ -26,6 +26,7 @@ struct Item {
     modified: i64; // seconds since 1970, UTC
     permissions: u32;
     chosen: bool;
+    id: u64; // of its name: the same file's when the folder is read again
 }
 
 @derive(Equal)
@@ -69,7 +70,8 @@ fn sortOf(name: StringView, kind: FileKind, permissions: u32) -> Sort {
         _ => { return Sort.Device; }
     }
     let e = endingOf(name);
-    if (isOneOf(TEXTS[..], e) && (permissions & 0o111) == 0) {
+    // Some disks call every file a program. A text is one only where its ending says that it is run.
+    if (isOneOf(TEXTS[..], e) && ((permissions & 0o111) == 0 || !isOneOf(["sh", "py"][..], e))) {
         return Sort.Text;
     }
     if (isOneOf(PICTURES[..], e)) {
@@ -88,6 +90,13 @@ fn sortOf(name: StringView, kind: FileKind, permissions: u32) -> Sort {
         return Sort.Program;
     }
     return if (isOneOf(PLAIN_NAMES[..], name)) Sort.Text else Sort.Other;
+}
+
+/// Whether the system can start it: it may be run, and is a program or says what runs it.
+fn isProgram(path: StringView, permissions: u32) -> bool {
+    let start = wholeFile(path, 4) ?? { return false; };
+    let b = start.view();
+    return (permissions & 0o111) != 0 && b.length >= 2 && ((b[0] == '#' && b[1] == '!') || (b[0] == 0x7f && b[1..] == "ELF".bytes()));
 }
 
 fn kindText(i: borrow Item) -> StringView => match (i.sort) {
@@ -134,7 +143,7 @@ fn itemAt(path: StringView) -> Item? {
     let name = nameOf(path);
     return Some(Item {
         name: String.from(name), sort: sortOf(name, shown.kind, shown.permissions), link: link, size: shown.size,
-        modified: shown.modified.seconds, permissions: shown.permissions & 0o7777, chosen: false,
+        modified: shown.modified.seconds, permissions: shown.permissions & 0o7777, chosen: false, id: numberOf(name.bytes()),
     });
 }
 
@@ -306,21 +315,27 @@ fn rename(from: StringView, to: StringView) -> Result<void, IoError> {
     return if (exists(to)) Err(IoError.AlreadyExists) else File.rename(from, to);
 }
 
+/// "name 2.txt" for "name.txt" and 2.
+fn numbered(name: StringView, n: u32) -> String {
+    var cut = name.lastIndexOf(".") ?? name.length;
+    if (cut == 0) {
+        cut = name.length;
+    }
+    var s = String.from(name[..cut]);
+    s.append(" ");
+    let _ = s.format($"{n}");
+    s.append(name[cut..]);
+    return s;
+}
+
 /// `name`, or where a folder has that already, "name 2", with the ending where it was.
 fn freeName(place: StringView, name: StringView) -> String {
     if (!exists(joined(place, name).view())) {
         return String.from(name);
     }
-    var cut = name.lastIndexOf(".") ?? name.length;
-    if (cut == 0) {
-        cut = name.length;
-    }
     var n: u32 = 2;
     loop {
-        var s = String.from(name[..cut]);
-        s.append(" ");
-        let _ = s.format($"{n}");
-        s.append(name[cut..]);
+        let s = numbered(name, n);
         if (!exists(joined(place, s.view()).view())) {
             return s;
         }
@@ -328,13 +343,19 @@ fn freeName(place: StringView, name: StringView) -> String {
     }
 }
 
+const CHANGED: u32 = 1;
+const NO_DISK: u32 = 2;
+
 /// How far a copy is, for whoever waits; and whether that one no longer does.
 struct Progress {
     files: AtomicU64;
     bytes: AtomicU64;
     stop: AtomicU32;
+    why: AtomicU32; // more than an error says: CHANGED or NO_DISK
 
-    fn create() -> Progress => Progress { files: AtomicU64.create(0), bytes: AtomicU64.create(0), stop: AtomicU32.create(0) };
+    fn create() -> Progress => Progress {
+        files: AtomicU64.create(0), bytes: AtomicU64.create(0), stop: AtomicU32.create(0), why: AtomicU32.create(0),
+    };
 
     fn tell(borrow this, files: u64, bytes: u64) -> Result<void, IoError> {
         let _ = this.files.fetchAdd(files);
@@ -364,70 +385,134 @@ fn wholePath(path: StringView, from: StringView) -> String {
     return whole;
 }
 
-/// Copies what is at `from` to `to`, where nothing may be. What is half there when it fails goes again, also when the
-/// person has stopped it; but only what this copy made: another program may have come first with the name.
-fn copyNew(from: StringView, to: StringView, p: borrow Progress) -> Result<void, IoError> {
-    var made = false;
-    if (copyTree(from, to, p, DEPTH, mut made) is Err(e)) {
-        if (made) {
-            let nobody = Progress.create();
-            let _ = removeTree(to, borrow nobody, DEPTH);
-        }
-        return Err(e);
+/// What a copy read of a file, by which it is known again before it goes from its old place.
+struct Seen {
+    path: u64;
+    size: u64;
+    seconds: i64;
+    nanoseconds: u32;
+}
+
+fn numberOf(bytes: Slice<u8>) -> u64 {
+    var n: u64 = 0xcbf29ce484222325;
+    for (b in bytes) {
+        n = (n ^ b as u64).wrappingMul(0x100000001b3);
     }
-    return Ok();
+    return n;
+}
+
+fn joinedOs(place: OsStringView, name: OsStringView) -> Result<OsString, IoError> {
+    var path = OsString.create();
+    if (path.append(place) is Err(_) || path.appendByte('/') is Err(_) || path.append(name) is Err(_)) {
+        return Err(IoError.OutOfMemory);
+    }
+    return Ok(path);
+}
+
+/// Copies what is at `from` to `to`, where nothing may be. It is made beside that under a hidden name, and takes its own
+/// when it is whole: whatever stops it, no half of it is there as if it were all. What is there when it fails goes again.
+fn copyNew(from: StringView, to: StringView, p: borrow Progress) -> Result<void, IoError> {
+    var seen = Vector<Seen>.create();
+    return copyWhole(from, to, p, false, mut seen);
+}
+
+fn copyWhole(from: StringView, to: StringView, p: borrow Progress, moving: bool, seen: borrow mut Vector<Seen>) -> Result<void, IoError> {
+    if (exists(to)) {
+        return Err(IoError.AlreadyExists);
+    }
+    let place = aboveOf(to);
+    let half = joined(place, freeName(place, ".copying").view());
+    var made = false;
+    var result = copyTree(half.view(), from, p, DEPTH, moving, mut made, mut seen);
+    if (result is Ok(_)) {
+        result = rename(half.view(), to);
+    }
+    if (result is Err(_) && made) {
+        let nobody = Progress.create();
+        let _ = removeTree(half.view(), borrow nobody, DEPTH);
+    }
+    return result;
 }
 
 /// Copies what is at `from` to `to`, where nothing may be. A link is copied as the link it is. `made` is true once
-/// something is at `to` that was not there before.
-fn copyTree(from: StringView, to: StringView, p: borrow Progress, depth: usize, made: borrow mut bool) -> Result<void, IoError> {
+/// something is at `to` that was not there before. What is moved keeps its owner where the system lets it. What is empty
+/// on the disk of a file that has such places stays empty. Two names of one file become two files.
+fn copyTree(to: OsStringView, from: OsStringView, p: borrow Progress, depth: usize, moving: bool, made: borrow mut bool, seen: borrow mut Vector<Seen>) -> Result<void, IoError> {
     let own = File.linkStatus(from)?;
     p.tell(1, 0)?;
+    var modes = 0o777u32;
     match (own.kind) {
         FileKind.SymbolicLink => {
             File.createSymbolicLink(File.readSymbolicLink(from)?.view(), to)?;
             made = true;
-            return Ok();
         }
         FileKind.Directory => {
             if (depth == 0) {
                 return Err(IoError.InvalidInput);
             }
-            Directory.create(to)?;
+            Directory.createWith(to, 0o700)?; // nobody else's until it has the permissions of the old one
             made = true;
             var inside = false;
             for (entry in Directory.entries(from)?.view()) {
-                let name = entry.name.view().toUtf8() ?? { return Err(IoError.InvalidInput); };
-                if (name != "." && name != "..") {
-                    copyTree(joined(from, name).view(), joined(to, name).view(), p, depth - 1, mut inside)?;
-                }
+                let old = joinedOs(from, entry.name.view())?;
+                let new = joinedOs(to, entry.name.view())?;
+                copyTree(new.view(), old.view(), p, depth - 1, moving, mut inside, mut seen)?;
             }
         }
         FileKind.File => {
             var source = File.openRegular(from)?;
             var target = File.createNew(to)?;
             made = true;
+            let _ = File.setPermissions(to, 0o600);
+            let holes = own.allocated < own.size;
             var chunk = Vector<u8>.create();
             chunk.resize(262144, 0);
+            var at: u64 = 0;
+            var written: u64 = 0;
             loop {
                 let n = source.read(mut chunk.viewMut())?;
                 if (n == 0) {
                     break;
                 }
-                target.write(chunk.view()[0..n])?;
+                let bytes = chunk.view()[0..n];
+                if (!holes || !isEmpty(bytes)) {
+                    target.writeAt(bytes, at)?;
+                    written = at + n as u64;
+                }
+                at += n as u64;
                 p.tell(0, n as u64)?;
+            }
+            if (written < at) {
+                target.writeAt([0u8][..], at - 1)?; // it is as long as the old one
             }
             target.syncData()?;
         }
         _ => { return Err(IoError.InvalidInput); } // a device or a pipe is no thing to copy
     }
-    File.setPermissions(to, own.permissions & 0o777)?;
-    let _ = File.setTimes(to, FileTime.Keep, FileTime.At(own.modified), false);
+    if (moving) {
+        if (File.setOwner(to, Some(own.user), Some(own.group), false) is Ok(_)) {
+            modes = 0o7777;
+        }
+        seen.push(Seen { path: numberOf(from.bytes()), size: own.size, seconds: own.modified.seconds, nanoseconds: own.modified.nanoseconds });
+    }
+    if (!(own.kind is FileKind.SymbolicLink)) {
+        File.setPermissions(to, own.permissions & modes)?;
+        let _ = File.setTimes(to, FileTime.Keep, FileTime.At(own.modified), false);
+    }
     return Ok();
 }
 
+fn isEmpty(bytes: Slice<u8>) -> bool {
+    for (b in bytes) {
+        if (b != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// Removes what is at `path`, and what is in it. A link goes, never what it names.
-fn removeTree(path: StringView, p: borrow Progress, depth: usize) -> Result<void, IoError> {
+fn removeTree(path: OsStringView, p: borrow Progress, depth: usize) -> Result<void, IoError> {
     let own = File.linkStatus(path)?;
     p.tell(1, 0)?;
     if (!(own.kind is FileKind.Directory)) {
@@ -437,12 +522,77 @@ fn removeTree(path: StringView, p: borrow Progress, depth: usize) -> Result<void
         return Err(IoError.InvalidInput);
     }
     for (entry in Directory.entries(path)?.view()) {
-        let name = entry.name.view().toUtf8() ?? { return Err(IoError.InvalidInput); };
-        if (name != "." && name != "..") {
-            removeTree(joined(path, name).view(), p, depth - 1)?;
-        }
+        let inside = joinedOs(path, entry.name.view())?;
+        removeTree(inside.view(), p, depth - 1)?;
     }
     return Directory.remove(path);
+}
+
+/// Removes what was copied from `path`, and of that only what is still as it was read: what another program has made or
+/// changed there meanwhile is in no copy. True when all of it is gone. `seen` is in order of its numbers.
+fn removeSeen(path: OsStringView, seen: Slice<Seen>, p: borrow Progress, depth: usize) -> Result<bool, IoError> {
+    let own = File.linkStatus(path)?;
+    let _ = p.tell(1, 0); // the copy is whole, so this is not stopped halfway
+    if (own.kind is FileKind.Directory) {
+        if (depth == 0) {
+            return Ok(false);
+        }
+        var all = true;
+        for (entry in Directory.entries(path)?.view()) {
+            let inside = joinedOs(path, entry.name.view())?;
+            all = removeSeen(inside.view(), seen, p, depth - 1)? && all;
+        }
+        if (!all) {
+            return Ok(false);
+        }
+        if (Directory.remove(path) is Err(e)) {
+            return if (Directory.entries(path) is Ok(left) && left.length > 0) Ok(false) else Err(e);
+        }
+        return Ok(true);
+    }
+    let n = numberOf(path.bytes());
+    var low: usize = 0;
+    var high = seen.length;
+    while (low < high) {
+        let middle = low + (high - low) / 2;
+        if (seen[middle].path < n) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    if (low == seen.length || seen[low].path != n || seen[low].size != own.size || seen[low].seconds != own.modified.seconds || seen[low].nanoseconds != own.modified.nanoseconds) {
+        return Ok(false);
+    }
+    File.remove(path)?;
+    return Ok(true);
+}
+
+/// Whether the folder `place` is `path` or lies in it, by whatever links it is named.
+fn liesIn(place: StringView, path: StringView) -> bool {
+    if (within(place, path)) {
+        return true;
+    }
+    let Ok(own) = File.linkStatus(path) else { return false; };
+    if (!(own.kind is FileKind.Directory)) {
+        return false;
+    }
+    var at = String.from(place);
+    var device: u64 = 0;
+    var inode: u64 = 0;
+    for (_ in 0..1000) {
+        let Ok(s) = File.status(at.view()) else { return false; };
+        if (s.device == own.device && s.inode == own.inode) {
+            return true;
+        }
+        if (s.device == device && s.inode == inode) {
+            return false; // the root is above itself
+        }
+        device = s.device;
+        inode = s.inode;
+        at.append("/..");
+    }
+    return false;
 }
 
 /// Whether `path` is `place` or lies in it.
@@ -454,7 +604,8 @@ fn moveTree(from: StringView, to: StringView, p: borrow Progress) -> Result<void
     match (rename(from, to)) {
         Ok(_) => { return Ok(); }
         Err(e) => {
-            if (e is IoError.AlreadyExists) {
+            // What a copy would not get either. What is left is another disk, for which systems have more than one answer.
+            if (e is IoError.AlreadyExists || e is IoError.PermissionDenied || e is IoError.NotFound || e is IoError.InvalidInput || e is IoError.StorageFull) {
                 return Err(e);
             }
         }
@@ -462,8 +613,14 @@ fn moveTree(from: StringView, to: StringView, p: borrow Progress) -> Result<void
     if (!mayChange(aboveOf(from))) {
         return Err(IoError.PermissionDenied); // it could not go from there, so nothing is copied
     }
-    copyNew(from, to, p)?;
-    return removeTree(from, p, DEPTH);
+    var seen = Vector<Seen>.create();
+    copyWhole(from, to, p, true, mut seen)?;
+    seen.sortBy((a, b) => if (a.path < b.path) -1 else if (a.path > b.path) 1 else 0);
+    if (!removeSeen(from, seen.view(), p, DEPTH)?) {
+        p.why.store(CHANGED);
+        return Err(IoError.InvalidInput);
+    }
+    return Ok();
 }
 
 /// How deep folders may lie in each other: a deeper one is refused, and nothing else.
@@ -472,7 +629,7 @@ const DEPTH: usize = 200;
 /// The person's trash, as other desktops lay it out: files/, and info/ with where each was.
 fn trashPlace() -> String {
     var path = String.from("");
-    if (Environment.variable("XDG_DATA_HOME") is Some(place)) {
+    if (Environment.variable("XDG_DATA_HOME") is Some(place) && place.startsWith("/")) {
         path.append(place);
     } else {
         path.append(Environment.variable("HOME") ?? "/root");
@@ -499,9 +656,6 @@ fn throwAway(path: StringView, p: borrow Progress) -> Result<void, IoError> {
     if (within(place.view(), path)) {
         return Err(IoError.InvalidInput); // the trash can't go into itself
     }
-    let name = freeName(files.view(), nameOf(path));
-    var note = joined(info.view(), name.view());
-    note.append(".trashinfo");
     var text = String.from("[Trash Info]\nPath=");
     for (b in path.bytes()) {
         let plain = isDigit(b) || (small(b) >= 'a' && small(b) <= 'z') || b == '/' || b == '.' || b == '-' || b == '_' || b == '~';
@@ -522,9 +676,44 @@ fn throwAway(path: StringView, p: borrow Progress) -> Result<void, IoError> {
     let minute = t.minute();
     let second = t.second();
     let _ = text.format($"\nDeletionDate={year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}\n");
-    // The note first: a file in the trash that nobody can say where it was is worse than a note without a file.
-    var file = File.create(note.view())?;
-    file.write(text.bytes())?;
+    if (File.status(aboveOf(path)) is Ok(a) && File.status(files.view()) is Ok(b) && a.device != b.device) {
+        text.append(OTHER_DISK);
+        text.append("\n");
+    }
+    // The note first: a file in the trash that nobody can say where it was is worse than a note without a file. Who makes
+    // the note has the name, also before another program that throws away a file of the same.
+    let short = shortName(nameOf(path));
+    var tries: u32 = 0;
+    var name = String.from("");
+    var note = String.from("");
+    loop {
+        name = freeName(files.view(), short);
+        if (tries > 0) {
+            name = numbered(short, tries + 1);
+            if (exists(joined(files.view(), name.view()).view())) {
+                tries += 1;
+                continue;
+            }
+        }
+        note = joined(info.view(), name.view());
+        note.append(".trashinfo");
+        match (File.createNew(note.view())) {
+            Ok(opened) => {
+                var file = opened;
+                if (file.write(text.bytes()) is Err(e)) {
+                    let _ = File.remove(note.view());
+                    return Err(e);
+                }
+                break;
+            }
+            Err(e) => {
+                if (!(e is IoError.AlreadyExists) || tries > 100000) {
+                    return Err(e);
+                }
+                tries += 1;
+            }
+        }
+    }
     if (moveTree(path, joined(files.view(), name.view()).view(), p) is Err(e)) {
         if (!exists(joined(files.view(), name.view()).view())) {
             let _ = File.remove(note.view()); // else some of it could not go from its place, and its copy is whole
@@ -532,6 +721,34 @@ fn throwAway(path: StringView, p: borrow Progress) -> Result<void, IoError> {
         return Err(e);
     }
     return Ok();
+}
+
+/// A line of ours in the note of a file that was not on the trash's disk.
+const OTHER_DISK: StringView = "X-Cosmo-OtherDisk=true";
+
+/// A name with room for a number and for the ending of its note: 255 bytes is the most that a disk takes.
+fn shortName(name: StringView) -> StringView {
+    if (name.length <= 230) {
+        return name;
+    }
+    var end: usize = 230;
+    while (StringView.fromUtf8(name.bytes()[0..end]) == null) {
+        end -= 1;
+    }
+    return name[..end];
+}
+
+/// Whether a file of the trash was on another disk than the trash.
+fn fromOtherDisk(name: StringView) -> bool {
+    var note = joined(joined(trashPlace().view(), "info").view(), name);
+    note.append(".trashinfo");
+    let bytes = wholeFile(note.view(), 65536) ?? { return false; };
+    for (line in (StringView.fromUtf8(bytes.view()) ?? "").split("\n")) {
+        if (line == OTHER_DISK) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Where a file of the trash was, from its note.
@@ -601,6 +818,17 @@ fn putBack(path: StringView, p: borrow Progress) -> Result<void, IoError> {
     let rest = path[files.length + 1 + name.length..]; // "" for what was thrown away itself, or "/…" in it
     was.append(rest);
     let place = aboveOf(was.view());
+    if (fromOtherDisk(name)) {
+        // Where that disk was there is now a folder of this one, in which nobody would look, and which the disk hides.
+        var there = String.from(place);
+        while (there.view() != "/" && !exists(there.view())) {
+            there = String.from(aboveOf(there.view()));
+        }
+        if (File.status(there.view()) is Ok(a) && File.status(files.view()) is Ok(b) && a.device == b.device) {
+            p.why.store(NO_DISK);
+            return Err(IoError.NotFound);
+        }
+    }
     makeFolders(place);
     moveTree(path, joined(place, freeName(place, nameOf(was.view())).view()).view(), p)?;
     if (rest.length == 0) {

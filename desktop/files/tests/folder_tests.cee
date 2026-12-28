@@ -199,3 +199,145 @@ fn programsSayWhatTheyOpen() -> Result<void, TestFailure> {
     Check.equalText("image/jpeg", mimeOf("A.JPG"))?;
     return Ok();
 }
+
+@test
+fn aMoveLeavesWhatChanged() -> Result<void, IoError> {
+    // As between two disks: a copy, and then what was copied goes, but nothing else.
+    let d = Directory.temporary()?;
+    let tree = joined(d.view(), "tree");
+    Directory.create(tree.view())?;
+    Directory.create(joined(tree.view(), "in").view())?;
+    let one = make(tree.view(), "one", "one")?;
+    let log = make(joined(tree.view(), "in").view(), "log", "one line")?;
+    let p = Progress.create();
+    var seen = Vector<Seen>.create();
+    let to = joined(d.view(), "to");
+    copyWhole(tree.view(), to.view(), borrow p, true, mut seen)?;
+    var more = File.openAppend(log.view())?;
+    more.write(", and one more".bytes())?;
+    let new = make(joined(tree.view(), "in").view(), "new", "new")?;
+    seen.sortBy((a, b) => if (a.path < b.path) -1 else if (a.path > b.path) 1 else 0);
+    assert(!removeSeen(tree.view(), seen.view(), borrow p, DEPTH)?);
+    assert(!exists(one.view()) && textOf(log.view()).view() == "one line, and one more" && textOf(new.view()).view() == "new");
+    // Where nothing changed all of it goes.
+    seen.clear();
+    copyWhole(tree.view(), joined(d.view(), "again").view(), borrow p, true, mut seen)?;
+    seen.sortBy((a, b) => if (a.path < b.path) -1 else if (a.path > b.path) 1 else 0);
+    assert(removeSeen(tree.view(), seen.view(), borrow p, DEPTH)? && !exists(tree.view()));
+    return removeTree(d.view(), borrow p, DEPTH);
+}
+
+@test
+fn copiesKeepHolesAndOddNames() -> Result<void, IoError> {
+    let d = Directory.temporary()?;
+    let p = Progress.create();
+    let tree = joined(d.view(), "tree");
+    Directory.create(tree.view())?;
+    // Names are bytes: one that is no text is copied and removed as any.
+    let odd = joinedOs(tree.view(), OsString.copyOf([0x62u8, 0xff, 0x63][..])!.view())?;
+    var f = File.createNew(odd.view())?;
+    f.write("odd".bytes())?;
+    var empty = File.createNew(joined(tree.view(), "empty").view())?;
+    empty.writeAt("end".bytes(), 40000000)?;
+    empty.setLength(50000000)?;
+    let to = joined(d.view(), "to");
+    copyNew(tree.view(), to.view(), borrow p)?;
+    let copied = File.status(joined(to.view(), "empty").view())?;
+    assert(copied.size == 50000000);
+    if (File.status(joined(tree.view(), "empty").view())?.allocated < 1000000) {
+        assert(copied.allocated < 1000000);
+    }
+    var c = File.open(joined(to.view(), "empty").view())?;
+    var bytes = [1u8; 5];
+    assert(c.readAt(mut bytes[..], 39999999)? == 5 && bytes[..] == [0u8, 'e', 'n', 'd', 0][..]);
+    assert(Directory.entries(to.view())?.length == 2);
+    removeTree(tree.view(), borrow p, DEPTH)?;
+    assert(!exists(tree.view()));
+    return removeTree(d.view(), borrow p, DEPTH);
+}
+
+@test
+fn aCopyIsNotThereUntilItIsWhole() -> Result<void, IoError> {
+    let d = Directory.temporary()?;
+    let from = make(d.view(), "from", "from")?;
+    let to = joined(d.view(), "to");
+    var made = false;
+    var seen = Vector<Seen>.create();
+    let p = Progress.create();
+    // A copy that was ended by force, as when the power goes, has left its half under a hidden name, and the next goes on
+    // beside it.
+    copyTree(joined(d.view(), ".copying").view(), from.view(), borrow p, DEPTH, false, mut made, mut seen)?;
+    assert(!exists(to.view()));
+    copyNew(from.view(), to.view(), borrow p)?;
+    assert(textOf(to.view()).view() == "from" && exists(joined(d.view(), ".copying").view()) && !exists(joined(d.view(), ".copying 2").view()));
+    return removeTree(d.view(), borrow p, DEPTH);
+}
+
+@test
+fn aFolderDoesNotGoIntoItself() -> Result<void, IoError> {
+    let d = Directory.temporary()?;
+    let a = joined(d.view(), "a");
+    Directory.create(a.view())?;
+    Directory.create(joined(a.view(), "sub").view())?;
+    let link = joined(d.view(), "link");
+    File.createSymbolicLink(joined(a.view(), "sub").view(), link.view())?;
+    assert(liesIn(link.view(), a.view()) && liesIn(a.view(), a.view()) && !liesIn(d.view(), a.view()));
+    let p = Progress.create();
+    assert(one(Work.Copy, a.view(), link.view(), borrow p) is Err(IoError.InvalidInput));
+    assert(one(Work.Move, a.view(), link.view(), borrow p) is Err(IoError.InvalidInput));
+    assert(Directory.entries(link.view())?.length == 0);
+    return removeTree(d.view(), borrow p, DEPTH);
+}
+
+@test
+fn theTrashTakesAnyName() -> Result<void, IoError> {
+    let d = Directory.temporary()?;
+    let _ = Environment.setVariable("XDG_DATA_HOME", joined(d.view(), "data").view())?;
+    let p = Progress.create();
+    var long = String.from("");
+    for (_ in 0..127) {
+        long.append("ж");
+    }
+    let path = make(d.view(), long.view(), "long")?;
+    throwAway(path.view(), borrow p)?;
+    assert(!exists(path.view()) && allTrashed().length == 1);
+    putBack(allTrashed()[0].view(), borrow p)?;
+    assert(textOf(path.view()).view() == "long");
+    // Another program's note without a file keeps its name.
+    let info = joined(trashPlace().view(), "info");
+    let _ = make(info.view(), "b.txt.trashinfo", "[Trash Info]\nPath=/theirs\n")?;
+    let b = make(d.view(), "b.txt", "b")?;
+    throwAway(b.view(), borrow p)?;
+    assert(cameFrom("b.txt")!.view() == "/theirs" && cameFrom("b 2.txt")!.view() == b.view());
+    // From another disk that is no longer there: the folder where it was is on this one.
+    let gone = joined(d.view(), "mnt");
+    Directory.create(gone.view())?;
+    let files = joined(trashPlace().view(), "files");
+    let lost = make(files.view(), "lost", "lost")?;
+    var text = String.from("[Trash Info]\nPath=");
+    text.append(gone.view());
+    text.append("/deep/lost\nX-Cosmo-OtherDisk=true\n");
+    let _ = make(info.view(), "lost.trashinfo", text.view())?;
+    assert(putBack(lost.view(), borrow p) is Err(IoError.NotFound) && p.why.load() == NO_DISK);
+    assert(exists(lost.view()) && Directory.entries(gone.view())?.length == 0);
+    return removeTree(d.view(), borrow p, DEPTH);
+}
+
+@test
+fn namesAreNeverReadAsCommands() -> Result<void, TestFailure> {
+    let runs: [StringView; 10] = [
+        "sh -c \"feh %f\"", "view \"%f\"", "view '%f'", "view `cat %f`", "sh -c view\\ %f", "view --file=%f", "say \"a b\" %f",
+        "view \\\"%f", "sh -c 'a'%f", "é\\é %f",
+    ];
+    let want: [StringView; 10] = [
+        "null", "null", "null", "null", "null", "exec view --file=\"$1\"", "exec say \"a b\" \"$1\"", "null", "null", "exec é\\é \"$1\"",
+    ];
+    for (i in 0..runs.length) {
+        var entry = String.from("[Desktop Entry]\nMimeType=text/plain\nExec=");
+        entry.append(runs[i]);
+        Check.equalText(want[i], (openerIn(entry.view(), "text/plain") ?? String.from("null")).view())?;
+    }
+    let inTerminal = openerIn("[Desktop Entry]\nMimeType=text/plain\nExec=vim %F\nTerminal=true\n", "text/plain") ?? String.from("null");
+    Check.equalText("exec cosmo-terminal --run vim \"$1\"", inTerminal.view())?;
+    return Ok();
+}
