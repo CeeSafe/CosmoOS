@@ -22,18 +22,20 @@ $(OUT)/gen/%.flags: FORCE
 # for the generation, since any of them may include a generated header.
 define compile_rules
 $(call compile_from,$(filter-out $(CEE_GEN_OBJS),$(1)),$(2),$(ROOT))
-$(call compile_from,$(filter $(CEE_GEN_OBJS),$(1)),$(2),$(CEE_GEN))
+$(call compile_from,$(filter $(CEE_GEN_OBJS),$(1)),$(2),$(CEE_GEN),$(if $(filter KERNEL_CFLAGS MODULE_CFLAGS,$(2)),$(CEE_STACK_CHECK)))
 endef
 
-# $(1) = objects, $(2) = the CFLAGS variable's name, $(3) = the directory their sources are under
+# $(1) = objects, $(2) = the CFLAGS variable's name, $(3) = the directory their sources are under, $(4) = the name of a
+# variable with a command to run on each source first, or nothing
 define compile_from
-$(if $(strip $(1)),$(call compile_from_rules,$(1),$(2),$(3)))
+$(if $(strip $(1)),$(call compile_from_rules,$(1),$(2),$(3),$(4)))
 endef
 
 define compile_from_rules
 $(1): $(OUT)/%.o: $(3)/%.c $(OUT)/gen/$(2).flags | $(CEE_STAMP)
 	$$(call log,CC,$$<)
 	$$(Q)mkdir -p $$(dir $$@)
+	$(if $(4),$$(Q)$$($(4)) $$($(2)) $$(EXTRA_CFLAGS))
 	$$(Q)$$(CC) $$($(2)) $$(EXTRA_CFLAGS) -MMD -MP -c $$< -o $$@
 
 $(patsubst %.o,%.analyzed,$(1)): $(OUT)/%.analyzed: $(3)/%.c analyze-force | $(CEE_STAMP)

@@ -26,7 +26,7 @@ make cee-check
 `scripts/cee-gen.py` compiles every CeeSafe source with the pinned ceesafec
 into `out/cee` and checks the sources the kernel must refuse
 (`tests/ceesafe/negative/*.cee`: exactly the errors their `// error[N…]`
-lines name). CI's "CeeSafe sources" job runs it; locally it needs the pinned
+lines name), and that the stack check refuses `tests/ceesafe/stack/unbounded.cee` and accepts `stated.cee`. CI's "CeeSafe sources" job runs it; locally it needs the pinned
 ceesafec, as every build does (`docs/build/design.md`, "CeeSafe sources"). That
 the generated C is what a source tarball carries, and builds the same
 bytes with no ceesafec, is `make reproducible`'s (below).

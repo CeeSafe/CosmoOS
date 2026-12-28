@@ -1,0 +1,19 @@
+// The stack check (scripts/cee-gen.py --stack) must accept this: the recursion's depth is stated, and its stack is small.
+
+/// The bytes below a table of `level`, eight entries to a table. `level` counts down, from 4 at most.
+///
+/// Recursion depth: a level each, from 4 down to 0.
+@recursionDepth(5)
+fn below(level: u32) -> u64 {
+    if (level == 0 || level > 4) {
+        return 1;
+    }
+    var sum: u64 = 0;
+    for (i in 0..8) {
+        sum = sum.wrappingAdd(below(level - 1));
+    }
+    return sum;
+}
+
+@export("stack_stated")
+fn stated(level: u32) -> u64 => below(level);
