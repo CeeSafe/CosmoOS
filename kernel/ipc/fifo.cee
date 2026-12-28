@@ -183,7 +183,9 @@ unsafe fn dropOpen(fifo: *mut fifo, ring: *mut pipe, side: u32) {
     let s = spin_lock_irqsave(lockOf(fifo));
     dropLocked(fifo, ring, side);
     spin_unlock_irqrestore(lockOf(fifo), s);
-    pipe_test_hold();
+    if (cfg("CONFIG_DEBUG")) {
+        pipe_test_hold();
+    }
     if ((side & FIFO_RD) != 0) {
         waitqueue_wake_all(borrow mut Ptr.toBorrowMut(ring).wr_wq as *mut waitqueue); // writers learn -EPIPE
     }

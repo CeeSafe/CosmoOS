@@ -26,7 +26,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 # The commits that --old takes back, the newest first.
-SUBJECTS = ("pipe: a release that is still waking the other side keeps the ring",)
+SUBJECTS = ("pipe: the hold of a release is in debug builds alone",
+            "pipe: a release that is still waking the other side keeps the ring",)
 
 
 def main() -> int:

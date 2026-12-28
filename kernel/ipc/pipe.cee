@@ -67,8 +67,6 @@ extern "C" {
     fn memset(dst: *mut void, c: i32, n: usize) -> *mut void;
     fn thread_current() -> *mut thread;
     fn thread_sleep_ms(ms: u64);
-    @constant
-    fn COSMO_CONFIG_DEBUG() -> bool;
     @cvalue("KOBJECT_TYPE_IO")
     const KOBJECT_TYPE_IO: u32 = 1;
     // The headers' constants, each checked against its C value (pipe_floor.c's _Static_assert until roadmap 1.3 R2).
@@ -216,32 +214,29 @@ unsafe fn ringPut(p: *mut pipe) -> bool {
     return true;
 }
 
-// --- a release held between its counts and its wakes, for the self-tests of the two clients -------------------------
+// --- a release held between its counts and its wakes, for the self-test: debug builds alone -------------------------
 
 const HOLD_IDLE: u32 = 0;
 const HOLD_ARMED: u32 = 1; // HOLD_THREAD's next release stops
 const HOLD_HELD: u32 = 2;  // it has: its count is off the ring, and it has woken nobody
 const HOLD_GO: u32 = 3;    // it may go on
 
-static DEBUG: bool = COSMO_CONFIG_DEBUG();
 static HOLD: AtomicU32 = AtomicU32.constant(HOLD_IDLE);
 static HOLD_THREAD: AtomicUSize = AtomicUSize.constant(0);
 
 /// The calling thread's next release of a pipe's end, or of a FIFO's open, stops between its counts and its wakes until
-/// pipe_test_hold_go; false in a build that is not for debugging, where nothing stops.
+/// pipe_test_hold_go.
 /// Safety: one test at a time.
+@cfg("CONFIG_DEBUG")
 @export("pipe_test_hold_arm")
-unsafe fn testHoldArm() -> bool {
-    if (!DEBUG) {
-        return false;
-    }
+unsafe fn testHoldArm() {
     HOLD_THREAD.storeWith(thread_current() as usize, StoreOrdering.Relaxed);
     HOLD.storeWith(HOLD_ARMED, StoreOrdering.Release);
-    return true;
 }
 
 /// Until a release is held, `ms` at most.
 /// Safety: the caller may sleep.
+@cfg("CONFIG_DEBUG")
 @export("pipe_test_hold_wait")
 unsafe fn testHoldWait(ms: u32) -> bool {
     var left = ms;
@@ -256,14 +251,16 @@ unsafe fn testHoldWait(ms: u32) -> bool {
 }
 
 /// Lets the held release go on.
+@cfg("CONFIG_DEBUG")
 @export("pipe_test_hold_go")
 fn testHoldGo() => HOLD.storeWith(HOLD_GO, StoreOrdering.Release);
 
 /// Where the two clients' releases stop when a test asked for it: no lock held, and never for longer than ten seconds.
 /// Safety: a release's thread, which may sleep.
+@cfg("CONFIG_DEBUG")
 @export("pipe_test_hold")
 unsafe fn testHold() {
-    if (!DEBUG || HOLD.loadWith(LoadOrdering.Acquire) != HOLD_ARMED ||
+    if (HOLD.loadWith(LoadOrdering.Acquire) != HOLD_ARMED ||
         HOLD_THREAD.loadWith(LoadOrdering.Relaxed) != thread_current() as usize) {
         return;
     }
@@ -454,7 +451,9 @@ unsafe fn endRelease(obj: *mut kobject, reader: bool) {
         ring.writers -= 1;
     }
     spin_unlock_irqrestore(lockOf(p), s);
-    testHold();
+    if (cfg("CONFIG_DEBUG")) {
+        testHold();
+    }
     waitqueue_wake_all(if (reader) writeQueue(p) else readQueue(p)); // writers learn -EPIPE; readers EOF
     if (ringPut(p)) {
         kfree(pair as *mut void);

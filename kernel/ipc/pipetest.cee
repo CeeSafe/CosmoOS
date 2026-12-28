@@ -17,8 +17,6 @@
     "uapi/cosmo/syscall.h",
 )
 extern "C" {
-    @constant
-    fn COSMO_CONFIG_DEBUG() -> bool;
     struct thread;
     struct cosmo_stat {
         @cname("type")
@@ -40,7 +38,7 @@ extern "C" {
     fn pipe_get_stats(out: *mut pipe_stats);
     fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
     fn thread_join(t: *mut thread) -> i32;
-    fn pipe_test_hold_arm() -> bool;
+    fn pipe_test_hold_arm();
     fn pipe_test_hold_wait(ms: u32) -> bool;
     fn pipe_test_hold_go();
     struct vnode;
@@ -61,7 +59,6 @@ extern "C" {
     const WRITER: u32 = 0x0801;
 }
 
-static DEBUG: bool = COSMO_CONFIG_DEBUG();
 const EIO: i64 = 5;
 const EPIPE: i64 = 32;
 const COSMO_DT_FIFO: u32 = 4;
@@ -156,18 +153,16 @@ unsafe fn recordWriter(arg: *mut void) {
     kobject_put(w.wr);
 }
 
-/// An end put by a thread that stops between the end's count and its wake (pipe.h's pipe_test_hold_arm), where the
-/// build has that.
+/// An end put by a thread that stops between the end's count and its wake (pipe.cee's pipe_test_hold_arm).
 struct Closer {
     end: *mut kobject;
-    armed: bool;
 }
 
 /// Safety: `arg` is a Closer the test joins before reading; the reference to `end` is this thread's.
 @callback
 unsafe fn closer(arg: *mut void) {
-    let c = Ptr.toBorrowMut(arg as *mut Closer);
-    c.armed = pipe_test_hold_arm();
+    let c = Ptr.toBorrow(arg as *Closer);
+    pipe_test_hold_arm();
     kobject_put(c.end);
 }
 
@@ -188,7 +183,7 @@ unsafe fn overlap(reader: bool) -> bool {
     if (pipe_create(borrow mut rd as *mut *mut kobject, borrow mut wr as *mut *mut kobject) != 0) {
         return false;
     }
-    var c = Closer { end: if (reader) rd else wr, armed: false };
+    var c = Closer { end: if (reader) rd else wr };
     let t = thread_create(closer, borrow mut c as *mut Closer as *mut void, "pipe-closer\0".ptr as *CChar, 32);
     if (t.isNull()) {
         return false;
@@ -225,7 +220,7 @@ unsafe fn fifoOverlap() -> bool {
         vfs_open(none, path, WRITER, 0, borrow mut wf as *mut *mut file) != 0) {
         return false;
     }
-    var c = Closer { end: borrow mut Ptr.toBorrowMut(wf).obj as *mut kobject, armed: false };
+    var c = Closer { end: borrow mut Ptr.toBorrowMut(wf).obj as *mut kobject };
     let t = thread_create(closer, borrow mut c as *mut Closer as *mut void, "fifo-closer\0".ptr as *CChar, 32);
     if (t.isNull()) {
         return false;
@@ -379,14 +374,16 @@ unsafe fn selftestIpcPipe(reason: *mut *CChar) -> bool {
     }
 
     // Both ends closed at the same moment.
-    if (DEBUG && !overlap(false)) {
-        return failed(reason, "pipe: the ring stays until the writer's release has woken its reader\0");
-    }
-    if (DEBUG && !overlap(true)) {
-        return failed(reason, "pipe: the ring stays until the reader's release has woken its writer\0");
-    }
-    if (DEBUG && !fifoOverlap()) {
-        return failed(reason, "pipe: the ring stays until a FIFO's writer has woken its reader\0");
+    if (cfg("CONFIG_DEBUG")) {
+        if (!overlap(false)) {
+            return failed(reason, "pipe: the ring stays until the writer's release has woken its reader\0");
+        }
+        if (!overlap(true)) {
+            return failed(reason, "pipe: the ring stays until the reader's release has woken its writer\0");
+        }
+        if (!fifoOverlap()) {
+            return failed(reason, "pipe: the ring stays until a FIFO's writer has woken its reader\0");
+        }
     }
     var out: [u8; 96] = [0; 96];
     var line = TextWriter.create(mut out[..]);
