@@ -34,6 +34,7 @@ extern "C" {
     fn arch_hv_vcpu_inject_exception(v: *mut arch_hv_vcpu, vector: u8, hasError: bool, error: u32);
     fn arch_hv_vcpu_advance_rip(v: *mut arch_hv_vcpu, bytes: u32);
     fn arch_hv_host_tsc() -> u64;
+    fn arch_hv_host_xstate() -> u64;
     fn arch_hv_host_cpuid(leaf: u32, sub: u32, eax: *mut u32, ebx: *mut u32, ecx: *mut u32, edx: *mut u32);
     fn arch_clock_hz() -> u64;
     fn vm_mem_write(vm: *mut vm, gpa: u64, buf: *void, len: usize) -> i32;
@@ -51,6 +52,19 @@ const HV_GPR_RCX: u32 = 1;
 const HV_GPR_RDX: u32 = 2;
 const MSR_EFER: u32 = 0xC0000080;
 const MSR_TSC: u32 = 0x10;
+// The backend's (arch_hv_vcpu_msr), whose values msrValid checks.
+const MSR_LSTAR: u32 = 0xC0000082;
+const MSR_CSTAR: u32 = 0xC0000083;
+const MSR_SFMASK: u32 = 0xC0000084;
+const MSR_FS_BASE: u32 = 0xC0000100;
+const MSR_GS_BASE: u32 = 0xC0000101;
+const MSR_KERNEL_GS_BASE: u32 = 0xC0000102;
+const MSR_TSC_AUX: u32 = 0xC0000103;
+const MSR_SYSENTER_ESP: u32 = 0x175;
+const MSR_SYSENTER_EIP: u32 = 0x176;
+const MSR_PAT: u32 = 0x277;
+/// XCR0's AVX-512 parts: the opmasks, the upper halves of ZMM0-15, ZMM16-31.
+const XCR0_AVX512: u64 = 0xE0;
 const MSR_APIC_BASE: u32 = 0x1B;
 const MSR_MISC_ENABLE: u32 = 0x1A0;
 const MSR_MTRRCAP: u32 = 0xFE;
@@ -241,6 +255,54 @@ fn mtrrValid(slot: usize, value: u64) -> bool {
     return (value & 0x7FF) == 0; // PhysMask: V (11), then the mask from bit 12
 }
 
+/// Whether an address-holding MSR may be given `value`: canonical at 48 bits, or at the CPU's own width (57 with LA57).
+/// Safety: none.
+unsafe fn canonical(value: u64) -> bool {
+    let top = value >> 47;
+    if (top == 0 || top == 0x1FFFF) {
+        return true;
+    }
+    var r = [0u32; 4];
+    arch_hv_host_cpuid(0x80000008, 0, borrow mut r[0] as *mut u32, borrow mut r[1] as *mut u32,
+        borrow mut r[2] as *mut u32, borrow mut r[3] as *mut u32);
+    let high = value >> 56;
+    return ((r[0] >> 8) & 0xFF) >= 57 && (high == 0 || high == 0xFF);
+}
+
+/// Whether the CPU takes `value` for a backend's MSR `index`. The VMX backend writes the guest's SYSCALL MSRs, its
+/// KERNEL_GS_BASE and TSC_AUX into the CPU before each entry, in the kernel, with no fixup: one the CPU refuses would
+/// stop the host (VIRT-16).
+/// Safety: none.
+@export("hv_msr_valid")
+unsafe fn msrValid(index: u32, value: u64) -> bool {
+    if (index == MSR_LSTAR || index == MSR_CSTAR || index == MSR_KERNEL_GS_BASE || index == MSR_FS_BASE ||
+        index == MSR_GS_BASE || index == MSR_SYSENTER_ESP || index == MSR_SYSENTER_EIP) {
+        return canonical(value);
+    }
+    if (index == MSR_SFMASK || index == MSR_TSC_AUX) {
+        return (value >> 32) == 0;
+    }
+    if (index == MSR_PAT) {
+        for (i in 0..8u64) {
+            let t = (value >> (8 * i)) & 0xFF;
+            if (!mtrrType(t) && t != 7) { // the MTRRs' types, and UC-
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Whether the CPU takes `value` for XCR0, which both backends install around an entry: x87 set, nothing the host has
+/// not enabled, AVX only with SSE, AVX-512's three parts together and only with AVX (SDM 13.3).
+/// Safety: none.
+@export("hv_xcr0_valid")
+unsafe fn xcr0Valid(value: u64) -> bool {
+    let zmm = value & XCR0_AVX512;
+    return (value & 1) != 0 && (value & ~arch_hv_host_xstate()) == 0 && ((value & 4) == 0 || (value & 2) != 0) &&
+        (zmm == 0 || (zmm == XCR0_AVX512 && (value & 4) != 0));
+}
+
 /// One RDMSR or WRMSR: 0 and the instruction passed, or -ENOENT and #GP injected.
 /// Safety: `v` is the running vCPU, under its run lock.
 @export("vcpu_emulate_msr")
@@ -322,7 +384,8 @@ unsafe fn emulateMsr(v: *mut vcpu, index: u32, write: bool) -> i32 {
             value = 0;
         }
     } else {
-        rc = arch_hv_vcpu_msr(arch, index, write, borrow mut value as *mut u64);
+        rc = if (write && !msrValid(index, value)) -EINVAL
+            else arch_hv_vcpu_msr(arch, index, write, borrow mut value as *mut u64);
     }
     if (rc != 0) {
         gp(p);
