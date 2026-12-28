@@ -210,7 +210,7 @@ struct Shell<region r> {
         this.sheet.redraw();
     }
 
-    /// Draws a title bar into `into`.
+    /// Draws a title bar into `into`, no wider than the screen: a window may say that it is, and has no more of a bar.
     fn bar(borrow mut this, title: StringView, width: i32, front: bool, lit: bool, into: borrow mut Vector<u32>) {
         let t = Theme.of(this.state.dark, this.state.accent);
         let w = width.min(this.width);
@@ -219,8 +219,8 @@ struct Shell<region r> {
         let _ = this.strip.resize(w, BAR);
         let _ = this.strip.frame(mut this.still, 0x00000000, mut parts, 0, (ui) => titleBar(mut ui, t, title, round<f32>(w), front, lit));
         into.clear();
-        into.resize(truncate<usize>(width) * truncate<usize>(BAR), 0xffe0e0e0);
-        this.strip.copy(Part { x: 0, y: 0, w: w, h: BAR }, mut into.viewMut(), truncate<usize>(width));
+        into.resize(truncate<usize>(w) * truncate<usize>(BAR), 0);
+        this.strip.copy(Part { x: 0, y: 0, w: w, h: BAR }, mut into.viewMut(), truncate<usize>(w));
     }
 
     /// The place in `arrows` of the picture for a shape, as wp_cursor_shape_device_v1 numbers them, drawn the first time.

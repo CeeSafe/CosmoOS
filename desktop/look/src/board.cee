@@ -373,14 +373,18 @@ public struct Board<region r> {
     }
 
     /// Character `c` in the monospaced font at `size`, bold or not, in a cell of `width` by `height` whose text stands
-    /// `baseline` below its top: how much of each dot it covers, of 255. False when no font has it.
+    /// `baseline` below its top: how much of each dot it covers, of 255. `mark` is an accent on it, or 0: they are drawn
+    /// together, since only the font knows where one goes on the other. False when no font has them.
     public fn letter(
-        borrow mut this, c: u32, bold: bool, size: f32, width: usize, height: usize, baseline: f32, out: SliceMut<u8>,
+        borrow mut this, c: u32, mark: u32, bold: bool, size: f32, width: usize, height: usize, baseline: f32, out: SliceMut<u8>,
     ) -> bool {
-        var bytes = [0u8; 4];
-        let n = utf8Of(c, mut bytes[..]);
+        var bytes = [0u8; 8];
+        var n = utf8Of(c, mut bytes[..]);
+        if (mark != 0) {
+            n += utf8Of(mark, mut bytes[n..]);
+        }
         for (font in [if (bold) FONT_MONO_BOLD else FONT_MONO, FONT_18]) {
-            if (!this.raster.covers(font, c)) {
+            if (!this.raster.covers(font, c) || (mark != 0 && !this.raster.covers(font, mark))) {
                 continue;
             }
             var glyphs = [ShapedGlyph { font: 0, glyph: 0, x: 0.0, y: 0.0, cluster: 0, advance: 0.0 }; 4];
@@ -389,8 +393,20 @@ public struct Board<region r> {
                 continue;
             }
             // A letter of another font stands in the middle of its cell.
-            let x = if (font == FONT_18) ((round<f32>(width) - run.width) / 2.0).max(0.0) else glyphs[0].x;
-            return this.raster.rasterizeGlyph(glyphs[0].font, glyphs[0].glyph, size, x, baseline, width, height, mut out);
+            let x = if (font == FONT_18) ((round<f32>(width) - run.width) / 2.0).max(0.0) else 0.0;
+            var drawn = false;
+            var one = Vector<u8>.create();
+            for (g in glyphs[0..run.count.min(glyphs.length)]) {
+                one.clear();
+                one.resize(width * height, 0);
+                if (this.raster.rasterizeGlyph(g.font, g.glyph, size, x + g.x, baseline + g.y, width, height, mut one.viewMut())) {
+                    drawn = true;
+                    for (i in 0..width * height) {
+                        out[i] = out[i].max(one[i]);
+                    }
+                }
+            }
+            return drawn;
         }
         return false;
     }

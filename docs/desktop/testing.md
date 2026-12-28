@@ -9,7 +9,7 @@ pictures (`desktop/session/src/screen.cee`). `tests/desktop/all.py` runs all of 
 | Test | What it drives |
 |---|---|
 | `ceesafec test` in `keyboard` and `files` | the keyboard's tables, to XKB's text and back; folders, copies and the trash |
-| `desktop_test.py` | the desktop, with `wl.py`, a Wayland client in Python that shares no code with it |
+| `desktop_test.py` | the desktop, what a program may and may not do to it, with `wl.py`, a Wayland client in Python that shares no code with it |
 | `terminal_test.py` | the Terminal: the screen that a program's bytes leave, the bytes that keys send |
 | `files_test.py` | Files in a home of its own; `COSMO_DESKTOP_MOUNTS` keeps this computer's disks out of its window |
 | `settings_test.py` | Settings: what is kept in the file, and that the desktop follows it |

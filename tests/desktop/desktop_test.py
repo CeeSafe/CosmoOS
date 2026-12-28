@@ -9,6 +9,7 @@ picture. Each check has a desktop of its own.
 """
 import os
 import random
+import resource
 import socket
 import struct
 import subprocess
@@ -238,6 +239,17 @@ def check_move(d):
     d.do(f"button {LEFT} 0")
     x, y, right, _ = find(d.shot(), GREEN)
     assert x < 520 < right and y == 200 + 18, (x, y, right)
+    # Held by its title bar it is made to fill the screen, by a key: the hand has nothing any more.
+    w.top.set_maximized()
+    same(w.follow()[0], 1000, "zoomed by itself")
+    time.sleep(0.4)  # so that the press is not the second of two
+    d.do(f"move 500 {MENU + 20}", f"button {LEFT} 1")
+    d.key(125, 33)
+    d.move(520, 300)
+    same(w.follow()[:2], (1000, 700), "the whole screen")
+    d.do(f"button {LEFT} 0")
+    d.move(530, 310)
+    same(find(d.shot(), GREEN), (0, 0, 999, 699), "it stays there")
 
 
 def check_resize(d):
@@ -261,6 +273,12 @@ def check_resize(d):
     d.do(f"move {x + 400} {y + 60}")
     same(w.follow()[0], 200, "its least width")
     d.do(f"button {LEFT} 0")
+    # A size that it takes by itself is its size from then on.
+    w.follow()
+    w.paint(500, 300)
+    w.follow()
+    Window(d.client(), 100, 50, RED)
+    same(w.follow()[:2], (500, 300), "what it is told when another comes in front")
 
 
 def check_focus(d):
@@ -296,6 +314,13 @@ def check_focus(d):
     keymap = a.take(ka, "keymap")[0]
     text = os.pread(keymap[1], keymap[2], 0)
     assert text.startswith(b"xkb_keymap") and text.endswith(b"\0"), text[:40]
+    # A window that the desktop's own keys bring hears nothing of the one that did it, down or up.
+    a.sync(), b.sync()
+    a.take(ka), b.take(kb)
+    d.key(125, 15)
+    a.sync()
+    same([struct.unpack(f"{len(m[2]) // 4}I", m[2]) for m in a.take(ka, "enter")], [(125,)], "the keys down after Super Tab")
+    same([k[2:] for k in a.take(ka, "key")], [[125, 0]], "and those that go up")
 
 
 def check_pointer(d):
@@ -426,6 +451,240 @@ def check_popup(d):
     same(at[1] + y + 80, 700, "slid up")
 
 
+def check_popups(d):
+    """Menus on menus, moved as far as numbers go, and in a ring: the desktop places what it can and stays."""
+    c = d.client()
+    w = Window(c, 300, 200, GREEN)
+    x, y, _, _ = find(d.shot(), GREEN)
+    d.move(x + 5, y + 5)
+    ups, pops = [w.xdg], []
+    for i in range(40):
+        pop, _, _, xdg = popup(c, w, 40, 40, (0, 0, 1, 1), 0, 8, 0, RED, up=ups[-1])
+        ups.append(xdg)
+        pops.append(pop)
+    far = c.xdg_wm_base.create_positioner()
+    far.set_size(40, 40)
+    far.set_anchor_rect(16384, 16384, 16384, 1)
+    far.set_anchor(8)
+    far.set_gravity(8)
+    far.set_offset(16384, 16384)
+    for pop in pops:
+        pop.reposition(far, 1)
+    c.wl_seat.get_pointer()
+    c.sync()
+    d.shot()
+    # A ring: B is a menu of A, whose window goes, and which then is a menu of B.
+    a = Window(c, 100, 50, BLUE)
+    b, _, _, bx = popup(c, a, 20, 20, (0, 0, 1, 1), 0, 8, 0, RED)
+    a.top.destroy()
+    popup_of = c.xdg_wm_base.create_positioner()
+    popup_of.set_size(20, 20)
+    popup_of.set_anchor_rect(0, 0, 1, 1)
+    a.xdg.get_popup(bx, popup_of)
+    a.surface.attach(a.picture.buffer, 0, 0)
+    a.surface.commit()
+    c.sync()
+    d.shot()
+    d.alive()
+
+
+def check_apart(d):
+    """A program behind the others cannot take the keys with a menu, the pointer with a move, or what is copied."""
+    good, bad = d.client(), d.client()
+    behind = Window(bad, 200, 100, RED)
+    k, p = good.wl_seat.get_keyboard(), good.wl_seat.get_pointer()
+    kb = bad.wl_seat.get_keyboard()
+    Window(good, 300, 200, GREEN)
+    x, y, _, _ = find(d.shot(), GREEN)
+    bad.sync(), bad.take(kb)
+    for hidden in (False, True):
+        if hidden:
+            behind.top.set_minimized()
+        pop, _, _, _ = popup(bad, behind, 20, 20, (0, 0, 1, 1), 0, 8, 0, BLUE)
+        pop.grab(bad.wl_seat, 0)
+        bad.sync()
+        same(len(bad.take(pop, "popup_done")), 1, "a menu that takes the keys, of a program that has not got them")
+        good.take(k)
+        d.key(30)
+        good.sync(), bad.sync()
+        same(len(good.take(k, "key")), 2, "the keys go where they went")
+        assert not bad.take(kb), "the program behind heard them"
+    d.move(x + 20, y + 20)
+    d.do(f"button {LEFT} 1")
+    good.sync(), good.take(p)
+    behind.top.move(bad.wl_seat, 0)
+    behind.top.resize(bad.wl_seat, 0, 8)
+    bad.sync()
+    d.do(f"move {x + 50} {y + 50}", f"button {LEFT} 0")
+    good.sync()
+    same([e[1:] for e in good.take(p, "motion")], [[50.0, 50.0]], "a drag goes on")
+    same([e[3] for e in good.take(p, "button")], [0], "and ends where it began")
+    manager = bad.bind("wl_data_device_manager")
+    source = manager.create_data_source()
+    source.offer("text/plain")
+    manager.get_data_device(bad.wl_seat).set_selection(source, 0)
+    bad.sync()
+    same(len(bad.take(source, "cancelled")), 1, "what the program behind says is copied")
+    # A menu that has the keys gives them up when another program comes in front.
+    pop, _, _, _ = popup(good, Window(good, 300, 200, GREEN), 20, 20, (0, 0, 1, 1), 0, 8, 0, BLUE)
+    pop.grab(good.wl_seat, 0)
+    good.sync()
+    assert not good.take(pop, "popup_done"), "the front program's menu"
+    Window(d.client(), 100, 50, RED)
+    good.sync()
+    same(len(good.take(pop, "popup_done")), 1, "its menu goes with the keys")
+
+
+def files_of(d):
+    return len(os.listdir(f"/proc/{d.process.pid}/fd"))
+
+
+def memory_of(d):
+    """In MiB."""
+    return int(Path(f"/proc/{d.process.pid}/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE") >> 20
+
+
+def ended(c):
+    """The desktop has let this client go."""
+    try:
+        c.sock.settimeout(30)
+        c.sync()
+    except (ConnectionError, BrokenPipeError):
+        return True
+    return False
+
+
+def check_share(d):
+    """One program gets so much of the desktop's files and memory and no more, and gives it back when it goes."""
+    good = d.client()
+    Window(good, 200, 100, GREEN)
+    f = os.memfd_create("x")
+    os.ftruncate(f, 16000 * 1200 * 4)
+    before, memory = files_of(d), memory_of(d)
+    for turn in range(60):
+        # A number that is in use, for something that has a file and for something that has a picture.
+        c = d.client()
+        if turn % 2:
+            c.raw(c.wl_shm.number, 0, struct.pack("=Ii", 1, 4096), [f])
+        else:
+            s = c.wl_compositor.create_surface()
+            s.attach(c.wl_shm.create_pool(f, 16000 * 1200 * 4).create_buffer(0, 1200, 16000, 4800, 1), 0, 0)
+            s.commit()
+            c.raw(1, 0, struct.pack("=I", s.number))
+        assert ended(c), "a number in use"
+        c.close()
+        good.sync()
+    same(files_of(d), before, "files after 60 programs have gone")
+    assert memory_of(d) < memory + 200, f"{memory_of(d)} MiB, and {memory} before"
+    # As many files, windows and surfaces as anyone needs, and then the end.
+    many = {
+        "files": lambda c: [c.wl_shm.create_pool(f, 4096) for _ in range(300)],
+        "windows": lambda c: [c.xdg_wm_base.get_xdg_surface(c.wl_compositor.create_surface()).get_toplevel() for _ in range(300)],
+        "surfaces": lambda c: [c.wl_compositor.create_surface() for _ in range(5000)],
+        "regions": lambda c: [c.wl_compositor.create_region() for _ in range(5000)],
+        "sources": lambda c: [c.bind("wl_data_device_manager").create_data_source() for _ in range(300)],
+    }
+    for what, act in many.items():
+        c = d.client()
+        try:
+            act(c)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        assert ended(c), f"it goes on with too many {what}"
+        good.sync()
+    # The same number of them, one after the other, is none too many.
+    c = d.client()
+    for _ in range(600):
+        pool = c.wl_shm.create_pool(f, 4096)
+        c.sync()
+        pool.destroy()
+        c.wl_compositor.create_region().destroy()
+        c.wl_compositor.create_surface().destroy()
+    c.sync()
+    # Answers that are not read: many kinds of what is copied, for as many devices as fit in a second, and files.
+    c = d.client()
+    Window(c, 100, 50, RED)
+    manager = c.bind("wl_data_device_manager")
+    source = manager.create_data_source()
+    for i in range(64):
+        source.offer("k" * 250)
+    manager.get_data_device(c.wl_seat).set_selection(source, 0)
+    c.sync()
+    c.sock.settimeout(5)
+    try:
+        for _ in range(4000):
+            manager.get_data_device(c.wl_seat)
+            c.wl_seat.get_keyboard()
+    except (OSError, TimeoutError):
+        pass
+    good.sync()
+    assert memory_of(d) < memory + 200, f"{memory_of(d)} MiB, and {memory} before"
+    assert files_of(d) < before + 300, f"{files_of(d)} files"
+    assert ended(c), "it goes on without reading"
+
+
+def check_accept(d):
+    """More programs than the system has files for: the desktop does not spin, and lets them in when it can."""
+    good = d.client()
+    Window(good, 200, 100, GREEN)
+    resource.prlimit(d.process.pid, resource.RLIMIT_NOFILE, (files_of(d) + 3, 4096))
+    waiting = []
+    for _ in range(8):
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(d.path)
+        waiting.append(s)
+
+    def ticks():
+        return sum(map(int, Path(f"/proc/{d.process.pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13]))
+    time.sleep(0.3)
+    before = ticks()
+    time.sleep(1)
+    assert ticks() - before < 30, f"{ticks() - before} hundredths of a second of work in one"
+    good.sync()
+    for s in waiting:
+        s.close()
+    time.sleep(1.2)
+    d.alive()
+
+
+def check_turns(d):
+    """A program that asks for much work at once does not hold up another."""
+    good = d.client()
+    Window(good, 200, 100, GREEN)
+
+    def wait():
+        started = time.time()
+        good.sync()
+        return time.time() - started
+    c = d.client()
+    s = c.wl_compositor.create_surface()
+    f = os.memfd_create("big")
+    os.ftruncate(f, 16000 * 1200 * 4)
+    b = c.wl_shm.create_pool(f, 16000 * 1200 * 4).create_buffer(0, 1200, 16000, 4800, 1)
+    c.sock.sendall((struct.pack("=IIIii", s.number, 20 << 16 | 1, b.number, 0, 0) + struct.pack("=IIiiii", s.number, 24 << 16 | 9, 0, 0, 1200, 16000)
+                    + struct.pack("=II", s.number, 8 << 16 | 6)) * 300)
+    time.sleep(0.05)
+    took = wait()
+    assert took < 2, f"{took:.1f} s behind large pictures"
+    c.close()
+    c = d.client()
+    c.sub, view = c.bind("wl_subcompositor"), c.bind("wp_viewporter")
+    w = Window(c, 300, 200, RED)
+    dot = Picture(c, 1, 1, 0x01000000, form=0)
+    for _ in range(600):
+        s = c.wl_compositor.create_surface()
+        c.sub.get_subsurface(s, w.surface).set_position(-400, -300)
+        view.get_viewport(s).set_destination(1000, 700)
+        s.attach(dot.buffer, 0, 0)
+        s.commit()
+    c.sync()
+    w.surface.damage(0, 0, 300, 200)
+    w.surface.commit()
+    time.sleep(0.05)
+    took = max(wait() for _ in range(3))
+    assert took < 2, f"{took:.1f} s behind many surfaces, one over the other"
+
+
 def check_children(d):
     """Subsurfaces: where they are, which is above which, and that they go with their parent."""
     c = d.client()
@@ -455,6 +714,14 @@ def check_children(d):
     d.move(x + 130, y + 90)
     c.sync()
     same(c.take(p, "enter")[-1][1:], [kids[1][0], 70.0, 50.0], "the pointer in a child")
+    # A child that a viewport stretches further, with no new picture.
+    view = c.bind("wp_viewporter").get_viewport(kids[1][0])
+    for size in ((90, 70), (40, 30), (120, 100)):
+        view.set_destination(*size)
+        kids[1][0].commit()
+        c.sync()
+        d.move(3, 300)
+        same(find(d.shot(), BLUE), (x + 60, y + 40, x + 59 + size[0], y + 39 + size[1]), f"stretched to {size}")
     w.top.set_minimized()
     c.sync()
     same(find(d.shot(), BLUE), None, "they go with it")
@@ -478,6 +745,22 @@ def check_scale(d):
     w.surface.commit()
     c.sync()
     same(find(d.shot(), RED)[2], x + 149, "through a viewport")
+    # Its right half, at its own size and at another.
+    big.fill(0, 0, 300, 400, BLUE)
+    w.surface.attach(big.buffer, 0, 0)
+    w.surface.damage(0, 0, 300, 200)
+    view.set_source(150, 0, 150, 200)
+    view.set_destination(300, 200)
+    w.surface.commit()
+    c.sync()
+    s = d.shot()
+    same((find(s, BLUE), find(s, RED)[0], find(s, RED)[2]), (None, x, x + 299), "a part of it, stretched")
+    view.set_source(0, 0, 150, 100)
+    view.set_destination(150, 100)
+    w.surface.commit()
+    c.sync()
+    s = d.shot()
+    same((find(s, RED), find(s, BLUE)[2]), (None, x + 149), "another part")
     view.destroy()
     w.surface.set_buffer_scale(1)
     w.paint(300, 200, 0x80800000, form=0)
@@ -488,12 +771,13 @@ def check_scale(d):
 def check_paste(d):
     """What one program copies another pastes, its kinds first, and a program that goes takes it along."""
     a, b = d.client(), d.client()
-    Window(a, 200, 100, GREEN), Window(b, 200, 100, RED)
+    Window(a, 200, 100, GREEN)
     source = a.bind("wl_data_device_manager").create_data_source()
     source.offer("text/plain;charset=utf-8")
     source.offer("text/html")
     a.bind("wl_data_device_manager").get_data_device(a.wl_seat).set_selection(source, 1)
     a.sync()
+    Window(b, 200, 100, RED)
     device = b.bind("wl_data_device_manager").get_data_device(b.wl_seat)
     b.sync()
     offer = b.take(device, "selection")[-1][0]
@@ -544,6 +828,11 @@ def check_faults(d):
         "a surface under itself": lambda c: (lambda s: c.bind("wl_subcompositor").get_subsurface(s, s))(
             c.wl_compositor.create_surface()),
         "more memory than there is": lambda c: big(c, 60000),
+        "a region that ends nowhere": lambda c: (lambda r: [r.add(-1 << 31, -1 << 31, (1 << 31) - 1, (1 << 31) - 1), r.subtract(
+            (1 << 31) - 1, -1 << 31, (1 << 31) - 1, 5), r.add(2 * 10**9, 0, 10, 10), r.subtract(-2 * 10**9, 0, 10, 10), c.raw(99, 0, b"")])(
+            c.wl_compositor.create_region()),
+        "a pointer's shape that is none": lambda c: c.bind("wp_cursor_shape_manager_v1").get_pointer(c.wl_seat.get_pointer()).set_shape(1, 1000),
+        "a part of a picture that is none": lambda c: c.bind("wp_viewporter").get_viewport(c.wl_compositor.create_surface()).set_source(0, 0, 0, 5),
         "two roles": lambda c: (lambda s: [c.xdg_wm_base.get_xdg_surface(s) for _ in range(2)])(c.wl_compositor.create_surface()),
     }
     for what, act in faults.items():
@@ -639,7 +928,7 @@ def check_screen(d):
     w = Window(c, 300, 200, GREEN)
     w.top.set_maximized()
     w.follow()
-    for size in ((640, 480), (1400, 900)):
+    for size in ((640, 480), (700, 500), (1200, 500), (1400, 900)):
         d.do("size %d %d" % size)
         c.sync()
         same(c.take(c.wl_output, "mode")[-1][1:3], list(size), "what programs hear")

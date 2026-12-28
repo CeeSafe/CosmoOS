@@ -26,7 +26,9 @@ public struct Rect {
     fn with(this, o: Rect) -> Rect {
         let x = this.x.max(o.x);
         let y = this.y.max(o.y);
-        return Rect { x: x, y: y, w: this.right().min(o.right()) - x, h: this.bottom().min(o.bottom()) - y };
+        return Rect {
+            x: x, y: y, w: this.right().min(o.right()).saturatingSub(x), h: this.bottom().min(o.bottom()).saturatingSub(y),
+        };
     }
 
     /// The least rectangle around both; an empty one counts for nothing.
@@ -88,6 +90,19 @@ struct Object {
 const MADE: u32 = 0xff000000;
 /// The most objects a client may have, and the most windows, surfaces and the like go with that.
 const OBJECTS_MOST: usize = 65536;
+/// The most of those that take more room than their number: each of a client's surfaces, windows, regions, sources of
+/// what is copied, and files. No program that means well comes near, and one that does not is let go before the
+/// desktop's memory, its time or its files are used up.
+const SURFACES_MOST: u32 = 4096;
+const WINDOWS_MOST: u32 = 256;
+const REGIONS_MOST: u32 = 4096;
+const SOURCES_MOST: u32 = 256;
+const FILES_OF_ONE: u32 = 256;
+/// The most programs at once, the most rectangles of a region, and the most kinds of one source and the length of each.
+const CLIENTS_MOST: usize = 128;
+const PARTS_MOST: usize = 1024;
+const KINDS_MOST: usize = 64;
+const KIND_LENGTH: usize = 255;
 
 struct Client {
     link: Link;
@@ -95,10 +110,16 @@ struct Client {
     made: Vector<Object>;    // by the server's, from MADE
     gone: bool;
     dots: usize; // of its pictures, which the desktop keeps
+    surfaces: u32;
+    windows: u32;
+    regions: u32;
+    sources: u32;
+    files: u32; // of its pools
 }
 
 /// A file of pixels that a client shares. It stays while a buffer in it does.
 struct Shared {
+    client: Handle<Client>;
     file: OwnedFile;
     size: usize;
     users: u32;
@@ -154,6 +175,7 @@ struct Surface {
     asked: Vector<u32>; // callbacks to call once this is shown
     nextScale: i32;
     nextSize: Size?;
+    nextCrop: Rect;
     nextInput: Vector<Rect>?; // null: all of it
     nextGeometry: Rect;
 
@@ -165,6 +187,8 @@ struct Surface {
     opaque: bool;
     scale: i32;
     size: Size?;       // from a viewport
+    crop: Rect;        // the dots of the buffer that a viewport shows; empty for all
+    cropFor: Rect;     // and the part that they were asked for as
     w: i32;            // in the desktop's units; 0 while nothing is shown
     h: i32;
     input: Vector<Rect>?;
@@ -176,6 +200,12 @@ struct Surface {
     y: i32;
 }
 
+impl Surface {
+    /// The dots of its buffer that it shows.
+    fn shows(borrow this) -> Rect => if (this.crop.isEmpty()) Rect.of(0, 0, this.bw, this.bh) else this.crop;
+}
+
+@derive(Equal)
 struct Size {
     w: i32;
     h: i32;

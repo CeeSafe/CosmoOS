@@ -17,7 +17,7 @@ owner's.
 ## The build (`desktop.mk`)
 
 `make desktop` has the pinned `ceesafec` make the programs' C once, in `out/desktop/c/`, and builds it for the
-architecture, static against the BusyBox port's musl sysroot and compiler-rt builtins, through its `cc` wrapper, with the C
+architecture (`scripts/desktop-c.py`, which two builds may run at the same time), static against the BusyBox port's musl sysroot and compiler-rt builtins, through its `cc` wrapper, with the C
 flags that `ceesafec` gives. A `make dist` tree carries that C in `desktop/c/` and needs no `ceesafec`; `make
 reproducible` compares the two. CeeUI is unpacked into `out/desktop/`, which the packages of `desktop/` name by a relative
 path.

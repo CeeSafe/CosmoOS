@@ -303,14 +303,14 @@ public fn writeAll(file: OwnedFile, bytes: Slice<u8>) {
 /// A write to a pipe whose reader has gone is an error from here on, and no signal that ends the program.
 ///
 /// What a program is started with stays so in the programs that it starts: `becomeShell` puts it back.
-public fn quietPipes() => pipesDo(1);
+public fn quietPipes() => signalDo(SIGPIPE, 1);
 
 const SIGPIPE: i64 = 13;
 
-/// 0 for what is usual, 1 to do nothing.
+/// 0 for what is usual, 1 to do nothing, when `signal` comes.
 ///
 /// Safety: the system's struct sigaction, four words: what to do, flags, a function that is not needed, the mask.
-fn pipesDo(what: u64) {
+fn signalDo(signal: i64, what: u64) {
     let action = [what, 0, 0, 0];
-    let _ = unsafe { syscall(SYS_SIGACTION, SIGPIPE, action[..].ptr, 0 as *void, 8i64) };
+    let _ = unsafe { syscall(SYS_SIGACTION, signal, action[..].ptr, 0 as *void, 8i64) };
 }

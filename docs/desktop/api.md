@@ -37,8 +37,8 @@ Every other key is the front window's.
 | `wl_output`, `wl_seat` | 4, 7 | touch |
 | `xdg_wm_base` | 5 | the window menu |
 | `zxdg_decoration_manager_v1` | 1 | the desktop draws the title bar for a client that asks for it |
-| `wl_data_device_manager` | 3 | dragging from one window to another; copy and paste are there |
-| `wp_viewporter`, `wp_cursor_shape_manager_v1` | 1, 1 | |
+| `wl_data_device_manager` | 3 | what a program copies while it does not have the keys; dragging from one window to another; copy and paste are there |
+| `wp_viewporter`, `wp_cursor_shape_manager_v1` | 1, 1 | a part of a buffer in less than whole dots: they are rounded outwards |
 
 There is no GPU, so no buffer but one of shared memory. X11 programs need an X server that is
 itself a Wayland client; there is none yet.

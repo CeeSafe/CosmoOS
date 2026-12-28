@@ -16,11 +16,11 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from desktop_test import LEFT, checks_of, run, same  # noqa: E402
+from desktop_test import LEFT, RIGHT, checks_of, run, same  # noqa: E402
 
 TERMINAL = ""
 CONTROL, SHIFT, ALT = 29, 42, 56
-UP, DOWN, RIGHT, LEFT_KEY, PAGE_UP, PAGE_DOWN = 103, 108, 106, 105, 104, 109
+UP, DOWN, RIGHT_KEY, LEFT_KEY, PAGE_UP, PAGE_DOWN = 103, 108, 106, 105, 104, 109
 # Where the first cell of the window is, and how large the cells are.
 CELL_W, CELL_H = 9, 20
 
@@ -73,6 +73,8 @@ def check_screen(d):
         (b"\x1b]0;a title\x07x\x1b]2;another\x1b\\y\x1bPq#0\x1b\\z", ["xyz", "", "", ""], (3, 0)),
         (b"\x1b[999999999999;5Hx\x1b[;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;m", ["", "", "", "    x"], (5, 3)),
         (b"ab\x1bcx", ["x", "", "", ""], (1, 0)),
+        (b"\x1b7\x1b[3;4r\x1b[?6h\x1b8\x1b[6nx", ["x", "", "", ""], (1, 0)),   # asked where it is, above the margins it counts from
+        ("a\u200db\u200bc\u2764\ufe0fx".encode(), ["abc\u2764x", "", "", ""], (5, 0)),  # what joins and parts is nothing to see
     ):
         got = cells(output)
         same((got[0], got[1]), (lines, cursor), output)
@@ -151,9 +153,10 @@ def check_keys(d):
     for keys, want in (
         ([30], b"a"), ([SHIFT, 30], b"A"), ([CONTROL, 46], b"\x03"), ([CONTROL, 26], b"\x1b"), ([CONTROL, 57], b"\0"),
         ([ALT, 33], b"\x1bf"), ([28], b"\r"), ([14], b"\x7f"), ([15], b"\t"), ([SHIFT, 15], b"\x1b[Z"), ([1], b"\x1b"),
-        ([UP], b"\x1b[A"), ([DOWN], b"\x1b[B"), ([RIGHT], b"\x1b[C"), ([LEFT_KEY], b"\x1b[D"), ([CONTROL, RIGHT], b"\x1b[1;5C"),
+        ([UP], b"\x1b[A"), ([DOWN], b"\x1b[B"), ([RIGHT_KEY], b"\x1b[C"), ([LEFT_KEY], b"\x1b[D"), ([CONTROL, RIGHT_KEY], b"\x1b[1;5C"),
         ([102], b"\x1b[H"), ([107], b"\x1b[F"), ([110], b"\x1b[2~"), ([111], b"\x1b[3~"), ([PAGE_UP], b"\x1b[5~"),
         ([PAGE_DOWN], b"\x1b[6~"), ([59], b"\x1bOP"), ([62], b"\x1bOS"), ([63], b"\x1b[15~"), ([88], b"\x1b[24~"),
+        ([CONTROL, SHIFT, 12], b"\x1f"), ([CONTROL, 53], b"\x1f"), ([CONTROL, SHIFT, 3], b"\0"), ([CONTROL, 9], b"\x7f"),
         ([SHIFT, 63], b"\x1b[15;2~"), ([SHIFT, 59], b"\x1b[1;2P"),
     ):
         d.key(*keys)
@@ -163,6 +166,10 @@ def check_keys(d):
     expect(d, b"\x1bOA", "an arrow in the application's mode")
     tell(d, b"\x1b[6n\x1b[c")
     expect(d, b"\x1b[1;1R\x1b[?62;22c", "what it answers")
+    (d.dir / "choices").write_text("keys=de\n")
+    time.sleep(1.5)
+    d.key(CONTROL, 100, 9)
+    expect(d, b"\x1b", "Control with a German [, which is AltGr and 8")
 
 
 def check_size(d):
@@ -227,11 +234,89 @@ def check_mouse(d):
     tell(d, b"\x1b[?1000h\x1b[?1006h")
     d.press(*cell(4, 2))
     expect(d, b"\x1b[<0;5;3M\x1b[<0;5;3m", "a press")
-    d.do("wheel -15")
-    expect(d, b"\x1b[<64;5;3M", "the wheel")
-    tell(d, b"\x1b[?1006l")
+    d.do("wheel -2", "wheel 1")
+    expect(d, b"\x1b[<64;5;3M" * 2 + b"\x1b[<65;5;3M", "the wheel, notch by notch")
+    d.press(*cell(5, 2), button=RIGHT)
+    d.press(*cell(5, 2), button=274)
+    expect(d, b"\x1b[<2;6;3M\x1b[<2;6;3m\x1b[<1;6;3M\x1b[<1;6;3m", "the other two buttons")
+    d.do(f"key {CONTROL} 1")
+    d.press(*cell(5, 2))
+    d.do(f"key {CONTROL} 0")
+    expect(d, b"\x1b[<16;6;3M\x1b[<16;6;3m", "with Control")
+    tell(d, b"\x1b[?1002h")
+    d.move(*cell(1, 1))
+    d.do("move %d %d" % cell(2, 1), f"button {LEFT} 1", "move %d %d" % cell(3, 1), "move %d %d" % cell(3, 2), f"button {LEFT} 0",
+         "move %d %d" % cell(7, 2))
+    expect(d, b"\x1b[<0;3;2M\x1b[<32;4;2M\x1b[<32;4;3M\x1b[<0;4;3m", "a drag")
+    tell(d, b"\x1b[?1003h")
+    d.do("move %d %d" % cell(8, 2))
+    expect(d, b"\x1b[<35;9;3M", "a move with no button")
+    # With Shift it is the person's: the text is chosen.
+    tell(d, b"\x1b[H\x1b[Jabcdef")
+    d.do(f"key {SHIFT} 1")
+    d.drag(cell(1, 0)[0] - 4, cell(1, 0)[1], cell(4, 0)[0] - 4, cell(4, 0)[1])
+    d.do(f"key {SHIFT} 0")
+    time.sleep(0.1)
+    d.key(CONTROL, SHIFT, 46)
+    d.read = len(heard(d)["bytes"])
+    d.key(CONTROL, SHIFT, 47)
+    expect(d, b"bcd", "what was chosen with Shift")
+    tell(d, b"\x1b[?1000h\x1b[?1006l")
     d.press(*cell(4, 2))
     expect(d, b"\x1b[M %#\x1b[M#%#", "a press, the old way")
+
+
+def check_letters(d):
+    """An accent of its own is drawn on its letter, a mark that no font has leaves the letter, and the cursor covers all of a wide one."""
+    shell(d)
+
+    def look(column, width=1):
+        s = d.shot()
+        x, y = cell(column, 0)
+        return [s.at(i, j) for j in range(y - 10, y + 10) for i in range(x - 4, x - 4 + width * CELL_W)]
+    tell(d, "\x1b[?25leéée\u0301e\u0591".encode())
+    plain, whole, marked, odd = look(0), look(2), look(3), look(4)
+    assert whole != plain, "é is e"
+    apart = sum(a != b for a, b in zip(whole, marked))
+    assert apart < 12, f"e with an accent is not é: {apart} dots differ"
+    same(odd, plain, "a letter with a mark that no font has")
+    paper = look(20)[0]
+    tell(d, "\x1b[H\x1b[J漢".encode())
+    wide = look(1)
+    assert any(dot != paper for dot in wide), "nothing in its right half"
+    tell(d, b"\x1b[?25h\r")
+    half = look(1)
+    assert half[0] == (0x4f, 0xd1, 0xc5) and len(set(half)) > 1, "its right half under the cursor"
+    tell(d, b"\x1b[2C")
+    same(look(1), wide, "after the cursor has gone")
+
+
+def check_title(d):
+    """A title of any length is the window's, as far as a message has room."""
+    p = shell(d)
+    for n in (4000, 4079, 4080, 4084, 4090):
+        tell(d, b"\x1b]0;" + "ä".encode() * (n // 2) + b"\x07")
+        assert p.poll() is None, f"the Terminal ended with a title of {n} bytes"
+    d.type("x")
+    expect(d, b"x", "a key afterwards")
+
+
+def check_mute(d):
+    """A program that asks without end and does not read: the Terminal keeps only so many answers for it, and Control C still ends it."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # as in what a script starts beside itself; the shell must not have it so
+    p = d.start(TERMINAL, "--run", "sh", "-c", "stty -echo; exec yes \"$(printf '\\033[c\\033[6n\\033[c')\"")
+    memory = lambda: int(Path(f"/proc/{p.pid}/statm").read_text().split()[1]) * 4 // 1024  # noqa: E731
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    time.sleep(1)
+    before = memory()
+    time.sleep(3)
+    assert memory() < before + 8, f"{memory()} MiB, and {before} three seconds before"
+    d.key(CONTROL, 46)
+    same(p.wait(10), 0, "the Terminal after Control C")
+
+
+def ticks(p):
+    return sum(map(int, Path(f"/proc/{p.pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13]))
 
 
 def check_flood(d):
@@ -257,6 +342,17 @@ def check_end(d):
     d.key(125, 17)  # Super+W
     same(p.wait(5), 0, "the Terminal, when it is closed")
     same(wait(lambda: heard(d)["end"], "the program's end"), ["hangup"], "why the program ended")
+    # The shell's end is the window's, also when something that the shell started still has the terminal.
+    p = d.start(TERMINAL, "--run", "sh", "-c", "trap '' HUP; sleep 9 & exit 0")
+    same(p.wait(5), 0, "the Terminal, when its shell has left something behind")
+    # A program that has given its terminal up costs nothing to wait for, and may take it again.
+    p = d.start(TERMINAL, "--run", "sh", "-c", "exec 3>&0 4<&0; T=$(tty); exec 0</dev/null 1>/dev/null 2>&1 3>&- 4>&-; sleep 2; "
+                "exec 1>$T; printf '\\033]0;back\\007'; sleep 1; exec sleep 1 1>/dev/null")
+    time.sleep(0.6)
+    before = ticks(p)
+    time.sleep(1)
+    assert ticks(p) - before < 20, f"{ticks(p) - before} hundredths of a second of work in one"
+    same(p.wait(10), 0, "when it ends")
 
 
 def program(heard_path):
