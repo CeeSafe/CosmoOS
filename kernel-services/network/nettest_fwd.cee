@@ -1229,6 +1229,33 @@ unsafe fn guestIcmp(
 /// Safety: `f` is the test's.
 unsafe fn reaches(f: *mut file, tries: u32) -> bool => fwtRecv(f, rxAt(), 128, tries) > 0;
 
+/// Whether a datagram from `from` reaches the guest's file (into RX). One from somebody else, which the real network may
+/// have sent in answer to what the test sent there, is said and passed over.
+/// Safety: `f` is the test's.
+unsafe fn reachesFrom(f: *mut file, from: u32, tries: u32) -> bool {
+    for (_ in 0..8) {
+        if (!reaches(f, tries)) {
+            return false;
+        }
+        let rx = Slice.fromRaw(rxAt() as *u8, 128);
+        if (wordOf(rx, 26) == from) {
+            return true;
+        }
+        var buffer: [u8; 128] = [0; 128];
+        var line = TextWriter.create(mut buffer[..]);
+        line.text("selftest: net-firewall: passed over a datagram from ");
+        for (i in 26..30usize) {
+            line.decimal(rx[i] as u64);
+            line.text(if (i < 29) "." else ", protocol ");
+        }
+        line.decimal(rx[23] as u64);
+        line.text(", type ");
+        line.decimal(rx[34] as u64);
+        KernelLog.send(LogLevel.Info, line);
+    }
+    return false;
+}
+
 /// The snapshot's filter section: the guests and rules counted, and whether a rule for `ga` with TCP/445 is listed at
 /// index 0 accepting toward `gb`; the snapshot's length checked against its sections.
 /// Safety: SNAP holds a snapshot of `sn` bytes.
@@ -1342,17 +1369,14 @@ unsafe fn firewallBody(reason: *mut *CChar) -> bool {
     // (4) stateful return, the guest-to-guest direction: B's reply to the accepted flow reaches A with no rule for B;
     // an unsolicited B -> A does not.
     fs0 = fwNow();
-    if (!guestUdp(FB, t1, bm, gb, ga, 7001, 7000, p) || !reaches(FA, 40)) {
+    if (!guestUdp(FB, t1, bm, gb, ga, 7001, 7000, p) || !reachesFrom(FA, gb, 40)) {
         return failed(reason, "check failed: net-firewall: B's reply reaches A\0");
-    }
-    if (wordOf(rx, 26) != gb) {
-        return failed(reason, "check failed: net-firewall: from B\0");
     }
     fs1 = fwNow();
     if (fs1.acceptEstablished <= fs0.acceptEstablished) {
         return failed(reason, "check failed: net-firewall: as established\0");
     }
-    if (!guestUdp(FB, t1, bm, gb, ga, 9000, 9001, p) || reaches(FA, 15)) {
+    if (!guestUdp(FB, t1, bm, gb, ga, 9000, 9001, p) || reachesFrom(FA, gb, 15)) {
         return failed(reason, "check failed: net-firewall: an unsolicited B -> A is dropped\0");
     }
 
@@ -1370,7 +1394,7 @@ unsafe fn firewallBody(reason: *mut *CChar) -> bool {
     if (!guestTcp(FB, t1, bm, gb, ga, 8443, 40000, TH_SYN | TH_ACK) || !reaches(FA, 40)) {
         return failed(reason, "check failed: net-firewall: B's SYN-ACK: a reply\0");
     }
-    if (!guestTcp(FB, t1, bm, gb, ga, 8443, 40000, TH_SYN) || reaches(FA, 15)) {
+    if (!guestTcp(FB, t1, bm, gb, ga, 8443, 40000, TH_SYN) || reachesFrom(FA, gb, 15)) {
         return failed(reason, "check failed: net-firewall: B's bare SYN: not a reply\0");
     }
     if (!guestTcp(FB, t1, bm, gb, ga, 8443, 40000, TH_ACK) || !reaches(FA, 40)) {
@@ -1392,10 +1416,10 @@ unsafe fn firewallBody(reason: *mut *CChar) -> bool {
     if (!guestIcmp(FB, t1, bm, gb, ga, ICMP_ECHO_REPLY, 0x1234) || !reaches(FA, 40)) {
         return failed(reason, "check failed: net-firewall: the reply: established\0");
     }
-    if (!guestIcmp(FB, t1, bm, gb, ga, ICMP_ECHO, 0x1234) || reaches(FA, 15)) {
+    if (!guestIcmp(FB, t1, bm, gb, ga, ICMP_ECHO, 0x1234) || reachesFrom(FA, gb, 15)) {
         return failed(reason, "check failed: net-firewall: a reverse request is not a reply\0");
     }
-    if (!guestIcmp(FB, t1, bm, gb, ga, ICMP_ECHO_REPLY, 0x9999) || reaches(FA, 15)) {
+    if (!guestIcmp(FB, t1, bm, gb, ga, ICMP_ECHO_REPLY, 0x9999) || reachesFrom(FA, gb, 15)) {
         return failed(reason, "check failed: net-firewall: wrong id: no flow\0");
     }
 
@@ -1477,7 +1501,7 @@ unsafe fn firewallBody(reason: *mut *CChar) -> bool {
     if (ruleList(gb) != 2 || ruleDir(0) != FW_DIR_TO_HOST || ruleDir(1) != FW_DIR_TO_HOST) {
         return failed(reason, "check failed: net-firewall: the reused address inherits only the fresh seeds\0");
     }
-    if (!guestUdp(FB, t1, bm, gb, ga, 5001, 5000, p) || reaches(FA, 15)) {
+    if (!guestUdp(FB, t1, bm, gb, ga, 5001, 5000, p) || reachesFrom(FA, gb, 15)) {
         return failed(reason, "check failed: net-firewall: no stale rule, no stale flow\0");
     }
 
