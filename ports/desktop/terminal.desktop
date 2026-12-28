@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Terminal
+Exec=cosmo-terminal
+X-Cosmo-Symbol=chevron.left.forwardslash.chevron.right
+X-Cosmo-Colors=44566A,1C2935
+X-Cosmo-Dock=true

@@ -67,7 +67,7 @@ include $(ROOT)/build/cee.mk
 include $(ROOT)/build/toolchain.mk
 include $(ROOT)/build/rules.mk
 
-.PHONY: FORCE all kernel boot modules image vm-images cloud-image test-cloud iso run test test-images test-entropy test-modcycle test-install test-encrypt test-encrypt-b1b4 test-snapshot test-fsck test-pci-hotplug test-tpm test-tpm-unlock test-floor test-programs test-mirror test-pkgtx test-be test-large test-fill test-selfhost test-upgrade test-security test-busybox test-net-login test-pkg-net test-display test-sound test-gic test-platforms test-guard test-smp2 test-smp1 test-crash test-crash-cee test-stackprot test-wxn test-chaos test-harness-retry analyze analysis-gate reproducible release release-set compile-commands check-tools check-secrets check-docs cee cee-check dist clean help litmus
+.PHONY: FORCE all kernel boot modules image vm-images cloud-image test-cloud iso run test test-images test-entropy test-modcycle test-install test-encrypt test-encrypt-b1b4 test-snapshot test-fsck test-pci-hotplug test-tpm test-tpm-unlock test-floor test-programs test-mirror test-pkgtx test-be test-large test-fill test-selfhost test-upgrade test-security test-busybox test-net-login test-pkg-net test-display test-desktop test-desktop-host desktop test-sound test-gic test-platforms test-guard test-smp2 test-smp1 test-crash test-crash-cee test-stackprot test-wxn test-chaos test-harness-retry analyze analysis-gate reproducible release release-set compile-commands check-tools check-secrets check-docs cee cee-check dist clean help litmus
 .DEFAULT_GOAL := all
 
 include $(ROOT)/kernel/kernel.mk
@@ -81,6 +81,7 @@ include $(ROOT)/ports/zlib/zlib.mk
 include $(ROOT)/ports/dropbear/dropbear.mk
 include $(ROOT)/ports/openssh/openssh.mk
 include $(ROOT)/ports/ceessh/ceessh.mk
+include $(ROOT)/ports/desktop/desktop.mk
 include $(ROOT)/ports/mbedtls/mbedtls.mk
 include $(ROOT)/ports/tcc/tcc.mk
 include $(ROOT)/ports/ncurses/ncurses.mk
@@ -739,6 +740,17 @@ test-ports: $(IMAGE) $(SERVER_INDEX) $(ZLIB_TAR) $(CSC_TAR)
 # And a debug kernel built with CRASH_TEST=3, which panics with lockdep's
 # own lock owned by another CPU: the panic flush must not wait for it.
 DISPLAY_SIZE ?= 1920x1080
+# The desktop (docs/desktop/testing.md): its programs on this computer, drawn into memory and read with a client of the
+# test's own (test-desktop-host), and the package on the live system, by what the screen shows (test-desktop).
+test-desktop-host: $(CEEUI_STAMP) $(INTER_TTF) $(JBMONO_TTF)
+	$(Q)$(PYTHON) $(ROOT)/tests/desktop/all.py --ceesafec $(CEESAFEC) --inter $(INTER_TTF) --mono $(JBMONO_TTF) \
+		--workdir $(ROOT)/out/test-desktop-host
+
+test-desktop: $(IMAGE) $(DESKTOP_REPO)/INDEX
+	$(Q)QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) \
+		$(PYTHON) $(ROOT)/tests/boot/desktop_test.py --image $(IMAGE) --repo $(DESKTOP_REPO) --sign-key $(PKGSIGN_KEY) \
+		--workdir $(OUT)/test-desktop --timeout $(BOOT_TIMEOUT)
+
 test-display: $(IMAGE)
 ifeq ($(ARCH),x86_64)
 	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=$(BUILD) CRASH_TEST=1 OUT=$(OUT)-crash image

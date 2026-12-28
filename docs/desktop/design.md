@@ -1,0 +1,84 @@
+# Desktop: design
+
+## One loop
+
+`cosmo-desktop` is one process with one thread. It waits (`poll`) for a client, the keyboard and
+pointer, or the next thing that is due by the clock; does all that came; and draws once, at most
+every 16 ms. With nothing new it draws nothing and sleeps, a second at the longest.
+
+Nothing in the loop waits for a client. Each connection's bytes are read as far as they are there,
+and written as far as there is room; what is left waits in the link, up to 4 MiB, over which the
+client is let go. What is copied goes from one program to another through a pipe of theirs, which
+the desktop only passes on.
+
+## The picture
+
+A client draws into shared memory and says which part is new. The desktop copies that part when the
+client commits and gives the buffer back at once, so a client may do with its file what it likes: a
+file that grows shorter costs the client its picture, not the desktop its life (it is read with
+`pread`, never mapped).
+
+There are two pictures in memory. `scene` is the wallpaper and the windows with their shadows and
+round corners. `frame` is what the screen shows: the scene, under the glass of the menu bar and the
+dock, the shell's sheet and the pointer. Each change is a rectangle in `damage`; only those are put
+together again and written to the screen, a rectangle to a write. So the pointer costs its two
+places and no window, and a line typed in the Terminal costs that line.
+
+The menu bar, the dock, the menus and the launcher are one CeeUI view, `shell.cee`, drawn over
+nothing, with an alpha, when something in it changed. Where glass is, the scene under it is made a
+quarter as large, blurred, and kept until something under it changes. A title bar is drawn once for
+each title, width and state, on a small board of its own.
+
+There is no GPU here, and none is asked for: `CeeUI`'s renderer is a program like any other.
+
+## The shell only asks
+
+The views show what `ShellState` says and send an `Ask`; `main.cee` does it. The keys with Super do
+the same, so there is one way to close a window, whoever asks.
+
+Leaving, a restart and shutting down first ask every window to close, as a program may have
+something to keep, and are done when the last has gone. Asked for a second time, they are done at
+once. A window that stays for thirty seconds ends the leaving and not the window.
+
+## Clients and their things
+
+A client names its objects by numbers. Each client has a table from its numbers to handles, and what
+a handle names lives in a keyed collection (`SlotMap`) that finds nothing once the thing is gone. So
+no number a client sends can reach another client's things, and nothing dangles when a program ends
+in the middle.
+
+A request is checked before it does anything: its object, its number, its arguments' lengths, and
+then what the protocol says of their values. What is wrong ends that connection with the protocol's
+error and touches no other.
+
+## The keyboard
+
+A key has two names: the USB usage that `/dev/input` says, and the number of Linux's input layer
+that Wayland's clients expect. `keys.cee` has one table for each layout, US, UK, German and French,
+and writes it out in XKB's language for clients. CosmoOS's own programs read that same text back, so
+a layout that is wrong is wrong for everyone and is seen.
+
+## What was chosen
+
+`~/.config/cosmo/desktop.conf` is a file of `name=value` lines. The layout menu writes it
+whole, in the place of the old one, and an editor does as well: the desktop and its programs look once
+a second whether it is another one. A value that is not one is the usual
+one.
+
+## The programs
+
+`desktop/window` is a Wayland client that knows nothing of CosmoOS's desktop: it asks for a title bar
+drawn by the server, and does without where there is none. Presses and keys that come together reach
+CeeUI in frames of their own and in their order, since a frame takes one of each.
+
+The Terminal is a terminal of its own (`term.cee`): what `TERM=xterm-256color` promises, 5000 lines
+kept, and long lines broken anew when the window changes its width. A program that writes without end
+is read between frames, for a bounded time, so the window goes on hearing the person.
+
+## Not there
+
+- Three dimensions, video and a GPU's buffers; more than one screen; a scale for sharp screens.
+- X11 programs; dragging from one window to another; input methods for Chinese, Japanese and Korean.
+- A login of its own: it is started from the console, by root.
+- The firmware's framebuffer is written uncached on x86-64, so without a display driver large changes
+  are slow.

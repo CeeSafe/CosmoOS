@@ -1430,6 +1430,59 @@ jobs:
             out/${{ matrix.arch }}-debug-noselftest/test-ports/*.txt
           if-no-files-found: ignore
 
+  # The desktop (docs/desktop/testing.md): its programs on the runner itself, drawn into memory (once, on x86-64), and
+  # the package installed on the live system and worked by what QEMU's screen shows.
+  desktop:
+    name: desktop test (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    needs: image
+    container:
+      image: ${{ needs.image.outputs.toolchain }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    timeout-minutes: 30
+    env:
+      COSMO_KEYDIR: /tmp/cosmo-ci-keys
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0 # git describe needs history for BUILD_ID
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Cache the pinned source archives
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .cache/ports
+          key: ports-desktop-${{ hashFiles('ports/busybox/busybox.mk', 'ports/dropbear/dropbear.mk', 'ports/openssh/openssh.mk', 'ports/ceessh/ceessh.mk', 'ports/mbedtls/mbedtls.mk', 'ports/tcc/tcc.mk', 'ports/desktop/desktop.mk') }}
+
+      - name: Build (release)
+        run: make ARCH=${{ matrix.arch }} BUILD=release all desktop
+
+      - name: The desktop's programs on this computer
+        if: matrix.arch == 'x86_64'
+        run: make test-desktop-host
+
+      - name: The desktop in CosmoOS (release)
+        run: make ARCH=${{ matrix.arch }} BUILD=release test-desktop
+
+      - name: Upload the boot's logs and its last screen (on failure)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-desktop-${{ matrix.arch }}
+          path: |
+            out/${{ matrix.arch }}-release/test-desktop/*.log
+            out/${{ matrix.arch }}-release/test-desktop/*.ppm
+          if-no-files-found: ignore
+
   # Milestone M3's acceptance (docs/roadmap-1.0.md; docs/userland/testing.md,
   # "test-busybox"): BusyBox ash runs the scripted test of every applet and
   # BusyBox's own testsuite for the named files. Release builds, a job of
