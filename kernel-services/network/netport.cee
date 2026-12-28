@@ -37,6 +37,7 @@ extern "C" {
         ready: extern "C" fn(*mut vnode, *mut file) -> u32;
         poll_wq: extern "C" fn(*mut vnode, *mut file, u32) -> *mut waitqueue;
         set_nonblock: extern "C" fn(*mut vnode, *mut file, i32) -> i32;
+        rewinds: bool;
     }
     @cvalue("KMEM_ZERO")
     const KMEM_ZERO: u32 = 1;
@@ -329,6 +330,7 @@ static mut OPS: chrdev_ops = chrdev_ops {
     ready: ready,
     poll_wq: pollWq,
     set_nonblock: setNonblock,
+    rewinds: true, // for a program whose library writes at a position, which it sets first (CeeSafe's File.writeAt)
 };
 static mut NODE: usize = 0;
 

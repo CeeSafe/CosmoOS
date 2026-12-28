@@ -125,7 +125,7 @@ static void begin(void)
     memset(&g_file, 0, sizeof(g_file));
     if (g_ops == NULL)
         EXPECT(netport_init() == 0);
-    EXPECT(g_ops->open_priv == PRIV_DEVICE);
+    EXPECT(g_ops->open_priv == PRIV_DEVICE && g_ops->rewinds);
 }
 
 static void test_line(void)

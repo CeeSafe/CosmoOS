@@ -75,6 +75,9 @@ The pull request's review found two more, both mended: a card's bridge stayed wh
 removed, or moved to another network (`test_netdev` had hidden the first by a second detach); and `porttest` emptied a
 guest's queue until the network was quiet, which a busy one never is.
 
+CeeVM's engine, the first program to use `/dev/net/port`, could not: CeeSafe's `File.writeAt` sets the file's position
+before it writes, which the device refused. It takes that now, as `/dev/null` does, and `porttest` asks for it.
+
 ## Gaps
 
 - No real `igb` card and no network but QEMU's and Hyper-V's has seen it.

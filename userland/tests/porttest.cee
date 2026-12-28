@@ -13,6 +13,7 @@ extern "C" {
     fn read(fd: i32, buf: *mut void, n: usize) -> isize;
     fn write(fd: i32, buf: *void, n: usize) -> isize;
     fn close(fd: i32) -> i32;
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64;
     fn puts(s: *CChar) -> i32;
     fn socket(family: i32, kind: i32, proto: i32) -> i32;
     fn connect(fd: i32, sa: *sockaddr, len: u32) -> i32;
@@ -338,6 +339,10 @@ unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
     }
     if (fd < 0) {
         return fail("a place on the card's network\0");
+    }
+    // CeeSafe's File.writeAt, by which CeeVM's engine speaks here, sets the position first.
+    if (lseek(fd, 0, 1) != 0 || lseek(fd, 0, 0) != 0) {
+        return fail("a position that can be set\0");
     }
     var a = station(fd, MAC_A);
     if (!dhcp(mut a, 2) || !dhcp(mut a, 5)) {
