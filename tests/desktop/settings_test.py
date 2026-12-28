@@ -32,7 +32,7 @@ def kept(d):
     """The file's lines that say something."""
     path = d.dir / "choices"
     lines = path.read_text().split("\n") if path.exists() else []
-    return dict(line.split("=", 1) for line in lines if line.strip("="))
+    return dict(line.split("=", 1) for line in lines if line.find("=") > 0)
 
 
 def check_look(d):
