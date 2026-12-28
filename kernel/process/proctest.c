@@ -382,17 +382,20 @@ bool selftest_process_reaped(const char **reason)
     struct process *p = NULL;
     CHECK(process_create_from_elf(image, image_size, argv[0], argv, NULL, NULL, &p) == 0);
     pid_t pid = p->pid;
-    /* Alive and findable, and the lookup takes its own reference. */
-    struct process *found = process_lookup(pid);
-    CHECK(found == p);
-    process_put(found);
+    /* Alive and findable, by its group and its user too, and each lookup takes its own reference. */
+    CHECK(process_lookup(pid) == p && process_group_next(p->pgid, pid - 1) == p && process_user_next(UINT32_MAX, pid - 1) == p);
+    for (int i = 0; i < 3; i++)
+        process_put(p);
 
     /* It has no parent, so exiting reaps it -- while this test still
      * holds the creation reference, so the object cannot be released
      * and the pid is still in the table. */
     CHECK(process_wait_exit(p) == 0);
-    CHECK(process_lookup(pid) == NULL);
-    process_put(p);
+    struct process *found[] = { process_group_next(p->pgid, pid - 1), process_user_next(UINT32_MAX, pid - 1), p };
+    CHECK(process_lookup(pid) == NULL && found[0] != p && found[1] != p);
+    for (int i = 0; i < 3; i++)
+        if (found[i] != NULL)
+            process_put(found[i]);
     return true;
 }
 

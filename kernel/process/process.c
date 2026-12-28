@@ -2486,12 +2486,13 @@ struct process *process_set_next(bool (*in)(const struct process *p, uint32_t id
     return NULL;
 }
 
-static bool in_group(const struct process *p, uint32_t pgid) { return p->pgid == (pid_t)pgid; }
+/* A process that was waited for is in no group and no user's any more, though it stays on the list until its last
+ * reference goes (process_lookup). */
+static bool here(const struct process *p) { return !__atomic_load_n(&p->reaped, __ATOMIC_ACQUIRE); }
+static bool in_group(const struct process *p, uint32_t pgid) { return p->pgid == (pid_t)pgid && here(p); }
 
-/* The real uid is read under the table's lock, as process_count_uid reads
- * it: setresuid writes it under the process's own, so a walk racing a uid
- * change sees the process under either id. */
-static bool of_user(const struct process *p, uint32_t ruid) { return ruid == UINT32_MAX || p->cred.ruid == ruid; }
+/* The real uid is read under the table's lock, as process_count_uid does; setresuid writes it under the process's own. */
+static bool of_user(const struct process *p, uint32_t ruid) { return (ruid == UINT32_MAX || p->cred.ruid == ruid) && here(p); }
 
 struct process *process_group_next(pid_t pgid, pid_t after)
 {
