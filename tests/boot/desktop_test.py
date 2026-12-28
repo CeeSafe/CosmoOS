@@ -210,7 +210,8 @@ def check(args, results):
         # It copies its words, and the Terminal, which has Super+V, takes them.
         press(sock, "c")
         time.sleep(1.0)
-        s.click(*s.look().dock()[2])   # which has moved: the Linux program has its place in the dock
+        # The Linux program has its place in the dock, which is in the middle of the screen: the others went half a step left.
+        s.click(icons[2][0] - (icons[1][0] - icons[0][0]) // 2, icons[2][1])
         time.sleep(1.0)
         press(sock, *typed("echo "))
         s.keys("ctrl", "shift", "v")
