@@ -197,7 +197,7 @@ def check(args, results):
         # f. A Linux program (tests/linux/lxwin.c) from a folder that stands for a distribution, by linux-run and the launcher.
         out = b.status("mkdir -p /srv/small/bin /srv/small/usr/share/applications && "
                        f"wget -q -O /srv/small/bin/lxwin http://10.0.2.2:{server.port}/lxwin && chmod 755 /srv/small/bin/lxwin && "
-                       "printf '[Desktop Entry]\\nName=Linux Window\\nExec=/bin/lxwin %U\\n' > /srv/small/usr/share/applications/lxwin.desktop && "
+                       "printf '[Desktop Entry]\\nName=Linux Window\\nExec=/bin/lxwin %%U\\n' > /srv/small/usr/share/applications/lxwin.desktop && "
                        "linux-run --menu /srv/small", "menu")
         need(out, r"^menu=0$", "linux-run --menu")
         need(out, r"^1 programs of /srv/small are in the launcher\.$", "the program in the launcher")
