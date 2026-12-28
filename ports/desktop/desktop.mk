@@ -56,28 +56,24 @@ $(JBMONO_L):
 $(CEEUI_STAMP): $(CEEUI_TAR)
 	$(Q)mkdir -p $(CEEUI_ROOT)
 	$(Q)t=$$(mktemp -d $(CEEUI_ROOT)/new.XXXXXX) && tar -xzf $(CEEUI_TAR) -C $$t --strip-components=1 && chmod 755 $$t && \
-		{ [ -d $(CEEUI_SRC) ] || mv -T $$t $(CEEUI_SRC) || [ -d $(CEEUI_SRC) ]; }
-	$(Q)ln -sfn $(notdir $(CEEUI_SRC))/ceeui $(CEEUI_ROOT)/ceeui
+		{ [ -d $(CEEUI_SRC) ] || mv -T $$t $(CEEUI_SRC) || [ -d $(CEEUI_SRC) ]; } && rm -rf "$$t"
 	$(Q)touch $@
 
-# The C of each program, once for both architectures: the pinned ceesafec makes it, and a `make dist` tree (.cee-dist)
-# has it beside the sources and no ceesafec, as with the kernel's (build/cee.mk). The desktop is the package
-# desktop/session; each other program's package has its name. It is made in a new directory and then put in its place, so
-# that two builds, one for each architecture, can come here at the same time.
+# The C of each program, once for both architectures: the pinned ceesafec makes it (scripts/desktop-c.py), and a
+# `make dist` tree (.cee-dist) has it beside the sources and no ceesafec, as with the kernel's (build/cee.mk). The desktop
+# is the package desktop/session; each other program's package has its name.
 ifneq ($(wildcard $(ROOT)/.cee-dist),)
 DESKTOP_C := $(ROOT)/desktop/c
 else
 DESKTOP_C := $(CEEUI_ROOT)/c
 
-$(DESKTOP_C)/%/main.c: $(DESKTOP_SOURCES) $(CEEUI_STAMP) $(ROOT)/scripts/cee-gen.py
+$(DESKTOP_C)/%/main.c: $(DESKTOP_SOURCES) $(CEEUI_STAMP) $(ROOT)/scripts/cee-gen.py $(ROOT)/scripts/desktop-c.py \
+		$(ROOT)/ports/desktop/desktop.mk
 	$(call log,CEE,cosmo-$*)
-	$(Q)mkdir -p $(DESKTOP_C)/$*
-	$(Q)new=$$(mktemp -d $(CEEUI_ROOT)/new.XXXXXX) && cd $(ROOT)/desktop/$(if $(filter desktop,$*),session,$*) && \
-		{ $(or $(CEESAFEC),ceesafec) build --offline --emit c -o $$new > $$new/log 2>&1 || { tail -40 $$new/log; exit 1; }; } && \
-		cp -r $$new/ceesafe $$new/*.h $$new/*.c $(DESKTOP_C)/$*/
+	$(Q)$(PYTHON) $(ROOT)/scripts/desktop-c.py $(if $(filter desktop,$*),session,$*) $(CEEUI_SRC) $(DESKTOP_C)/$*
 endif
 
-# What scripts/dist.py puts into its tree.
+# What scripts/dist.py puts into its tree, by naming its own directory as DESKTOP_C.
 .PHONY: desktop-c
 desktop-c: $(foreach p,$(DESKTOP_PROGRAMS),$(DESKTOP_C)/$(patsubst cosmo-%,%,$(notdir $(p)))/main.c)
 

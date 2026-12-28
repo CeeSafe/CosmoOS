@@ -9,7 +9,7 @@ pictures (`desktop/session/src/screen.cee`). `tests/desktop/all.py` runs all of 
 | Test | What it drives |
 |---|---|
 | `ceesafec test` in `keyboard` | the keyboard's tables, to XKB's text and back |
-| `desktop_test.py` | the desktop, with `wl.py`, a Wayland client in Python that shares no code with it |
+| `desktop_test.py` | the desktop, what a program may and may not do to it, with `wl.py`, a Wayland client in Python that shares no code with it |
 | `terminal_test.py` | the Terminal: the screen that a program's bytes leave, the bytes that keys send |
 
 Each file is a list of checks that run by themselves too: `desktop_test.py DESKTOP FONTS focus`.

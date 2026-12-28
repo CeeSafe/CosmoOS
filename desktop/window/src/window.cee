@@ -87,6 +87,10 @@ public struct Window {
     /// Keys that the program takes itself, before the board: false once it wants none (Window.ownKeys).
     raw: bool;
     strokes: Vector<Stroke>;
+    turns: Vector<Turn>;
+    turned: f32; // of the wheel, what is less than a notch
+    inX: f32;    // where the pointer is
+    inY: f32;
     /// Keys and moves that wait for the next frame, in their order (Feed.hasActed).
     later: Vector<Heard>;
 }
@@ -101,10 +105,27 @@ struct Heard {
 /// A key that went down, for a program that reads the keys itself.
 public struct Stroke {
     public number: u32;
-    public character: u32; // what it types, or would without Alt, or 0
+    public character: u32; // what it types, or would without Alt and Control, or 0
     public plain: u32;     // and without Shift
     public held: u32;      // the modifiers (cosmo_keys)
 }
+
+/// What the pointer did, for such a program: each button, each move and each notch of the wheel, in their order.
+public struct Turn {
+    public what: Turned;
+    public x: f32;
+    public y: f32;
+    public held: u32; // the modifiers
+}
+
+public enum Turned {
+    Moves,
+    Button(u32, bool), // 0 left, 1 middle, 2 right, and whether it went down
+    Wheel(bool),       // one notch, and whether down
+}
+
+/// The most of these that are kept for a program that does not ask.
+const TURNS_MOST: usize = 1024;
 
 impl Window {
     /// Opens a window. Null without a desktop, or with one that lacks what this needs.
@@ -152,6 +173,10 @@ impl Window {
             copied: Vector<u8>.create(),
             raw: false,
             strokes: Vector<Stroke>.create(),
+            turns: Vector<Turn>.create(),
+            turned: 0.0,
+            inX: 0.0,
+            inY: 0.0,
             later: Vector<Heard>.create(),
         };
         var nobody = Feed.create();
@@ -215,6 +240,15 @@ impl Window {
     public fn modifiers(borrow this) -> u32 => this.held;
 
     public fn stroke(borrow mut this) -> Stroke? => if (this.strokes.length == 0) null else this.strokes.remove(0);
+
+    /// What the pointer did next, for a program that reads the keys itself.
+    public fn turn(borrow mut this) -> Turn? => if (this.turns.length == 0) null else this.turns.remove(0);
+
+    fn act(borrow mut this, what: Turned) {
+        if (this.raw && this.turns.length < TURNS_MOST) {
+            this.turns.push(Turn { what: what, x: this.inX, y: this.inY, held: this.held });
+        }
+    }
 
     public fn setTitle(borrow mut this, title: StringView) {
         this.link.begin(TOP, 2);
@@ -583,18 +617,21 @@ impl Window {
                 this.pointerIn = a.uint();
                 let _ = a.uint();
                 this.shape = 0;
-                feed.moveTo(a.fixed(), a.fixed());
+                this.moved(mut feed, a.fixed(), a.fixed());
             }
             1 => { feed.moveTo(-1.0, -1.0); }
             2 => {
                 let _ = a.uint();
-                feed.moveTo(a.fixed(), a.fixed());
+                this.moved(mut feed, a.fixed(), a.fixed());
             }
             3 => {
                 this.serial = a.uint();
                 let _ = a.uint();
                 let button = a.uint();
                 let down = a.uint() == 1;
+                if (button >= 0x110 && button <= 0x112) {
+                    this.act(Turned.Button(if (button == 0x110) 0 else 0x113 - button, down));
+                }
                 if (button == 0x110 || button == 0x111) {
                     feed.button(button == 0x111, down);
                 }
@@ -602,11 +639,26 @@ impl Window {
             4 => {
                 let _ = a.uint();
                 let along = a.uint() == 0;
-                let far = a.fixed() * 3.0;
+                let come = a.fixed();
+                let far = come * 3.0;
+                if (along) {
+                    this.turned += come / 15.0;
+                    while (this.turned.abs() >= 1.0 && this.turned.abs() < 1000.0) {
+                        this.act(Turned.Wheel(this.turned > 0.0));
+                        this.turned -= if (this.turned > 0.0) 1.0 else -1.0;
+                    }
+                }
                 feed.wheel(if (along) 0.0 else -far, if (along) -far else 0.0);
             }
             _ => {}
         }
+    }
+
+    fn moved(borrow mut this, feed: borrow mut Feed, x: f32, y: f32) {
+        feed.moveTo(x, y);
+        this.inX = x;
+        this.inY = y;
+        this.act(Turned.Moves);
     }
 
     fn keyboard(borrow mut this, feed: borrow mut Feed, number: u16, a: borrow mut Arguments) {
@@ -664,7 +716,7 @@ impl Window {
         let character = this.keys.typed(key, this.held);
         let plain = this.keys.plain(key);
         if (this.raw) {
-            let meant = this.keys.typed(key, this.held & (0xffffffff ^ ALT));
+            let meant = this.keys.typed(key, this.held & (0xffffffff ^ (ALT | CONTROL)));
             this.strokes.push(Stroke { number: key, character: meant, plain: plain, held: this.held });
             return;
         }
