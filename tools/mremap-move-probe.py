@@ -24,7 +24,9 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SUBJECT = "linux: mremap moves a mapping that has no room to grow where it is"
+# The commits that --old takes back, the newest first.
+SUBJECTS = ("linux: a mapping that moves keeps its turns, moves down from the end, and says when it could not",
+            "linux: mremap moves a mapping that has no room to grow where it is")
 
 
 def main() -> int:
@@ -42,12 +44,12 @@ def main() -> int:
     subprocess.run(["git", "-C", str(ROOT), "worktree", "add", "--detach", str(tree), a.tree], check=True,
                    stdout=subprocess.DEVNULL)
     try:
-        if a.old:
+        for subject in SUBJECTS if a.old else ():
             sha = subprocess.check_output(
-                ["git", "-C", str(ROOT), "log", "-1", "--format=%H", "--fixed-strings", f"--grep={SUBJECT}", a.tree],
+                ["git", "-C", str(ROOT), "log", "-1", "--format=%H", "--fixed-strings", f"--grep={subject}", a.tree],
                 text=True).strip()
             if not sha:
-                sys.exit(f"no commit '{SUBJECT}' reachable from {a.tree}")
+                sys.exit(f"no commit '{subject}' reachable from {a.tree}")
             patch = subprocess.check_output(["git", "-C", str(ROOT), "show", "--format=", sha, "--", "kernel", "compat"])
             subprocess.run(["git", "-C", str(tree), "apply", "-R"], input=patch, check=True)
         make = "gmake" if sys.platform == "darwin" else "make"
