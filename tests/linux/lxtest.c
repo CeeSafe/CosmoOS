@@ -2959,7 +2959,7 @@ int main(int argc, char **argv)
         CHECK(gw[0] == 0xA5A5);                                  /* first page intact */
         CHECKV(sc3(LX_mprotect, gp + 4096, 4096, LX_PROT_READ) == -12, 0);   /* -ENOMEM: unmapped */
         CHECKV(sc2(LX_munmap, gp, 4096) == 0, 0);
-        /* blocked grow: a different-prot mapping right after -> -ENOMEM, even MAYMOVE */
+        /* blocked grow: a different-prot mapping right after -> -ENOMEM, and with MAYMOVE another place */
         long ba = sc6(LX_mmap, 0x31000000000UL, 4096, LX_PROT_READ | LX_PROT_WRITE,
                       LX_MAP_PRIVATE | LX_MAP_ANONYMOUS | LX_MAP_FIXED, -1, 0);
         CHECKV(ba == 0x31000000000L, ba);
@@ -2967,8 +2967,48 @@ int main(int argc, char **argv)
                       LX_MAP_PRIVATE | LX_MAP_ANONYMOUS | LX_MAP_FIXED, -1, 0);
         CHECKV(bb == ba + 4096, bb);
         CHECKV(sc5(LX_mremap, ba, 4096, 8192, 0, 0) == -12, 0);                    /* -ENOMEM */
-        CHECKV(sc5(LX_mremap, ba, 4096, 8192, LX_MREMAP_MAYMOVE, 0) == -12, 0);    /* never moves */
-        CHECKV(sc2(LX_munmap, ba, 4096) == 0 && sc2(LX_munmap, ba + 4096, 4096) == 0, 0);
+        *(volatile unsigned int *)ba = 0x5A5A;
+        long mv = sc5(LX_mremap, ba, 4096, 8192, LX_MREMAP_MAYMOVE, 0);
+        CHECKV(mv > 0 && mv != ba && (mv & 4095) == 0, mv);
+        volatile unsigned int *mw = (unsigned int *)mv;
+        CHECKV(mw[0] == 0x5A5A && mw[1024] == 0, mw[0]);                   /* what it held, and zeros after it */
+        mw[1024] = 7;
+        CHECKV(sc3(LX_mprotect, ba, 4096, LX_PROT_READ) == -12, 0);        /* nothing is left at the old place */
+        CHECKV(sc2(LX_munmap, mv, 8192) == 0 && sc2(LX_munmap, ba + 4096, 4096) == 0, 0);
+        /* a large one of which little was touched, that may only be read: its pages come along, and its protection */
+        long la = sc6(LX_mmap, 0x31000000000UL, 512ul << 20, LX_PROT_READ | LX_PROT_WRITE,
+                      LX_MAP_PRIVATE | LX_MAP_ANONYMOUS | LX_MAP_FIXED, -1, 0);
+        CHECKV(la == 0x31000000000L, la);
+        long lb = sc6(LX_mmap, la + (512l << 20), 4096, 0, LX_MAP_PRIVATE | LX_MAP_ANONYMOUS | LX_MAP_FIXED, -1, 0);
+        CHECKV(lb == la + (512l << 20), lb);
+        static const long touched[] = { 0, 3 << 20, (200l << 20) + 4096, (512l << 20) - 4096 };
+        for (int i = 0; i < 4; i++)
+            *(volatile long *)(la + touched[i]) = touched[i] + 1;
+        CHECKV(sc3(LX_mprotect, la, 512ul << 20, LX_PROT_READ) == 0, 0);
+        mv = sc5(LX_mremap, la, 512ul << 20, 600ul << 20, LX_MREMAP_MAYMOVE, 0);
+        CHECKV(mv > 0 && mv != la, mv);
+        for (int i = 0; i < 4; i++)
+            CHECKV(*(volatile long *)(mv + touched[i]) == touched[i] + 1, i);
+        CHECKV(sc2(LX_pipe2, mv, 0) == -14, 0);                     /* it may still not be written */
+        CHECKV(sc2(LX_munmap, mv, 600ul << 20) == 0 && sc2(LX_munmap, lb, 4096) == 0, 0);
+        /* a mapping with a neighbour like it on either side, of which the kernel may make one: it is resized as if alone */
+        long pa = sc6(LX_mmap, 0x31000000000UL, 6 * 4096, LX_PROT_READ | LX_PROT_WRITE,
+                      LX_MAP_PRIVATE | LX_MAP_ANONYMOUS | LX_MAP_FIXED, -1, 0);
+        CHECKV(pa == 0x31000000000L, pa);
+        volatile unsigned int *pw = (unsigned int *)pa;
+        for (int i = 0; i < 6; i++)
+            pw[i * 1024] = 100 + i;
+        CHECKV(sc5(LX_mremap, pa + 4096, 2 * 4096, 3 * 4096, 0, 0) == -12, 0);
+        CHECKV(sc5(LX_mremap, pa + 4096, 2 * 4096, 2 * 4096, 0, 0) == pa + 4096, 0);
+        mv = sc5(LX_mremap, pa + 4096, 2 * 4096, 3 * 4096, LX_MREMAP_MAYMOVE, 0);
+        mw = (unsigned int *)mv;
+        CHECKV(mv > 0 && mw[0] == 101 && mw[1024] == 102 && mw[2048] == 0, mv);
+        CHECKV(pw[0] == 100 && pw[3 * 1024] == 103 && pw[5 * 1024] == 105, pw[0]);                 /* the neighbours stay */
+        CHECKV(sc3(LX_mprotect, pa + 2 * 4096, 4096, LX_PROT_READ) == -12, 0);
+        CHECKV(sc5(LX_mremap, pa + 3 * 4096, 2 * 4096, 4096, 0, 0) == pa + 3 * 4096, 0);           /* smaller */
+        CHECKV(sc3(LX_mprotect, pa + 4 * 4096, 4096, LX_PROT_READ) == -12 && pw[5 * 1024] == 105, 0);
+        CHECKV(sc5(LX_mremap, pa + 3 * 4096, 4096, 2 * 4096, 0, 0) == pa + 3 * 4096 && pw[4 * 1024] == 0, 0);   /* and back */
+        CHECKV(sc2(LX_munmap, mv, 3 * 4096) == 0 && sc2(LX_munmap, pa, 6 * 4096) == 0, 0);
         /* errors: FIXED, a non-page-aligned old_addr, and an unmapped address */
         CHECKV(sc5(LX_mremap, 0x31000000000UL, 4096, 8192, LX_MREMAP_FIXED, 0x33000000000UL) == -22, 0);
         CHECKV(sc5(LX_mremap, 0x32000000001UL, 4096, 8192, 0, 0) == -22, 0);   /* unaligned */

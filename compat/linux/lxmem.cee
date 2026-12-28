@@ -134,6 +134,7 @@ extern "C" {
     fn process_current() -> *mut process;
     fn user_range_ok(addr: u64, len: usize) -> bool;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
     fn is_page_aligned(x: u64) -> bool;
     fn page_align_up(x: u64) -> u64;
     fn user_mmap_base(space: *vm_space) -> u64;
@@ -161,6 +162,7 @@ extern "C" {
     ) -> bool;
     fn arch_mmu_unmap(ctx: *mut arch_mmu_context, va: usize, len: usize) -> i32;
     fn vm_swap_drop(space: *mut vm_space, base: u64, size: u64);
+    fn vm_swap_pages(space: *mut vm_space) -> u64;
     fn vm_swap_out(space: *mut vm_space, base: u64, size: u64);
     fn arch_mmu_absent_span(ctx: *arch_mmu_context, va: usize) -> usize;
     fn user_shootdown(space: *mut vm_space, va: usize, len: usize);
@@ -549,7 +551,8 @@ unsafe fn munmap(a: *mut syscall_args) -> i64 {
     return vm_user_unmap(space(), addr, len, 0) as i64;
 }
 
-/// mremap: resize a whole anonymous mapping in place (grow or shrink). See docs/audit/next-subsystem-mremap.md.
+/// mremap: resize a whole anonymous mapping, in place where there is room and with MREMAP_MAYMOVE elsewhere. See
+/// docs/audit/next-subsystem-mremap.md and docs/audit/2026-12-28-mremap-move-report.md.
 ///
 /// Safety: the dispatcher's.
 @export("lx_mremap")
@@ -579,10 +582,104 @@ unsafe fn mremap(a: *mut syscall_args) -> i64 {
     let newSize = truncate<usize>(page_align_up(rawNew));
     // vm_user_remap finds and validates the mapping (whole anonymous region) and resizes it -- all guarding the space
     // lock -- so even an equal-size request reports -EFAULT for an unmapped address rather than a bogus success. A
-    // concurrent munmap/MAP_FIXED cannot slip a different mapping into the range mid-resize. MAYMOVE is accepted but
-    // never relocates: a grow the space after cannot absorb is -ENOMEM (realloc falls back to allocate-copy-free).
-    let rc = vm_user_remap(space(), oldAddr, oldSize, newSize);
+    // concurrent munmap/MAP_FIXED cannot slip a different mapping into the range mid-resize.
+    var rc = vm_user_remap(space(), oldAddr, oldSize, newSize);
+    if (rc == -EINVAL) {
+        rc = resizePart(oldAddr, oldSize, newSize);
+    }
+    if (rc == -ENOMEM && newSize > oldSize && (flags & LX_MREMAP_MAYMOVE) != 0) {
+        return relocate(oldAddr, oldSize, newSize);
+    }
     return if (rc != 0) rc as i64 else truncate<i64>(oldAddr);
+}
+
+/// A mapping that has become one region with a neighbour like it (vmm.h), so that it is a part of what is there: made
+/// smaller by taking its end away, and larger by a new mapping behind it. -ENOMEM where that place is taken, -EINVAL for
+/// a range that is not all of one anonymous region. What another thread does to the range meanwhile stands: each step is
+/// one that the program could have asked for by itself.
+/// Safety: as relocate.
+unsafe fn resizePart(old: u64, oldSize: usize, newSize: usize) -> i32 {
+    let sp = space();
+    let lock = borrow mut Ptr.toBorrowMut(sp).lock as *mut spinlock_t;
+    let st = spin_lock_irqsave(lock);
+    let r = regionAbove(old) as *vm_region;
+    var prot = 0u32;
+    var part = false;
+    if (!r.isNull()) {
+        let m = Ptr.toBorrow(r);
+        prot = m.prot;
+        part = m.kind == VM_REGION_ANON && (m.flags & VM_REGION_QUIESCED) == 0 && m.base <= old && old + oldSize as u64 <= m.base + m.size as u64;
+    }
+    spin_unlock_irqrestore(lock, st);
+    if (!part || !user_range_ok(old, newSize)) {
+        return -EINVAL;
+    }
+    if (newSize < oldSize) {
+        return vm_user_unmap(sp, old + newSize as u64, oldSize - newSize, 0);
+    }
+    if (newSize == oldSize) {
+        return 0;
+    }
+    let rc = vm_user_map_anon(sp, old + oldSize as u64, newSize - oldSize, prot, 0, "mmap\0".ptr as *CChar);
+    return if (rc == -EEXIST) -ENOMEM else rc;
+}
+
+/// The mapping again at another place, larger: a new one, what the old one holds copied into it, and then the old one
+/// goes. Until then both are there, and a failure leaves the old one as it was. A page that was never touched is not
+/// copied, and stays so. What another thread writes to the old place meanwhile may be lost, and what it writes after
+/// this is a fault: as on Linux, only the caller knows the new place.
+/// Safety: an anonymous mapping of the caller's (vm_user_remap or resizePart has looked), page-aligned sizes.
+unsafe fn relocate(old: u64, oldSize: usize, newSize: usize) -> i64 {
+    let sp = space();
+    let s = Ptr.toBorrowMut(sp);
+    let lock = borrow mut s.lock as *mut spinlock_t;
+    let mmu = borrow mut s.mmu as *mut arch_mmu_context;
+    var st = spin_lock_irqsave(lock);
+    let r = regionAbove(old);
+    let prot = if (r.isNull()) 0u32 else Ptr.toBorrow(r as *vm_region).prot;
+    spin_unlock_irqrestore(lock, st);
+    if ((prot & VM_PROT_READ) == 0) {
+        return -ENOMEM as i64; // what can't be read can't be copied
+    }
+    let buffer = kzalloc(truncate<usize>(PAGE));
+    if (buffer.isNull()) {
+        return -ENOMEM as i64;
+    }
+    var base: u64 = 0;
+    var rc = vm_user_map_anon_free(sp, user_mmap_base(sp as *vm_space), newSize, VM_PROT_RW, 0, "mmap\0".ptr as *CChar, borrow mut base as *mut u64);
+    if (rc != 0) {
+        kfree(buffer);
+        return rc as i64;
+    }
+    var at: u64 = 0;
+    while (at < oldSize as u64) {
+        st = spin_lock_irqsave(lock);
+        // What is in no table was never touched, or is swapped out.
+        let absent = if (vm_swap_pages(sp) > 0) 0usize else arch_mmu_absent_span(mmu as *arch_mmu_context, truncate<usize>(old + at));
+        spin_unlock_irqrestore(lock, st);
+        if (absent > 0) {
+            at += absent as u64;
+            continue;
+        }
+        rc = copy_from_user(buffer, old + at, truncate<usize>(PAGE));
+        if (rc == 0) {
+            rc = copy_to_user(base + at, buffer as *void, truncate<usize>(PAGE));
+        }
+        if (rc != 0) {
+            break;
+        }
+        at += PAGE;
+    }
+    kfree(buffer);
+    if (rc == 0 && prot != VM_PROT_RW) {
+        rc = vm_user_protect(sp, base, newSize, prot);
+    }
+    if (rc != 0) {
+        let _ = vm_user_unmap(sp, base, newSize, 0);
+        return rc as i64;
+    }
+    let _ = vm_user_unmap(sp, old, oldSize, 0);
+    return truncate<i64>(base);
 }
 
 /// System V shared memory (shmget/shmat/shmdt/shmctl). A segment is an anonymous ramfs file (kernel/ipc/shm.cee) that

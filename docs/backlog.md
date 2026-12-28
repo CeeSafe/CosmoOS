@@ -231,7 +231,7 @@ Open lines (struck lines are not counted):
 - **LX-6** correctness, M. Setting the wall clock does not re-arm absolute `CLOCK_REALTIME` sleeps, futex waits and timers, nor cancel `TFD_TIMER_CANCEL_ON_SET`.
 - ~~**LX-7** usability, M. No netlink (`AF_NETLINK` rtnetlink): BusyBox `ip` stays off and Linux programs cannot enumerate interfaces that way.~~ Done 2026-12-23 (`netlink`): interfaces, addresses, routes and neighbours read, changed and told of; what it leaves out is in docs/audit/2026-12-23-netlink-report.md. BusyBox's `ip` stays off, since the image has its own.
 - ~~**LX-8** usability, S. `setsockopt` took TCP's common options and refused `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_BROADCAST`, `SO_REUSEPORT`, `IPV6_V6ONLY`, `IP_TTL`, `IPV6_UNICAST_HOPS`, `IP_TOS` and a datagram socket's `SO_SNDBUF` and `SO_RCVBUF`.~~ Done 2026-12-23 in three units (docs/audit/2026-12-23-linux-sockets-report.md, 2026-12-23-dual-stack-report.md, 2026-12-23-socket-options-report.md).
-- **LX-9** usability, S. `mremap`: no relocation, `MREMAP_FIXED`, file-backed or sub-range cases.
+- **LX-9** nice-to-have, S. `mremap`: no `MREMAP_FIXED` or file-backed cases, and a move copies instead of moving the pages. (It moves since 2026-12-28, `mremap-move`, docs/audit/2026-12-28-mremap-move-report.md.)
 - ~~**LX-10** usability, S. No memfd sealing (`F_ADD_SEALS`).~~ Done 2026-12-24 (`image-storage`).
 - **LX-11** usability, L. `/proc` and `/sys` are partial; no real distribution userland validated (Linux phase 4).
 - **LX-12** usability, M. termios: most flags and control characters are accepted and ignored.

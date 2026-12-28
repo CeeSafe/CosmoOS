@@ -357,7 +357,8 @@ described where the native object it reaches is:
 table's). `fork` 57, `vfork` 58 and `execve` 59 left this list with
 roadmap M3 (the rows above), `sysinfo` 99 with the sysinfo unit. These are `lx_nosys`, not `lx_unknown`: they are
 known and refused, so they are not counted as unknown. `mremap` 25 has
-an entry (`lx_mremap`) since the mremap unit;
+an entry (`lx_mremap`) since the mremap unit, and moves a mapping with
+`MREMAP_MAYMOVE` since `mremap-move` (LX-9);
 `sendmsg` 46 and `recvmsg` 47 have entries since the unix-sockets unit,
 `select` 23 and `pselect6` 270 / 72 since the device-readiness unit. `msync` 26 has an entry since
 the file-regions unit (the `mmap` row above).
