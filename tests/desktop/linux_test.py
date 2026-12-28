@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""A Linux program's window, on this computer where that is Linux.
+
+    linux_test.py LXWIN DESKTOP FONTS [CHECK...]
+
+LXWIN is tests/linux/lxwin.c built. In CosmoOS tests/boot/desktop_test.py starts it from the launcher.
+"""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from desktop_test import checks_of, run, same  # noqa: E402
+from files_test import wait  # noqa: E402
+
+LXWIN = ""
+RUN = Path(__file__).resolve().parents[2] / "ports" / "desktop" / "linux-run"
+C, V, Q, SUPER, SPACE = 46, 47, 16, 125, 57
+
+
+def check_window(d):
+    """It opens, hears the keys, and copies and pastes with the others."""
+    first = d.start(LXWIN, WAYLAND_DISPLAY=os.path.basename(d.path))
+    wait(lambda: d.shot().at(450, 250) == (0, 0xc0, 0x4f), "its window")
+    d.key(C)
+    said = d.dir / "program0"
+    wait(lambda: "copied" in said.read_text(), "what it copied")
+    second = d.start(LXWIN, WAYLAND_DISPLAY=os.path.basename(d.path))
+    wait(lambda: "shown" in (d.dir / "program1").read_text(), "another")
+    d.key(V)
+    wait(lambda: "pasted from a Linux program" in (d.dir / "program1").read_text(), "the first one's words")
+    d.key(Q)
+    wait(lambda: second.poll() is not None, "the end of the second")
+    d.key(Q)
+    wait(lambda: first.poll() is not None, "the end of the first")
+    assert (first.returncode, second.returncode) == (0, 0), (said.read_text(), first.returncode, second.returncode)
+
+
+def check_launcher(d):
+    """A program that is installed for this person while the desktop runs is in the launcher when that is opened next."""
+    d.key(SUPER, SPACE)
+    d.type("ne")
+    d.key(1)
+    own = d.dir / ".local/share/applications"
+    own.mkdir(parents=True)
+    (own / "new.desktop").write_text(f"[Desktop Entry]\nName=Newcomer\nExec=touch {d.dir}/ran\n")
+    d.key(SUPER, SPACE)
+    d.type("newc\n")
+    wait(lambda: (d.dir / "ran").exists(), "the new program")
+
+
+def check_menu(d):
+    """linux-run offers the programs of a folder in the launcher, those with a window, and forgets those that have gone."""
+    root = d.dir / "root"
+    entries = {
+        "one": "[Desktop Entry]\nType=Application\nName=One's\nName[de]=Eins\nExec=lxwin --new %U\n[Desktop Action x]\nExec=no\nName=No\n",
+        "two": "[Desktop Entry]\nName=Two\nExec=two\nStartupWMClass=Zwei\n",
+        "top": "[Desktop Entry]\nName=Top\nExec=top\nTerminal=true\n",
+        "hid": "[Desktop Entry]\nName=Hid\nExec=hid\nNoDisplay=true\n",
+    }
+    (root / "usr/share/applications").mkdir(parents=True)
+    for name, text in entries.items():
+        (root / "usr/share/applications" / f"{name}.desktop").write_text(text)
+    menu = d.dir / ".local/share/applications"
+    menu.mkdir(parents=True)
+    (menu / "mine.desktop").write_text("[Desktop Entry]\nName=Mine\nExec=mine\n")
+
+    def offered():
+        p = subprocess.run(["sh", str(RUN), "--menu", str(root)], env={"PATH": os.environ["PATH"], "HOME": str(d.dir)},
+                           capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr
+        return p.stdout, sorted(f.name for f in menu.iterdir())
+
+    same(offered(), (f"2 programs of {root} are in the launcher.\n", ["linux-one.desktop", "linux-two.desktop", "mine.desktop"]), "at first")
+    same((menu / "linux-one.desktop").read_text(), "[Desktop Entry]\nType=Application\nName=One's\n"
+         f"Exec=linux-run {root} lxwin --new\nStartupWMClass=one\nX-Linux-Root={root}\n", "one of them")
+    same("StartupWMClass=Zwei" in (menu / "linux-two.desktop").read_text(), True, "its own name")
+    (root / "usr/share/applications/two.desktop").unlink()
+    same(offered()[1], ["linux-one.desktop", "mine.desktop"], "after one has gone")
+    for wrong in (["/"], ["/no/such/folder"], [], ["--menu"], ["--other", str(root)]):
+        assert subprocess.run(["sh", str(RUN), *wrong], capture_output=True).returncode != 0, wrong
+
+
+if __name__ == "__main__":
+    LXWIN = os.path.abspath(sys.argv[1])
+    sys.exit(run(sys.argv[2], sys.argv[3], checks_of(globals()), sys.argv[4:], "linux"))

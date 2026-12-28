@@ -193,7 +193,36 @@ def check(args, results):
             raise Fail("Files runs on after its window was closed")
         results.append("e. Super+W closed Files, and its program ended")
 
-        # f. The end of it.
+        # f. A Linux program (tests/linux/lxwin.c) from a folder that stands for a distribution, by linux-run and the launcher.
+        out = b.status("mkdir -p /srv/small/bin /srv/small/usr/share/applications && cp /tests/linux/lxwin /srv/small/bin/ && "
+                       "printf '[Desktop Entry]\\nName=Linux Window\\nExec=/bin/lxwin %U\\n' > /srv/small/usr/share/applications/lxwin.desktop && "
+                       "linux-run --menu /srv/small", "menu")
+        need(out, r"^menu=0$", "linux-run --menu")
+        need(out, r"^1 programs of /srv/small are in the launcher\.$", "the program in the launcher")
+        s.keys("meta_l", "spc")
+        time.sleep(0.5)
+        press(sock, *typed("linux\n"))
+        green = s.until(lambda s: s.dots.find(bytes((0, 0xc0, 0x4f)) * 40) >= 0, "the Linux program's window", 40.0)
+        if not green:
+            raise Fail("no green window")
+        # It copies its words, and the Terminal, which has Super+V, takes them.
+        press(sock, "c")
+        time.sleep(1.0)
+        s.click(*icons[2])
+        time.sleep(1.0)
+        press(sock, *typed("echo "))
+        s.keys("meta_l", "v")
+        time.sleep(0.5)
+        press(sock, *typed(" > /tmp/pasted\n"))
+        for _ in range(40):
+            out = b.run("cat /tmp/pasted 2>/dev/null")
+            if "Linux program" in out:
+                break
+            time.sleep(0.5)
+        need(out, r"^from a Linux program$", "what the Linux program copied, in the Terminal")
+        results.append("f. a Linux program from a folder: linux-run put it into the launcher, it opened, and the Terminal pasted what it copied")
+
+        # g. The end of it.
         s.keys("meta_l", "shift", "q")
         scale = cell_scale(b.text(), w, h)
         lines = screen_until(sock, shot, load_face(), w, h, scale, lambda ls: any("cosmo-desktop" in ln for ln in ls), 30.0)
@@ -207,11 +236,11 @@ def check(args, results):
         if left:
             raise Fail(f"still running after the desktop's end: {left}")
         said = b.run("cat /tmp/desktop.log").replace("cat /tmp/desktop.log", "")
-        results.append("f. Super+Shift+Q ended the desktop and every program of it, and the console's text was back on the screen")
+        results.append("g. Super+Shift+Q ended the desktop and every program of it, and the console's text was back on the screen")
         if "panic" in said:
             raise Fail(f"the desktop said: {said[-800:]!r}")
 
-        # g. With a login, where that is chosen. (The live system has none: a login shell on the console is what one gives.)
+        # h. With a login, where that is chosen. (The live system has none: a login shell on the console is what one gives.)
         login = "sh -l -c 'echo after-it' < /dev/console > /tmp/login.log 2>&1"
         need(b.run(login + "; cat /tmp/login.log"), r"^after-it$", "a login shell without the desktop")
         b.run("sh -c 'echo start=yes >> ~/.config/cosmo/desktop.conf'")
@@ -226,7 +255,7 @@ def check(args, results):
                 break
             time.sleep(0.5)
         need(out, r"^after-it$", "the login shell after the desktop")
-        results.append("g. a login shell on the console started the desktop once that was chosen, and was there when it was left")
+        results.append("h. a login shell on the console started the desktop once that was chosen, and was there when it was left")
         rc = b.finish()
         if rc != install_test.EXIT_SUCCESS:
             raise Fail(f"QEMU exit code {rc}")

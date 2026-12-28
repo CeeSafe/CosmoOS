@@ -34,7 +34,7 @@ DESKTOP_STAGE    := $(DESKTOP_DIR)/stage
 DESKTOP_SHARE    := $(DESKTOP_STAGE)/usr/share
 DESKTOP_SOURCES  := $(wildcard $(ROOT)/desktop/*/ceesafe.* $(ROOT)/desktop/*/src/*.cee)
 DESKTOP_PROGRAMS := $(addprefix $(DESKTOP_DIR)/cosmo-,desktop files settings terminal)
-DESKTOP_FILES    := $(addprefix $(ROOT)/ports/desktop/,package files.desktop settings.desktop terminal.desktop)
+DESKTOP_FILES    := $(addprefix $(ROOT)/ports/desktop/,package linux-run files.desktop settings.desktop terminal.desktop)
 
 $(CEEUI_TAR):
 	$(Q)$(PYTHON) $(ROOT)/scripts/fetch-pinned.py $@ $(CEEUI_SHA256) $(CEEUI_URL) $(PINNED_MIRROR)/$(notdir $@)
@@ -92,6 +92,7 @@ $(DESKTOP_STAGE)/.stamp: $(DESKTOP_PROGRAMS) $(CEEUI_STAMP) $(INTER_TTF) $(INTER
 		$(OBJCOPY) --strip-all --remove-section=.note --remove-section=.comment $(DESKTOP_DIR)/$$p $(DESKTOP_STAGE)/usr/bin/$$p || exit 1; \
 	done
 	$(Q)cp $(ROOT)/ports/desktop/*.desktop $(DESKTOP_SHARE)/applications/
+	$(Q)cp $(ROOT)/ports/desktop/linux-run $(DESKTOP_STAGE)/usr/bin/
 	$(Q)cp $(INTER_TTF) $(DESKTOP_SHARE)/fonts/cosmo/Inter.ttf
 	$(Q)cp $(INTER_L) $(DESKTOP_SHARE)/fonts/cosmo/Inter-LICENSE.txt
 	$(Q)cp $(JBMONO_TTF) $(DESKTOP_SHARE)/fonts/cosmo/JetBrainsMono.ttf

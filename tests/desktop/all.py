@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """all.py - the desktop's programs built for this computer and tested on it (make test-desktop-host;
 docs/desktop/testing.md): the tests of each package of desktop/ (ceesafec test), and then the desktop and its three
-programs, drawn into memory, by clients and pictures (the other files here). The four test files run at the same time."""
+programs, drawn into memory, by clients and pictures (the other files here). The five test files run at the same time."""
 import argparse
 import os
 import shutil
@@ -30,6 +30,7 @@ def main():
     ap.add_argument("--ceesafec", default="ceesafec")
     ap.add_argument("--inter", required=True, help="Inter's variable font")
     ap.add_argument("--mono", required=True, help="JetBrains Mono's variable font")
+    ap.add_argument("--lxwin", help="tests/linux/lxwin.c built, where this computer runs it")
     ap.add_argument("--workdir", required=True)
     args = ap.parse_args()
     work = Path(args.workdir).resolve()
@@ -48,6 +49,7 @@ def main():
     desktop, faces = built["cosmo-desktop"], str(fonts)
     tests = [["desktop_test.py", desktop, faces]]
     tests += [[f"{name}_test.py", built[f"cosmo-{name}"], desktop, faces] for name in ("terminal", "files", "settings")]
+    tests.append(["linux_test.py", args.lxwin or "none", desktop, faces, *([] if args.lxwin else ["launcher", "menu"])])
     with ThreadPoolExecutor(min(len(tests), os.cpu_count() or 1)) as pool:
         good = all(list(pool.map(lambda t: run(t[0], [sys.executable, str(HERE / t[0]), *t[1:]]), tests)))
     print(f"test-desktop-host: {'PASS' if good else 'FAIL'} in {time.monotonic() - T0:.1f}s")

@@ -1,5 +1,5 @@
-// apps.cee - The programs that the dock and the launcher offer: the .desktop files of /usr/share/applications, as other
-// desktops keep them, with three keys of our own: X-Cosmo-Symbol, a picture's name, X-Cosmo-Colors, its two colours, and
+// apps.cee - The programs that the dock and the launcher offer: the .desktop files of /usr/share/applications, and the
+// person's own in ~/.local/share/applications, as other desktops keep them, with three keys of our own: X-Cosmo-Symbol, a picture's name, X-Cosmo-Colors, its two colours, and
 // X-Cosmo-Dock, whether the dock always has it.
 
 import cosmo_look;
@@ -8,6 +8,26 @@ const APPLICATIONS: StringView = "/usr/share/applications";
 
 /// Reads them, in the order of their names in the directory, those for the dock first.
 fn findApps(directory: StringView) -> Vector<App> {
+    var apps = Vector<App>.create();
+    addApps(directory, mut apps);
+    return apps;
+}
+
+/// Where a person's own are.
+fn ownApplications() -> String {
+    var path = String.from("");
+    if (Environment.variable("XDG_DATA_HOME") is Some(place) && place.startsWith("/")) {
+        path.append(place);
+    } else {
+        path.append(Environment.variable("HOME") ?? "/root");
+        path.append("/.local/share");
+    }
+    path.append("/applications");
+    return path;
+}
+
+/// Those of one more directory, after the ones that are there.
+fn addApps(directory: StringView, apps: borrow mut Vector<App>) {
     var names = Vector<String>.create();
     if (Directory.list(directory) is Ok(entries)) {
         for (e in entries.view()) {
@@ -18,7 +38,6 @@ fn findApps(directory: StringView) -> Vector<App> {
         }
     }
     names.viewMut().sortBy((a, b) => a.view().compare(b.view()));
-    var apps = Vector<App>.create();
     for (dock in [true, false]) {
         for (name in names.view()) {
             var path = String.from(directory);
@@ -33,7 +52,6 @@ fn findApps(directory: StringView) -> Vector<App> {
             }
         }
     }
-    return apps;
 }
 
 /// One file. Null for one that is not a program with a window.

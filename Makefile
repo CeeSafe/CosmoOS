@@ -742,10 +742,12 @@ test-ports: $(IMAGE) $(SERVER_INDEX) $(ZLIB_TAR) $(CSC_TAR)
 DISPLAY_SIZE ?= 1920x1080
 # The desktop (docs/desktop/testing.md): its programs on this computer, drawn into memory and read with a client of the
 # test's own (test-desktop-host), and the package on the live system, by what the screen shows (test-desktop).
-test-desktop-host: $(CEEUI_STAMP) $(INTER_TTF) $(JBMONO_TTF)
+# A Linux program's window is tried on this computer where that is Linux of the same architecture.
+LXWIN_HERE := $(if $(filter Linux-$(ARCH),$(HOST_OS)-$(HOST_ARCH)),$(LINUX_TEST_OUT)/lxwin.elf)
+test-desktop-host: $(CEEUI_STAMP) $(INTER_TTF) $(JBMONO_TTF) $(LXWIN_HERE)
 	$(Q)$(PYTHON) $(ROOT)/scripts/desktop-c.py --link $(CEEUI_SRC)
 	$(Q)$(PYTHON) $(ROOT)/tests/desktop/all.py --ceesafec $(or $(CEESAFEC),ceesafec) --inter $(INTER_TTF) --mono $(JBMONO_TTF) \
-		--workdir $(ROOT)/out/test-desktop-host
+		$(if $(LXWIN_HERE),--lxwin $(LXWIN_HERE)) --workdir $(ROOT)/out/test-desktop-host
 
 test-desktop: $(IMAGE) $(DESKTOP_REPO)/INDEX
 	$(Q)QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) \

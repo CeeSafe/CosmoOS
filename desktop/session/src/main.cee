@@ -536,7 +536,7 @@ fn main() -> i32 {
     let _ = Environment.setVariable("XDG_SESSION_TYPE", "wayland");
     let control = match (Environment.variable("COSMO_DESKTOP_CONTROL")) { Some(at) => listenAt(at), null => null, };
     var state = ShellState.create();
-    state.apps = findApps(Environment.variable("COSMO_DESKTOP_APPLICATIONS") ?? APPLICATIONS);
+    state.findPrograms();
     var desk = Desk.create(screen.width, screen.height);
     desk.foot = FOOT;
     var kept: Kept? = Some(Kept { desk: desk, screen: screen, state: state, listener: listener, control: control, tester: null });

@@ -103,6 +103,7 @@ struct Shell<region r> {
         this.stale = true;
         this.state.menu = menu;
         if (menu == Menu.Launcher) {
+            this.state.findPrograms();
             this.state.query.clear();
             this.sheet.ui.setFocus(hashId("query"));
         }
