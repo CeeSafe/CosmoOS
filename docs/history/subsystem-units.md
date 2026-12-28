@@ -5657,8 +5657,22 @@ See the [history index](README.md).
   - A process that was waited for is in no group and no user's any more (SMP-13):
     `tools/reaped-group-probe.py`.
   - Report: `docs/audit/2026-12-24-pkg-build-report.md`.
+- **Signals to Hyper-V** (2026-12-28, `vmbus-signals`):
+  - `vmbus` signals the host only when it had read everything before the packet
+    and does not mask signals: Hyper-V let a guest that signalled for every
+    packet stand still for seconds.
+  - `test_vmbus`, "signals"; `tools/vmbus-signals-probe.py`.
+  - `tools/hyperv-vmbus-test.sh` passed on a real Hyper-V, the network adapter's first.
+  - Backlog DRV-26 and DRV-43 closed; DRV-44 and TEST-51 opened.
+  - Report: `docs/audit/2026-12-28-vmbus-signals-report.md`.
 - **Perl as a package** (2026-12-24, `perl-package`):
   - `ports/perl` (5.40.2, with perl-cross 1.6.2): a static perl with every extension linked
     in, its scripts and its library.
   - `make test-ports`, step l (`tests/perlport/check.pl`).
   - Report: `docs/audit/2026-12-24-perl-package-report.md`.
+- **MSR values that the CPU refuses** (2026-12-28, `guest-msr-check`):
+  - A guest's bad value for LSTAR, CSTAR, SFMASK, KERNEL_GS_BASE, TSC_AUX or XCR0 is its
+    own #GP; under VT-x it stopped the host.
+  - Self-test `hv-guest-msr` (`guest_msr.S`); `tools/guest-msr-probe.py`.
+  - Backlog VIRT-16 closed; VIRT-17 and VIRT-18 opened. Report:
+    `docs/audit/2026-12-28-guest-msr-report.md`.

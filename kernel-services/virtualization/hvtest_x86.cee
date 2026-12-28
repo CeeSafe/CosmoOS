@@ -1,6 +1,7 @@
 // hvtest_x86.cee - the x86 guest tests of roadmap 1.2 C1 (docs/kernel-services/virtualization/testing.md):
 //
 //   hv-guest-dr       the debug registers, RDPMC, WBINVD and RDTSCP (guest_dr.S prints "11GWT")
+//   hv-guest-msr      MSR and XCR0 values that a CPU refuses (guest_msr.S prints "LCKFGSIMAPX"; VIRT-16)
 //   hv-guest-leaves   the CPUID leaves and the TSC a guest sees (guest_leaves.S prints "MVNASFTR" where the host is
 //                     one whose guests are told their TSC's rate in leaf 0x15, "MVNASfTR" on any other)
 //   hv-guest-string   INS/OUTS element by element, the owner answering two INS elements, and a 32-bit paged guest's
@@ -394,6 +395,12 @@ unsafe fn memHigh(reason: *mut *CChar) -> bool {
 @export("selftest_hv_guest_mtrr")
 unsafe fn guestMtrr(reason: *mut *CChar) -> bool =>
     haltsPrinting(reason, "hv-mtrr", "tests/hv/guest_mtrr.bin\0", "MCDVFZ");
+
+/// MSR and XCR0 values that the CPU refuses are the guest's #GP, not the host's (VIRT-16).
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_msr")
+unsafe fn guestMsr(reason: *mut *CChar) -> bool =>
+    haltsPrinting(reason, "hv-msr", "tests/hv/guest_msr.bin\0", "LCKFGSIMAPX");
 
 /// One of the host's own CPUID leaves: EAX, EBX, ECX, EDX.
 /// Safety: none beyond the instruction's.

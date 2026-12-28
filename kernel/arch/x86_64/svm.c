@@ -373,18 +373,6 @@ static bool svm_be_vcpu_xstate_enabled(struct arch_hv_vcpu *v)
  * value is kept here and installed around VMRUN. Accept exactly what the
  * hardware would for the components the host enables; anything else is
  * #GP(0), as on a CPU without them. */
-static bool xcr0_acceptable(uint64_t x, uint64_t host)
-{
-    const uint64_t avx512 = XCR0_OPMASK | XCR0_ZMM_HI256 | XCR0_HI16_ZMM;
-    if (!(x & XCR0_X87) || (x & ~host))
-        return false;
-    if ((x & XCR0_AVX) && !(x & XCR0_SSE))
-        return false;
-    if ((x & avx512) && ((x & avx512) != avx512 || !(x & XCR0_AVX)))
-        return false;
-    return true;
-}
-
 static void emulate_xsetbv(struct arch_hv_vcpu *v)
 {
     const struct x86_fpu_info *fi = x86_fpu_info();
@@ -394,7 +382,7 @@ static void emulate_xsetbv(struct arch_hv_vcpu *v)
         return;
     }
     uint64_t value = (v->gprs.rdx << 32) | (b->save.rax & 0xFFFFFFFFull);
-    if (b->save.cpl != 0 || (uint32_t)v->gprs.rcx != 0 || !xcr0_acceptable(value, fi->xcr0)) {
+    if (b->save.cpl != 0 || (uint32_t)v->gprs.rcx != 0 || !hv_xcr0_valid(value)) {
         svm_be_vcpu_inject_exception(v, 13, true, 0);              /* #GP(0) */
         return;
     }

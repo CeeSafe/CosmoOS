@@ -48,6 +48,7 @@ struct hv_backend {
 };
 
 #if defined(ARCH_X86_64)
+bool hv_xcr0_valid(uint64_t value);   /* msr.cee: whether the CPU takes it for XCR0 */
 extern const struct hv_backend svm_backend;
 extern const struct hv_backend vmx_backend;
 #elif defined(ARCH_AARCH64)
