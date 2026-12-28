@@ -14,6 +14,10 @@ After, the same package has two more:
 - **Settings** (`cosmo-settings`): light or dark, a colour, the dock's size; the keyboard's layout and how a held key
   repeats; the pointer's speed and the wheel's way; the network's addresses, the disk's room, and what the machine is.
 
+And two things of the desktop and its Terminal, found with programs from a Linux distribution: a program that no
+`.desktop` file speaks of has its place in the dock while it has a window (`check_stray`), and text in the Terminal is
+chosen by the nearest edge between two letters, so that a line's last place can be too (`check_copy`).
+
 ## How it is done
 
 [Design](../desktop/design.md), "The programs" and "What was chosen". Both are windows of `desktop/window`. What Files
