@@ -631,8 +631,8 @@ static struct usb_request *handle_transfer_event(struct xhci *x, const struct xh
         return NULL;   /* already retired: a cancel or an error took the TD */
     if (((struct xhci_td *)r->hcd_priv)->quarantined)
         return NULL;   /* the cancel kept it: it never comes back (U14) */
-    if (cc == CC_STOPPED || cc == CC_STOPPED_LEN_INV || cc == CC_STOPPED_SHORT)
-        return NULL;   /* Stop Endpoint's report; the cancel path completes the request */
+    if (!xhci_event_of_transfer(cc))
+        return NULL;   /* a ring that ran dry, or Stop Endpoint's report (xhci_ep.cee) */
     struct usb_request *oldest = d->ep[dci].isoc ? ring->req[ring->deq] : NULL;
     if (oldest != NULL && oldest != r && !((struct xhci_td *)oldest->hcd_priv)->quarantined) {
         td_unmap(x, ring, oldest->hcd_priv);

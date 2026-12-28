@@ -156,6 +156,7 @@ def main():
         "b.wav": wav(11025, 1, 8, bytes(128 + v // 256 for v in tone(700, 11025, 11025))),
         "c.wav": wav(32000, 2, 16, stereo(tone(900, 32000, 32000), [0] * 32000)),
         "e.wav": wav(48000, 2, 16, stereo([0] * 24000, tone(1300, 48000, 24000))),
+        "z.wav": wav(48000, 2, 16, bytes(1920)),
         "d.raw": stereo(tone(1500, 48000, 24000), tone(1500, 48000, 24000)),
     }
     for name, data in files.items():
@@ -209,8 +210,16 @@ def main():
         b.run("sleep 1")
         need(b.status(f"{PLAY}/tmp/b.wav", "ub"), r"^ub=0$", "b.wav played on them")
         b.run("sleep 1")
+        # Forty beginnings, of 10 ms of silence. About one in eight finds the ring dry after its first packet, and the
+        # controller says so; that is no packet's end (DRV-42).
+        b.run("cd /tmp")
+        need(b.status("/bin/sh -c 'i=0; while [ $i -lt 40 ]; do cat z.wav > /dev/dsp; sleep 0.1; i=$((i+1)); done'", "uz"),
+             r"^uz=0$", "forty short sounds")
         q.cmd("device_del", id="speakers")
         say(b, r"\[ INFO\] usb_audio: \S+ removed$", "the speakers' removal")
+        early = re.search(r"xhci\d+: \S+ ep 0x\w+: completion code \d+", b.text())
+        if early:
+            raise Fail(f"h. a packet for the speakers came back with an error: {early.group(0)}")
         need(b.status(f"{PLAY}/tmp/d.raw", "ud"), r"^ud=0$", "d.raw played on the card again")
         b.run("sleep 1")
     except Fail as e:
