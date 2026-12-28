@@ -215,6 +215,7 @@ Open lines (struck lines are not counted):
 - ~~**DRV-42** correctness, S. `xhci`: the event with which an isochronous ring says that it ran dry was taken for the end of the packet that stood where it points. The packet went back to its driver while the controller had still to fetch it, and USB speakers now and then played a millisecond of a sound before its beginning.~~ Fixed 2026-12-27 ([report](audit/2026-12-27-usb-underrun-report.md)).
 - ~~**DRV-43** correctness, S. `vmbus`: the guest signalled Hyper-V for every packet it put into a ring. Hyper-V stops reading the ring of a guest that sends many signals it does not need for about five seconds, so a transfer out of a CosmoOS machine stood still again and again.~~ Fixed 2026-12-28 ([report](audit/2026-12-28-vmbus-signals-report.md)).
 - **DRV-44** performance, S. `netvsc` drops a frame when none of its 64 transmit slots is free (`transmit`, `drivers/vmbus/netvsc.cee`), instead of having it wait for the host. TCP sends it again; under a steady transfer thousands are dropped (seen 2026-12-28 under Hyper-V: 16,229 in one machine's run).
+- ~~**DRV-45** robustness, S. A firmware table could use up the kernel's stack: a device whose `_ADR` is a field in its own PCI settings made the AML interpreter evaluate it without end, and a chain of bank registers nested it once for each.~~ Found by the build's stack check and fixed 2026-12-29: both have a limit and end in `E_LIMIT` (docs/audit/2026-12-29-stack-check-report.md).
 
 ## Kernel modules
 

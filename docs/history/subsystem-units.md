@@ -5753,3 +5753,10 @@ See the [history index](README.md).
   - `test_blk` (`blk_drain_depth_*`, `blk_drain_again`), `test_tcp_link` (`tcp-link-mtu-falls`);
     `tools/unbounded-recursion-probe.py`.
   - Backlog BLK-16 and NET-41 closed. Report: `docs/audit/2026-12-28-unbounded-recursion-report.md`.
+- **The stack check is the build's** (2026-12-29, `stack-check`):
+  - The build runs `ceesafec stack` over each CeeSafe source of the kernel and its modules, and stops at a recursion with no
+    stated depth or a path past 16 KiB (`scripts/cee-gen.py --stack`, `build/rules.mk`; `CEE_STACK=0` leaves it out).
+  - It found three sources that stated none. `aml_hw.cee` and `cosmofscrash.cee` had a limit; `aml.cee` had two recursions
+    that a firmware table could drive without end, which now end in an error.
+  - `make cee-check` (`tests/ceesafe/stack/`), `test_aml` ("aml nesting"), `tools/aml-nesting-probe.py`.
+  - Backlog DRV-45 closed. Report: `docs/audit/2026-12-29-stack-check-report.md`.
