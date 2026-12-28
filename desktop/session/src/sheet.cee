@@ -250,8 +250,7 @@ fn noRect() -> Rect => Rect.none();
 
 @builder fn wallpaper(ui: borrow mut Ui, w: f32, h: f32) {
     ZStack {
-        LinearGradient(0x0B2A4AFF, 0x2F8796FF, GradientDir.ToBottom).frame(w, h * 0.5).absolute(Alignment.TopLeading, 0.0, 0.0);
-        LinearGradient(0x2F8796FF, 0xF7B88CFF, GradientDir.ToBottom).frame(w, h * 0.5).absolute(Alignment.TopLeading, 0.0, h * 0.5);
+        LinearGradient(0x0B2A4AFF, 0xF7B88CFF, GradientDir.ToBottom).via(0x2F8796FF).frame(w, h);
         Path("M0 640 C220 540 420 700 700 610 S1180 520 1440 620 L1440 900 L0 900 Z").viewBox(1440.0, 900.0).fill(0x14506E66).frame(w, h);
         Path("M0 740 C300 640 560 800 860 700 S1260 660 1440 730 L1440 900 L0 900 Z").viewBox(1440.0, 900.0).fill(0x0D3B5699).frame(w, h);
         Path("M0 820 C260 760 620 870 900 800 S1300 780 1440 830 L1440 900 L0 900 Z").viewBox(1440.0, 900.0).fill(0x082A41CC).frame(w, h);
