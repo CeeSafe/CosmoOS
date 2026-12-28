@@ -76,35 +76,12 @@ void arch_hv_vcpu_set_kick(struct arch_hv_vcpu *v, struct hv_kick *k) { g_be->vc
 void arch_hv_vcpu_set_irq(struct arch_hv_vcpu *v, int vector) { g_be->vcpu_set_irq(v, vector); }
 uint32_t *arch_hv_vcpu_vapic(struct arch_hv_vcpu *v) { return g_be->vcpu_vapic ? g_be->vcpu_vapic(v) : NULL; }
 
-/* An x86 guest's pending interrupt is a field in a control block, not a
- * list register; there is no such state to report. */
-bool arch_hv_vcpu_vgic_state(struct arch_hv_vcpu *v, uint64_t *lr0, uint64_t *elrsr)
-{
-    (void)v;
-    (void)lr0;
-    (void)elrsr;
-    return false;
-}
-
-bool arch_hv_vcpu_timer_state(struct arch_hv_vcpu *v, uint64_t *ctl, uint64_t *cntvoff)
-{
-    (void)v;
-    (void)ctl;
-    (void)cntvoff;
-    return false;   /* an x86 guest's timer is the LAPIC's, and stage 1 has none */
-}
-
 uint64_t arch_hv_vcpu_host_vtimer_after(struct arch_hv_vcpu *v)
 {
     (void)v;
     return ~0ull;
 }
 int arch_hv_vcpu_irq_delivered(struct arch_hv_vcpu *v) { return g_be->vcpu_irq_delivered(v); }
-bool arch_hv_vcpu_irq_waiting(struct arch_hv_vcpu *v)
-{
-    (void)v;
-    return false;   /* stage 1 gives an x86 guest no interrupt controller of its own */
-}
 bool arch_hv_vcpu_timer_deadline(struct arch_hv_vcpu *v, uint64_t *t) { return g_be->vcpu_timer_deadline(v, t); }
 unsigned arch_hv_guest_timer_intid(void) { return 0; }   /* no guest timer in stage 1 */
 void arch_hv_vcpu_inject_exception(struct arch_hv_vcpu *v, uint8_t vector, bool has_error, uint32_t error)

@@ -286,6 +286,7 @@ static void vmcb_reset(struct arch_hv_vcpu *v)
     struct vmcb *b = v->vmcb;
     memset(b, 0, sizeof(*b));
     struct vmcb_control *c = &b->control;
+    c->intercept_exceptions = hv_x86_seen_exceptions();
     c->intercept_misc1 = SVM_INTERCEPT_INTR | SVM_INTERCEPT_NMI | SVM_INTERCEPT_SMI | SVM_INTERCEPT_INIT |
                          SVM_INTERCEPT_CPUID | SVM_INTERCEPT_INVD | SVM_INTERCEPT_HLT | SVM_INTERCEPT_INVLPGA |
                          SVM_INTERCEPT_RDPMC |
@@ -681,6 +682,12 @@ static int svm_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     case SVM_EXIT_NMI:
     case SVM_EXIT_SMI:
     case SVM_EXIT_INIT:
+        out->kind = HV_EXIT_INTR;
+        return 0;
+    case SVM_EXIT_EXCP_BASE + 1:    /* #DB: DR6 and DR7 are as its handler finds them (APM 15.12.2) */
+    case SVM_EXIT_EXCP_BASE + 17:   /* #AC, whose error code is 0 */
+        svm_be_vcpu_inject_exception(v, (uint8_t)(code - SVM_EXIT_EXCP_BASE), code == SVM_EXIT_EXCP_BASE + 17, 0);
+        b->control.interrupt_shadow = 0;   /* a delivery ends it */
         out->kind = HV_EXIT_INTR;
         return 0;
     case SVM_EXIT_HLT:

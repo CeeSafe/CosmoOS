@@ -40,6 +40,11 @@ extern "C" {
     }
     struct waitqueue;
     struct cosmo_vcpu_regs;
+    struct hv_vcpu_parts {
+        event: *mut u32;
+        shadow: *mut u64;
+        nmi_shadow: u64;
+    }
     struct hv_kick {
         stop: u32;
         in_guest: u32;
@@ -81,6 +86,7 @@ extern "C" {
     fn arch_hv_vcpu_vapic(v: *mut arch_hv_vcpu) -> *mut u32;
     fn arch_hv_vcpu_get_state(v: *mut arch_hv_vcpu, out: *mut cosmo_vcpu_regs);
     fn arch_hv_vcpu_set_state(v: *mut arch_hv_vcpu, regs: *cosmo_vcpu_regs) -> i32;
+    fn arch_hv_vcpu_parts(v: *mut arch_hv_vcpu, out: *mut hv_vcpu_parts) -> bool;
     fn arch_hv_vcpu_inject_exception(v: *mut arch_hv_vcpu, vector: u8, hasError: bool, error: u32);
     fn timer_setup(t: *mut timer, run: extern "C" fn(*mut timer, *mut void), arg: *mut void);
     fn timer_start(t: *mut timer, delayNs: u64);
@@ -1090,11 +1096,12 @@ unsafe fn startupIpi(v: *mut vcpu, ipi: borrow Ipi) {
     kick(v);
 }
 
-/// Whether `v` is in wait-for-SIPI, or has an NMI to take: either takes it out of a halt.
-/// Safety: `v` is a live vCPU with an APIC.
+/// Whether `v` is in wait-for-SIPI, or has an NMI to take: either takes it out of a halt. One that a halt
+/// in the handler of another keeps waiting does not.
+/// Safety: `v` is the running vCPU, under its run lock, with an APIC.
 unsafe fn parked(v: *mut vcpu) -> bool {
     let s = spin_lock_irqsave(lockOf(v));
-    let r = Ptr.toBorrow(apic(v)).waitSipi || Ptr.toBorrow(apic(v)).nmi;
+    let r = Ptr.toBorrow(apic(v)).waitSipi || (Ptr.toBorrow(apic(v)).nmi && nmiWaits(Ptr.toBorrow(v).arch) != 2);
     spin_unlock_irqrestore(lockOf(v), s);
     return r;
 }
@@ -1180,7 +1187,35 @@ unsafe fn startAt(v: *mut vcpu, vector: u64) {
         r[REG_CR0 + 6] = 0xFFFF0FF0;               // DR6
         r[REG_CR0 + 7] = 0x400;                    // DR7
         let _ = arch_hv_vcpu_set_state(arch, (borrow r[0] as *u64) as *cosmo_vcpu_regs);
+        // An INIT leaves neither an event to deliver nor an interrupt shadow.
+        var parts = [0u64; PARTS_WORDS];
+        let p = borrow mut parts as *mut [u64; PARTS_WORDS] as *mut hv_vcpu_parts;
+        if (arch_hv_vcpu_parts(arch, p)) {
+            Ptr.toBorrow(p as *hv_vcpu_parts).event.write(0);
+            Ptr.toBorrow(p as *hv_vcpu_parts).shadow.write(0);
+        }
     }
+}
+
+/// The words of struct hv_vcpu_parts, and the bit that says there is an event, the same in both backends.
+const PARTS_WORDS: usize = 11;
+const EVENT_VALID: u32 = 1 << 31;
+
+/// What an NMI has to wait for: 2, the end of an interrupt shadow or the IRET of the NMI before it, where the backend
+/// tracks them; 1, an event that goes in with the next entry (a #DB that exited, VIRT-22, or a delivery that was cut
+/// short); 0, nothing.
+/// Safety: `arch` is the running vCPU's, under its run lock.
+unsafe fn nmiWaits(arch: *mut arch_hv_vcpu) -> i32 {
+    var parts = [0u64; PARTS_WORDS];
+    let p = borrow mut parts as *mut [u64; PARTS_WORDS] as *mut hv_vcpu_parts;
+    if (!arch_hv_vcpu_parts(arch, p)) {
+        return 0;
+    }
+    let at = Ptr.toBorrow(p as *hv_vcpu_parts);
+    if ((at.shadow.read() & at.nmi_shadow) != 0) {
+        return 2;
+    }
+    return if ((at.event.read() & EVENT_VALID) != 0) 1 else 0;
 }
 
 /// Wait-for-SIPI, at the top of the run loop: 0 to enter the guest; 1 to look again (the loop takes a stop or a kill
@@ -1194,8 +1229,9 @@ unsafe fn startup(v: *mut vcpu) -> i32 {
     let s = spin_lock_irqsave(lockOf(v));
     let l = Ptr.toBorrowMut(apic(v));
     if (!l.waitSipi) {
-        let nmi = l.nmi;
-        l.nmi = false;
+        // There is room for one event: an NMI that has to wait is looked at again at the next exit.
+        let nmi = l.nmi && nmiWaits(Ptr.toBorrow(v).arch) == 0;
+        l.nmi = l.nmi && !nmi;
         spin_unlock_irqrestore(lockOf(v), s);
         if (nmi) {
             // Vector 2 is the NMI: the backend injects it as one, once the guest does not block NMIs.
