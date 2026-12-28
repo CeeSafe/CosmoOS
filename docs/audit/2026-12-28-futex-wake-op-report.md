@@ -40,11 +40,12 @@ The operations of priority-inheriting mutexes, and a bitset other than all ones:
   waiter on the second word; the errors, a word that may only be read among them; two
   threads that add to one word 5000 times each with nothing lost; and a sleeper that another
   thread moves between the two words without end, which each of 3000 calls wakes.
-- `tools/futex-wake-op-probe.py`: the boot test with the fix, and with `--old`.
+- `tools/futex-wake-op-probe.py`: the boot test with the fix, without it (`--old`), and with
+  the two wakes apart, as they first were (`--apart`).
 
 ## Validation
 
 - `make test`, debug, four CPUs: PASS on x86-64 and AArch64, `lxtest` with it.
-- `make host-test`: PASS. `tools/futex-wake-op-probe.py`: PASS on both, with and without `--old`.
+- `make host-test`: PASS. `tools/futex-wake-op-probe.py`: PASS on both, in its three modes.
 - `featherpad` 1.4 of Ubuntu 24.04 in a chroot on x86-64: slept before; opens its window
   now and takes typing.
