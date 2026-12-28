@@ -147,13 +147,8 @@ struct xhci_trb {
 #define CC_BANDWIDTH         8
 #define CC_NO_SLOTS          9
 #define CC_SHORT_PACKET      13
-#define CC_RING_UNDERRUN     14
-#define CC_RING_OVERRUN      15
 #define CC_PARAMETER         17
 #define CC_CONTEXT_STATE     19
-#define CC_STOPPED           26
-#define CC_STOPPED_LEN_INV   27
-#define CC_STOPPED_SHORT     28
 
 /* Contexts (§6.2): 32 or 64 bytes each (HCCPARAMS1.CSZ); the fields
  * used here live in the first 32. */
