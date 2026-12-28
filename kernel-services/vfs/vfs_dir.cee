@@ -58,6 +58,7 @@ extern "C" {
         uid: u32;
         nlink: u32;
         guest_maps: u32;
+        mtime_ns: u64;
         ops: *vnode_ops;
         lock: mutex;
         flags: u32;
@@ -106,6 +107,8 @@ extern "C" {
     fn pagecache_lock(vn: *mut vnode);
     fn pagecache_unlock(vn: *mut vnode);
     fn pagecache_map_writes(vn: *mut vnode) -> bool;
+    fn pagecache_punch(vn: *mut vnode, first: u64, stop: u64);
+    fn vfs_now_ns() -> u64;
     const ENOENT: i32 = 2;
     const EBUSY: i32 = 16;
     const EEXIST: i32 = 17;
@@ -592,6 +595,29 @@ unsafe fn grow(named: *mut vnode, size: u64) -> i32 {
         else if (vfs_text_busy_locked(vn) || Ptr.toBorrow(vn as *vnode).guest_maps != 0) -ETXTBSY
         else if (Ptr.toBorrow(ops).truncate.isNull()) -ENOTSUP
         else Ptr.toBorrow(ops).truncate(vn, size);
+    mutex_unlock(lockOf(vn));
+    if (rc == 0) {
+        notify_file(vnode_unbound(named), NOTIFY_MODIFY);
+    }
+    return rc;
+}
+
+/// Gives back the memory of a file's pages `first` up to `stop`, which read as zeros from now on: a hole punched in a
+/// file that is only in memory. -EOPNOTSUPP for one of any other file system, and for one that a virtual machine has as
+/// its memory. As vfs_ftruncate, a descriptor open for writing is the caller's leave.
+/// Safety: `named` is a regular file's vnode the caller holds; no vnode lock held.
+@export("vfs_punch")
+unsafe fn punch(named: *mut vnode, first: u64, stop: u64) -> i32 {
+    let vn = vnode_real(named);
+    mutex_lock(lockOf(vn));
+    let v = Ptr.toBorrowMut(vn);
+    let rc = if ((Ptr.toBorrow(v.mnt as *mount).flags & MOUNT_CACHE_IS_STORE) == 0 || v.guest_maps != 0) -ENOTSUP
+        else if ((sealsOf(vn) & (SEAL_WRITE | SEAL_FUTURE_WRITE)) != 0) -EPERM
+        else if (vfs_text_busy_locked(vn)) -ETXTBSY else 0;
+    if (rc == 0) {
+        pagecache_punch(vn, first, stop);
+        v.mtime_ns = vfs_now_ns();
+    }
     mutex_unlock(lockOf(vn));
     if (rc == 0) {
         notify_file(vnode_unbound(named), NOTIFY_MODIFY);

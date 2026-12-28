@@ -25,7 +25,9 @@ extern "C" {
 @header("kernel/vfs.h", "kernel/bootfs.h", "kernel/fat.h", "kernel/ext.h", "kernel/iso.h")
 extern "C" {
     struct fs_type;
-    struct mount;
+    struct mount {
+        cache_limit_pages: u64;
+    }
     @cname("ramfs_fs_type")
     static mut RAMFS_FS_TYPE: fs_type;
     @cname("procfs_fs_type")
@@ -49,6 +51,16 @@ extern "C" {
     fn vfs_mount(path: *CChar, fsname: *CChar, bdev: *mut blkdev, flags: u32) -> i32;
     fn ramfs_set_anon_mount(mnt: *mut mount);
     fn ramfs_populate_boot();
+}
+
+@header("kernel/pmm.h")
+extern "C" {
+    struct pmm_stats {
+        total_pages: u64;
+    }
+    @cvalue("sizeof(struct pmm_stats) <= 32 * 8")
+    const PMM_STATS_FIT: bool = true;
+    fn pmm_get_stats(out: *mut pmm_stats);
 }
 
 extern "C" {
@@ -183,6 +195,15 @@ unsafe fn initC() {
     var anon: *mut mount = 0 as *mut mount;
     let rc2 = vfs_mount_internal("ramfs\0".ptr as *CChar, borrow mut anon as *mut *mut mount);
     if (rc2 != 0) { panic("bootfs: cannot make the anonymous-file ramfs (%d)\0".ptr as *CChar, rc2); }
+    // Every program's shared memory is there, a desktop's windows for one: half of the computer's, as a tmpfs on Linux
+    // may take, and never less than another ramfs's.
+    var stats = [0u64; 32];
+    pmm_get_stats(borrow mut stats as *mut [u64; 32] as *mut pmm_stats);
+    let half = Ptr.toBorrow(borrow mut stats as *mut [u64; 32] as *pmm_stats).total_pages / 2;
+    let holder = Ptr.toBorrowMut(anon);
+    if (half > holder.cache_limit_pages) {
+        holder.cache_limit_pages = half;
+    }
     ramfs_set_anon_mount(anon);
     ramfs_populate_boot();
     // /dev is a ramfs of its own, so the device nodes the kernel makes there move with it onto a disk root

@@ -5676,6 +5676,11 @@ See the [history index](README.md).
   - Self-test `hv-guest-msr` (`guest_msr.S`); `tools/guest-msr-probe.py`.
   - Backlog VIRT-16 closed; VIRT-17 and VIRT-18 opened. Report:
     `docs/audit/2026-12-28-guest-msr-report.md`.
+- **Long files in memory** (2026-12-28, `memory-files`):
+  - VFS-24: a Wayland terminal's 512 MiB file, of which it writes a small part, was refused at 64 MiB.
+  - Shared memory may take half of the computer's; holes of a file in memory take none, and one can be punched.
+  - `lxtest`'s `memory_file_tests`, `test_pagecache`'s `holes`, `tools/memory-files-probe.py`.
+  - docs/audit/2026-12-28-memory-files-report.md
 - **STAR too** (2026-12-28, `guest-star`):
   - A guest's STAR that an Intel CPU refuses is the guest's #GP; it stopped the host, which
     `guest-msr-check` had missed. A guest's MSR that the rules miss now fails the vCPU's

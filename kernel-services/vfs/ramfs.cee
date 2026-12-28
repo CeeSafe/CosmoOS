@@ -193,7 +193,10 @@ extern "C" {
 // errno.h, vfs.h, lockdep.h, cred.h, kmalloc.h and syscall.h's.
 const PAGE_BYTES: usize = 4096;
 
-const RAMFS_MAX_FILE: u64 = 64 << 20;
+/// How long a file can be: as much as a program can map. Only the pages that are written take memory, which the mount's
+/// budget bounds.
+const RAMFS_MAX_FILE: u64 = 1 << 47;
+/// A mount's budget, unless it is made with another: 64 MiB.
 const RAMFS_MAX_PAGES: u64 = 16384;
 
 // The modes, octal in the C: 0644, 0755, 01777, 0555, 0777 and 07777.
