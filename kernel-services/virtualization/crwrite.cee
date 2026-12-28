@@ -113,3 +113,11 @@ unsafe fn regsValid(regs: *u64, eferKnown: u64, cr4Refused: u64) -> bool {
     }
     return true;
 }
+
+/// The vectors an owner may inject: 0 to 31 are exceptions, which vcpu_inject_exception delivers.
+/// Safety: `lo` and `hi` are the caller's.
+@export("arch_hv_vintr_range")
+unsafe fn vintrRange(lo: *mut u32, hi: *mut u32) {
+    lo.write(32);
+    hi.write(255);
+}
