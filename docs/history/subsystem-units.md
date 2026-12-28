@@ -2747,6 +2747,13 @@ See the [history index](README.md).
   `tests/boot/test_firmware_stall.py`. Report:
   `docs/audit/2026-10-11-firmware-stall-retry-report.md`.
 
+- **ceesafec 0.95.132** (2026-12-28, `ceesafec-132`): the pin moves from
+  0.95.69 to the latest release, which the desktop's CeeUI needs. No source
+  changed. TinyCC, the system's C compiler, passes `-Wl,--gc-sections` over,
+  with which the new compiler links, and has the two functions of
+  `<immintrin.h>` that its runtime uses on x86-64: without them no CeeSafe
+  program could be built on CosmoOS (`tools/tcc-ceesafec-probe.py`).
+  `docs/audit/2026-12-28-ceesafec-0.95.132-report.md`.
 - **`net-bench` counters and fixed windows (2026-10-11; PR #363).** A
   blocker for M4: #351 sent aarch64 CI's `net-bench` over its 8 s budget
   and was reverted (#356). `net-bench` now prints, per round, wall time,
