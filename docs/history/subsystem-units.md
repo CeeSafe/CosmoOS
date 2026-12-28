@@ -5675,3 +5675,9 @@ See the [history index](README.md).
     entry and not the host (`x86_wrmsr_try`).
   - `hv-guest-msr`; `tools/guest-msr-probe.py --star`.
   - Backlog VIRT-21. Report: `docs/audit/2026-12-28-guest-star-report.md`.
+- **A thread pointer that is no address** (2026-12-28, `tls-base`):
+  - `SYS_thread_create`, Linux's `clone` with `CLONE_SETTLS` and a `ptrace` that sets registers
+    refuse a thread pointer outside the program's addresses on x86-64, as `SYS_set_tls` and
+    `arch_prctl` did: loading one that is not canonical stopped the kernel.
+  - `tptest` (CeeSafe, rc.test), `lxtest`, `lxtrace`; `tools/thread-pointer-probe.py`.
+  - Backlog SEC-29 closed. Report: `docs/audit/2026-12-28-thread-pointer-report.md`.

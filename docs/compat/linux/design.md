@@ -940,7 +940,9 @@ one behind it, so a thread caught in the middle of reading is safe.
 `SYSCALL`, `SINGLESTEP` and `KILL`; memory by `PEEK` and `POKE`; registers
 by `GETREGS`, `GETFPREGS` and the user area (x86-64) and by
 `GETREGSET` (general, floating point; AArch64's thread pointer and call
-number); `GETSIGINFO`, `SETSIGINFO`, `GETEVENTMSG`, `GET_SYSCALL_INFO`; and
+number; an FS base outside the program's addresses is `-EIO`, and so is
+one in the first 64 KiB, which Linux takes);
+`GETSIGINFO`, `SETSIGINFO`, `GETEVENTMSG`, `GET_SYSCALL_INFO`; and
 the options `TRACESYSGOOD`, `TRACEFORK`, `TRACEVFORK`, `TRACECLONE`,
 `TRACEEXEC`, `TRACEEXIT`, `TRACESECCOMP` and `EXITKILL`. The stops, their
 order and their status words are Linux's; `wait4` and `waitid` tell of them
