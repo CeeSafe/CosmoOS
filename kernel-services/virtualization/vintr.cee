@@ -9,8 +9,21 @@
 // A vCPU with a local APIC (VM4, vlapic.cee) has no flat set: an injection requests the vector at its APIC, the offer
 // is the APIC's (the highest vector above PPR) and the guest's acceptance moves it to the APIC's ISR.
 
-@header("kernel/errno.h", "kernel/hv.h", "arch/hv.h", "hv_internal.h")
+@header("kernel/errno.h", "kernel/handle.h", "kernel/hv.h", "kernel/object.h", "kernel/process.h", "kernel/syscall.h",
+    "arch/hv.h", "hv_internal.h")
 extern "C" {
+    struct handle_table;
+    struct process {
+        handles: handle_table;
+    }
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    @cvalue("HANDLE_RIGHT_VCPU_IRQ")
+    const HANDLE_RIGHT_VCPU_IRQ: u32 = 262144;
+    fn process_current() -> *mut process;
+    fn handle_lookup_rights(t: *mut handle_table, h: i32, rightsNeeded: u32, missingRights: *mut bool) -> *mut kobject;
+    fn vcpu_from_kobject(obj: *mut kobject) -> *mut vcpu;
     @cvalue("VINTR_WORDS")
     const VINTR_WORDS: usize = 16;
     struct vcpu {
@@ -31,6 +44,8 @@ extern "C" {
     fn arch_hv_vintr_range(lo: *mut u32, hi: *mut u32);
 }
 
+const EPERM: i32 = 1;
+const EBADF: i32 = 9;
 const EINVAL: i32 = 22;
 const ENOTSUP: i32 = 95;
 
@@ -126,3 +141,23 @@ unsafe fn vintrClear(v: *mut vcpu, vector: i32) {
 /// Safety: `v` is a live vCPU.
 @export("vintr_any")
 unsafe fn vintrAny(v: *mut vcpu) -> bool => takeLowest(v) >= 0;
+
+/// SYS_vcpu_irq(vcpu, vector) -> 0: the vector made pending.
+/// Safety: the syscall layer's arguments.
+@export("sys_vcpu_irq")
+unsafe fn sysVcpuIrq(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    let p = Ptr.toBorrowMut(process_current());
+    var noRights = false;
+    let obj = handle_lookup_rights(
+        borrow mut p.handles as *mut handle_table, truncate<i32>(args.a[0]), HANDLE_RIGHT_VCPU_IRQ,
+        borrow mut noRights as *mut bool,
+    );
+    if (obj.isNull()) {
+        return (if (noRights) -EPERM else -EBADF) as i64;
+    }
+    let v = vcpu_from_kobject(obj);
+    let rc = if (v.isNull()) -EBADF else vcpuInject(v, truncate<u32>(args.a[1]));
+    kobject_put(obj);
+    return rc as i64;
+}

@@ -66,6 +66,7 @@
 #define CPU_RDTSC_EXITING    (1u << 12)
 #define CPU_CR3_LOAD_EXITING (1u << 15)
 #define CPU_CR3_STORE_EXITING (1u << 16)
+#define CPU_USE_TSC_OFFSET   (1u << 3)
 #define CPU_USE_TPR_SHADOW   (1u << 21)
 #define CPU_MOV_DR_EXITING   (1u << 23)
 #define CPU_UNCOND_IO_EXITING (1u << 24)
@@ -132,6 +133,7 @@
 #define VMCS_GUEST_PHYS_ADDR      0x2400u
 #define VMCS_LINK_POINTER         0x2800u
 #define VMCS_GUEST_DEBUGCTL       0x2802u
+#define VMCS_GUEST_PDPTE0         0x280Au   /* to PDPTE3, 0x2810 */
 #define VMCS_GUEST_PAT            0x2804u
 #define VMCS_GUEST_EFER           0x2806u
 #define VMCS_HOST_PAT             0x2C00u

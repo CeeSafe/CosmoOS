@@ -112,7 +112,7 @@ lower. Not exported but
 enforced: 16 memory regions per VM, a 4 GiB guest-physical window, a 4 KiB
 console ring.
 
-## UAPI: system calls (native personality, numbers 43–49, 88, 113–117)
+## UAPI: system calls (native personality, numbers 43–49, 88, 113–117, 124–125)
 
 | nr | name | arguments | result | errors |
 |---|---|---|---|---|
@@ -128,6 +128,8 @@ console ring.
 | 114 | `vm_msi` | `int vm, uint64_t address, uint64_t data` | 0: the vector pending on the vCPU the address names, which is nudged out of a guest (VM0) | `EBADF`, `EPERM` (no VM_IRQ), `EINVAL` (not 0xFEExxxxx, a delivery mode other than fixed or lowest priority, vector < 32), `ENOENT` (no such vCPU), `ENOTSUP` (AArch64: no GIC ITS) |
 | 115 | `vm_ioevent` | `int vm, unsigned kind, uint64_t addr, uint64_t len, int efd` | 0: a guest write to the ports (`kind` 0) or guest-physical range (1) adds 1 to `efd`, with no exit; a read is 0 (VM0) | `EBADF`, `EPERM` (no VM_MAP), `EINVAL`, `EBUSY` (the VM has run), `EEXIST` (overlaps a device), `ENOMEM` |
 | 116 | `vm_irqfd` | `int vm, int efd, unsigned vcpu, unsigned vector` | 0: each signal of `efd` makes `vector` pending on the vCPU and nudges it (VM0) | `EBADF`, `EPERM` (no VM_IRQ), `EINVAL` (not a pollable object, vector outside 32..255), `ENOENT` (no such vCPU), `ENOMEM` |
+| 124 | `vcpu_state` | `int vcpu, void *buf, size_t len, int set` | get: the record's size, `buf` filled if it fits; set: 0. Everything of a vCPU that `vcpu_regs` leaves out, with it (VIRT-5, design.md "A vCPU's whole state") | `EBADF`, `EPERM` (no VCPU_REGS), `EFAULT`, `EINVAL` (a record that is none, or that this host cannot run; nothing is changed), `ENOMEM`, `ENOTSUP` (AArch64; a guest under SVM that uses its debug registers) |
+| 125 | `vm_state` | `int vm, void *buf, size_t len, int set` | the same for what the VM's vCPUs share: the TSC, Hyper-V's MSRs, and what the host's CPU has | as `vcpu_state` (the right is VM_VCPU); `EBUSY` (set: the VM has run) |
 | 117 | `eventfd` | `unsigned initval` | a handle to a new eventfd (READ, WRITE, the owner's rights): counting, blocking | `ENOMEM`, `EMFILE` |
 
 A file given to `vm_mem_file` cannot be truncated (`ETXTBSY`) while a VM's
@@ -305,6 +307,7 @@ arch_hv_vcpu` are incomplete types to generic code.
 | `uint64_t arch_hv_vcpu_read_gpr(v, unsigned index)` / `void arch_hv_vcpu_write_gpr(v, unsigned index, uint64_t value)` | Registers by the x86 encoding index: `HV_GPR_RAX` 0, `RCX` 1, `RDX` 2, `RBX` 3, `RSP` 4, `RBP` 5, `RSI` 6, `RDI` 7, then r8–r15. |
 | `uint64_t arch_hv_vcpu_guest_efer(v)` / `int arch_hv_vcpu_set_guest_efer(v, uint64_t)` | The guest's view of EFER; the setter rejects reserved bits and SVME (`-EINVAL`) and recomputes LMA. |
 | `int arch_hv_vcpu_msr(v, uint32_t index, bool write, uint64_t *value)` | The MSRs the control block holds (STAR, LSTAR, CSTAR, SFMASK, FS/GS/KernelGS base, SYSENTER_CS/ESP/EIP, PAT): 0 handled, `-ENOENT` for any other index. |
+| `bool arch_hv_vcpu_parts(v, struct hv_vcpu_parts *out)` | Where the backend keeps what the register file leaves out (DR0-DR3, XCR0, the FPU area, the event to deliver, the interrupt shadow, PDPTEs, the TSC offset), for `vcpustate.cee`; null for a part it does not have. False: the backend has no such state to give (AArch64). Caller holds the vCPU's run lock. |
 | `void arch_hv_host_cpuid(leaf, subleaf, *eax, *ebx, *ecx, *edx)` / `uint64_t arch_hv_host_tsc(void)` | The host's values, for the emulation to filter; generic code never executes the instructions itself. |
 
 `struct hv_caps { bool present; const char *name; unsigned max_asids;

@@ -315,6 +315,11 @@ window is short and always exercised.
 
 ## What is not tested yet
 
+- `SYS_vcpu_state` of a guest in protected or long mode, at CPL 3, with
+  PAE paging, with an INS or an MMIO read half answered, and of a second
+  vCPU; and its handles, rights and copies, which are the system call's
+  and not the kernel functions' the self-tests call (VIRT-5: the engine's
+  suspend is the user of them).
 - The owner-kill path (`process_kill_pending` in the run loop returning
   `-EINTR`) has no automated test; it needs a shell with job control or a
   spawned helper to kill `vmctl run guest_spin.bin`.
@@ -421,6 +426,20 @@ driver's acceptance test (`docs/drivers/vmbus/design.md`).
   (`tools/guest-msr-probe.py`, `--star` for VIRT-21's). First the kernel
   itself writes an LSTAR that is not canonical, which must be refused
   (but by QEMU's own CPU, which takes any) and harmless.
+- **`hv-guest-state`** (`hvtest_x86.cee`, `guest_state.S`; VIRT-5): a
+  real-mode guest with an APIC gives every kind of state a value, asks
+  itself for an interrupt that IF holds back, starts its TSC-deadline
+  timer and does an IN. There the test saves it, makes a second VM,
+  restores it and answers the IN. The second state is the first, word for
+  word (the timer's due time within 2^25 cycles); the guest finds
+  everything as it was, the interrupt comes, and the timer fires, not
+  before it is due ("IGFXMQHDTVA"). The first VM's TSC is set to 2^60, so
+  that a lost offset shows.
+- **`hv-state-refused`** (the same): some thirty records with one word
+  that no guest has are `-EINVAL` and change nothing. Then every word of
+  the registers, the FPU's, the MSRs and the pending work is given as all
+  ones and with one high bit, and what is accepted runs: the host goes on. The last
+  has every timer periodic, as short as can be and long due.
 - **CR2 across exits**, in `hv-guest-dr` (`hvtest_x86.cee`,
   `guest_cr2.S`): the CR2 a guest writes is the one its owner reads at the
   next exit, and the one the owner writes is the one the guest reads.

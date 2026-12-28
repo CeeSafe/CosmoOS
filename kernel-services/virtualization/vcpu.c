@@ -52,12 +52,14 @@ int vcpu_create(struct vm *vm, unsigned index, struct vcpu **out)
      * run can happen, which is before this function returns. */
     arch_hv_vcpu_set_kick(v->arch, &v->kick);
     mutex_lock(&vm->lock);
-    if (vm->vcpus[index] != NULL) {
+    if (vm->vcpus[index] != NULL || !vcpu_give_tsc(vm, v)) {
+        rc = vm->vcpus[index] != NULL ? -EEXIST : -ENOTSUP;
         mutex_unlock(&vm->lock);
+        vlapic_destroy(v);
         arch_hv_vcpu_destroy(v->arch);
         kobject_discard(&v->obj);   /* never published */
         kfree(v);
-        return -EEXIST;
+        return rc;
     }
     kobject_get(&vm->obj);
     v->vm = vm;

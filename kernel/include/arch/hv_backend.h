@@ -45,10 +45,13 @@ struct hv_backend {
     void (*vcpu_write_rax)(struct arch_hv_vcpu *v, uint64_t value, unsigned size);
     uint64_t (*vcpu_read_gpr)(struct arch_hv_vcpu *v, unsigned index);
     void (*vcpu_write_gpr)(struct arch_hv_vcpu *v, unsigned index, uint64_t value);
+    void (*vcpu_parts)(struct arch_hv_vcpu *v, struct hv_vcpu_parts *out);   /* may be unset */
 };
 
 #if defined(ARCH_X86_64)
 bool hv_xcr0_valid(uint64_t value);   /* msr.cee: whether the CPU takes it for XCR0 */
+/* crwrite.cee: whether the hardware runs a guest with these registers; the EFER bits it may have, the CR4 bits not. */
+bool hv_x86_regs_valid(const struct cosmo_vcpu_regs *regs, uint64_t efer_known, uint64_t cr4_refused);
 extern const struct hv_backend svm_backend;
 extern const struct hv_backend vmx_backend;
 #elif defined(ARCH_AARCH64)

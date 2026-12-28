@@ -85,6 +85,7 @@ struct vm {
     unsigned nr_vcpus;
     bool started;                        /* a vCPU has run: the device table is frozen */
     bool irqchip; uint64_t hyperv[3];    /* x86: local APICs (SYS_vm_irqchip; vlapic.cee); Hyper-V's MSRs (msr.cee) */
+    uint64_t tsc_offset, tsc_hz;         /* x86: the guest's TSC less the host's; its rate, 0 the host's (vcpustate.cee) */
     struct list_node devices;
     struct vm_console {                  /* named for vm.cee, which takes its lock */
         spinlock_t lock;                 /* producer is the run loop, consumer the owner */
@@ -121,7 +122,7 @@ struct vcpu {
         uint8_t size, addr_bytes;
         uint64_t lin, next_rip;
     } ins;
-    struct {                             /* an MMIO read the owner is answering */
+    struct vcpu_mmio {                   /* an MMIO read the owner is answering */
         bool pending;
         uint8_t size, reg, insn_len, dst;
         bool sse, sf;

@@ -152,10 +152,11 @@ struct arch_hv_vcpu {
      * (a mode switch through cr_access, an INIT or SIPI through set_state):
      * the next entry flushes the VPID's. */
     bool flush_tlb;
-    /* An instruction was skipped since the last entry: the guest's interrupt
-     * shadow ends, written at the next entry (load_guest_state, IRQs off, on
-     * the CPU that holds the VMCS). */
-    bool clear_shadow;
+    /* The guest's interruptibility (SDM 25.4.2), read after each exit and
+     * written at each entry: a skipped instruction ends it. */
+    uint64_t shadow;
+    uint64_t tsc_offset;   /* the guest's TSC less the host's */
+    uint64_t pdpte[4];     /* a PAE guest's, which the CPU keeps in the VMCS (EPT) */
     /* The guest's DR0-DR3 (MOV-DR exits; DR6 and DR7 are in st): kept, read
      * back and reset, not loaded into the hardware. */
     uint64_t dr[4];
@@ -418,6 +419,8 @@ static int vmx_be_probe(struct hv_caps *out)
      * page's TPR (vlapic.cee), with no exit; one below the threshold exits (43). Roadmap 2.0 VM5. */
     if (vmx_ctls_ok(cpu_cap, (cpu_want & ~(3u << 19)) | CPU_USE_TPR_SHADOW))
         cpu_want = (cpu_want & ~(3u << 19)) | CPU_USE_TPR_SHADOW;
+    if (vmx_ctls_ok(cpu_cap, CPU_USE_TSC_OFFSET))
+        cpu_want |= CPU_USE_TSC_OFFSET;   /* a guest that comes from another host keeps its TSC */
     g_pin_ctls = vmx_fix_ctls(pin_cap, pin_want);
     g_cpu_ctls = vmx_fix_ctls(cpu_cap, cpu_want);
     g_cpu_ctls2 = vmx_fix_ctls(cpu2_cap, cpu2_want);
@@ -673,37 +676,11 @@ static void vmx_be_vcpu_get_state(struct arch_hv_vcpu *v, struct cosmo_vcpu_regs
     o->pending_irq = v->offered < 0 ? ~0ull : (uint64_t)v->offered;
 }
 
-static int check_state(const struct cosmo_vcpu_regs *i)
-{
-    if (i->cr0 >> 32)
-        return -EINVAL;
-    if ((i->cr0 & CR0_PG) && !(i->cr0 & CR0_PE))
-        return -EINVAL;
-    if ((i->cr0 & CR0_NW) && !(i->cr0 & CR0_CD))
-        return -EINVAL;
-    if (i->efer & ~(uint64_t)(EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE))
-        return -EINVAL;
-    if ((i->efer & EFER_LME) && (i->cr0 & CR0_PG) && !(i->cr4 & CR4_PAE))
-        return -EINVAL;
-    const struct cosmo_vcpu_seg *segs[] = { &i->cs, &i->ds, &i->es, &i->fs, &i->gs, &i->ss, &i->ldtr, &i->tr };
-    for (unsigned k = 0; k < sizeof(segs) / sizeof(segs[0]); k++)
-        if (!hv_seg_attrib_valid(segs[k]->attrib))
-            return -EINVAL;
-    if ((i->efer & EFER_LME) && (i->cr0 & CR0_PG) && (i->cs.attrib & COSMO_SEG_L) && (i->cs.attrib & COSMO_SEG_DB))
-        return -EINVAL;
-    /* CR4.VMXE stays the host's: a guest may not become a hypervisor. */
-    if (i->cr4 & CR4_VMXE)
-        return -EINVAL;
-    if ((i->dr6 >> 32) || (i->dr7 >> 32))
-        return -EINVAL;
-    return 0;
-}
-
 static int vmx_be_vcpu_set_state(struct arch_hv_vcpu *v, const struct cosmo_vcpu_regs *i)
 {
-    int rc = check_state(i);
-    if (rc)
-        return rc;
+    /* CR4.VMXE stays the host's: a guest may not become a hypervisor. */
+    if (!hv_x86_regs_valid(i, EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE, CR4_VMXE))
+        return -EINVAL;
     struct vmx_gprs *g = &v->gprs;
     g->rax = i->rax; g->rbx = i->rbx; g->rcx = i->rcx; g->rdx = i->rdx;
     g->rsi = i->rsi; g->rdi = i->rdi; g->rbp = i->rbp;
@@ -821,7 +798,7 @@ static void skip_instruction(struct arch_hv_vcpu *v, unsigned len)
      * between the question and the write (C1, the first SMP run: percpu's
      * check stopped it). */
     v->st.rip += len;
-    v->clear_shadow = true;
+    v->shadow = 0;
 }
 
 static void vmx_be_vcpu_advance_rip(struct arch_hv_vcpu *v, unsigned bytes)
@@ -930,6 +907,8 @@ static void write_controls(struct arch_hv_vcpu *v)
     vmwrite(VMCS_EPT_POINTER, vmx_eptp(v->vm->eptp_root, false));
     vmwrite(VMCS_VPID, v->vm->vpid);
     vmwrite(VMCS_LINK_POINTER, ~0ull);
+    if (g_cpu_ctls & CPU_USE_TSC_OFFSET)
+        vmwrite(VMCS_TSC_OFFSET, v->tsc_offset);   /* set before the VM's first run (vcpustate.cee) */
     vmwrite(VMCS_EXCEPTION_BITMAP, 0);
     vmwrite(VMCS_PF_ERROR_MASK, 0);
     vmwrite(VMCS_PF_ERROR_MATCH, 0);
@@ -948,13 +927,18 @@ static void write_controls(struct arch_hv_vcpu *v)
     vmwrite(VMCS_CR4_READ_SHADOW, 0);
 }
 
+/* Paging by PAE's three levels, whose top one the CPU holds in the VMCS. */
+static bool pae_paging(const struct vmx_state *s)
+{
+    return (s->cr0 & CR0_PG) && (s->cr4 & CR4_PAE) && !(s->efer & EFER_LMA);
+}
+
 static void load_guest_state(struct arch_hv_vcpu *v)
 {
     const struct vmx_state *s = &v->st;
-    if (v->clear_shadow) {
-        vmwrite(VMCS_GUEST_INTERRUPTIBILITY, 0);
-        v->clear_shadow = false;
-    }
+    vmwrite(VMCS_GUEST_INTERRUPTIBILITY, v->shadow);
+    for (uint32_t i = 0; i < 4 && pae_paging(s); i++)
+        vmwrite(VMCS_GUEST_PDPTE0 + 2 * i, v->pdpte[i]);
     write_seg(VMCS_GUEST_CS_SEL, VMCS_GUEST_CS_BASE, VMCS_GUEST_CS_LIMIT, VMCS_GUEST_CS_AR, &s->cs);
     write_seg(VMCS_GUEST_DS_SEL, VMCS_GUEST_DS_BASE, VMCS_GUEST_DS_LIMIT, VMCS_GUEST_DS_AR, &s->ds);
     write_seg(VMCS_GUEST_ES_SEL, VMCS_GUEST_ES_BASE, VMCS_GUEST_ES_LIMIT, VMCS_GUEST_ES_AR, &s->es);
@@ -1029,6 +1013,9 @@ static void save_guest_state(struct arch_hv_vcpu *v)
     s->sysenter_cs = vmread(VMCS_GUEST_SYSENTER_CS);
     s->sysenter_esp = vmread(VMCS_GUEST_SYSENTER_ESP);
     s->sysenter_eip = vmread(VMCS_GUEST_SYSENTER_EIP);
+    v->shadow = vmread(VMCS_GUEST_INTERRUPTIBILITY);
+    for (uint32_t i = 0; i < 4 && pae_paging(s); i++)
+        v->pdpte[i] = vmread(VMCS_GUEST_PDPTE0 + 2 * i);
 }
 
 /* Offer the manager's vector when the guest can take it. */
@@ -1384,8 +1371,9 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
         kerror("vmx: entry failed, VM-instruction error %llu, refused MSR 0x%x", (unsigned long long)err, refused);
         return 0;
     }
-    v->launched = true;
     v->exit_reason = (uint32_t)vmread(VMCS_EXIT_REASON);
+    if (!(v->exit_reason >> 31))   /* an entry the guest's state failed launches nothing (SDM 27.8) */
+        v->launched = true;
     v->exit_qual = vmread(VMCS_EXIT_QUALIFICATION);
     v->exit_instr_len = (uint32_t)vmread(VMCS_EXIT_INSTR_LEN);
     v->exit_intr_info = (uint32_t)vmread(VMCS_EXIT_INTR_INFO);
@@ -1407,7 +1395,17 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     return decode_exit(v, out);
 }
 
+static void vmx_be_vcpu_parts(struct arch_hv_vcpu *v, struct hv_vcpu_parts *o)
+{
+    *o = (struct hv_vcpu_parts){ .dr = v->dr, .xcr0 = &v->guest_xcr0, .fpu = v->fpu,
+                                 .fpu_size = x86_fpu_info()->area_size, .event = &v->pending_event,
+                                 .event_error = &v->pending_error, .event_len = &v->pending_len, .shadow = &v->shadow,
+                                 .pdpte = v->pdpte,
+                                 .tsc_offset = (g_cpu_ctls & CPU_USE_TSC_OFFSET) ? &v->tsc_offset : NULL };
+}
+
 const struct hv_backend vmx_backend = {
+    .vcpu_parts = vmx_be_vcpu_parts,
     .probe = vmx_be_probe,
     .vm_create = vmx_be_vm_create,
     .vm_destroy = vmx_be_vm_destroy,

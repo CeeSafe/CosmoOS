@@ -5697,3 +5697,12 @@ See the [history index](README.md).
     `arch_prctl` did: loading one that is not canonical stopped the kernel.
   - `tptest` (CeeSafe, rc.test), `lxtest`, `lxtrace`; `tools/thread-pointer-probe.py`.
   - Backlog SEC-29 closed. Report: `docs/audit/2026-12-28-thread-pointer-report.md`.
+- **A vCPU's whole state** (2026-12-28, `vcpu-state`):
+  - `SYS_vcpu_state` (124) and `SYS_vm_state` (125): what an engine needs to suspend an x86
+    guest and resume it, here or on another host of its kind; the guest's TSC goes on from
+    where it was (TSC offsetting under VMX too).
+  - The register check of both backends is one, in CeeSafe; `sys_vcpu_irq` too.
+  - Under SVM a guest's privilege level is read from where the CPU keeps it.
+  - Self-tests `hv-guest-state` (`guest_state.S`) and `hv-state-refused`.
+  - Backlog VIRT-5 closed for x86; VIRT-19 and VIRT-20 opened. Report:
+    `docs/audit/2026-12-28-vcpu-state-report.md`.
