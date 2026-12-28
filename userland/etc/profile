@@ -3,5 +3,10 @@
 # screen; an ssh session (dropbear sets SSH_CONNECTION) keeps its own.
 if [ -z "$SSH_CONNECTION" ]; then
     export PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/root PS1='cosmo$ '
+    # The desktop (docs/desktop/design.md, "The start"), where it is installed and its Settings say so: at the console
+    # only, so not in a terminal of its own. When it is left, or can't start, the shell is there.
+    if [ "$(tty)" = /dev/console ] && grep -qs '^start=yes$' "$HOME/.config/cosmo/desktop.conf" && [ -x /usr/bin/cosmo-desktop ]; then
+        cosmo-desktop
+    fi
     /bin/cosmo-welcome
 fi

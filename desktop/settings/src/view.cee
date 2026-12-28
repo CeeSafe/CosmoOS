@@ -25,6 +25,7 @@ enum Act {
     Every(u32),
     Speed(u32),
     Natural,
+    Start,
 }
 
 const NAMES: [StringView; 6] = ["Appearance", "Keyboard", "Pointer", "Network", "Disk", "About CosmoOS"];
@@ -207,6 +208,9 @@ struct Shown {
                         }
                     }
                     _ => {
+                        group(mut ui, t, "", wide) {
+                            row(mut ui, t, "The desktop starts with a login at the console", wide, true) { toggle(mut ui, t, "start", c.start, Act.Start, out); }
+                        }
                         group(mut ui, t, "", wide) {
                             fact(mut ui, t, "System", s.facts.system.view(), wide, false);
                             fact(mut ui, t, "Kernel", s.facts.kernel.view(), wide, false);

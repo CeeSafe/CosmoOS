@@ -16,6 +16,7 @@ It reports how long the desktop took to its first picture and its memory; neithe
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -209,6 +210,23 @@ def check(args, results):
         results.append("f. Super+Shift+Q ended the desktop and every program of it, and the console's text was back on the screen")
         if "panic" in said:
             raise Fail(f"the desktop said: {said[-800:]!r}")
+
+        # g. With a login, where that is chosen. (The live system has none: a login shell on the console is what one gives.)
+        login = "sh -l -c 'echo after-it' < /dev/console > /tmp/login.log 2>&1"
+        need(b.run(login + "; cat /tmp/login.log"), r"^after-it$", "a login shell without the desktop")
+        b.run("sh -c 'echo start=yes >> ~/.config/cosmo/desktop.conf'")
+        b.run(login + " &")
+        s.until(lambda s: len(s.dock()) >= 4, "the desktop with a login shell", 60.0)
+        if "after-it" in b.run("cat /tmp/login.log | grep -v cat"):
+            raise Fail("the login shell did not wait for the desktop")
+        s.keys("meta_l", "shift", "q")
+        for _ in range(40):
+            out = b.run("cat /tmp/login.log")
+            if re.search(r"^after-it$", out, re.M):
+                break
+            time.sleep(0.5)
+        need(out, r"^after-it$", "the login shell after the desktop")
+        results.append("g. a login shell on the console started the desktop once that was chosen, and was there when it was left")
         rc = b.finish()
         if rc != install_test.EXIT_SUCCESS:
             raise Fail(f"QEMU exit code {rc}")
