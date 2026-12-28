@@ -9,27 +9,33 @@ extern "C" {
         rip: u64;
         rsp: u64;
     }
+    @effects()
     fn extable_fixup(pc: usize) -> usize;
 }
 
 /// Safety: `frame` is a live trap frame, in this and each function below.
+@context(irq)
 @export("arch_trap_frame_pc")
 unsafe fn pc(frame: *arch_trap_frame) -> usize => truncate<usize>(Ptr.toBorrow(frame).rip);
 
 /// Safety: as above.
+@context(irq)
 @export("arch_trap_frame_detail")
 unsafe fn detail(frame: *arch_trap_frame) -> u64 => Ptr.toBorrow(frame).error_code;
 
 /// Safety: as above.
+@context(irq)
 @export("arch_trap_frame_sp")
 unsafe fn sp(frame: *arch_trap_frame) -> usize => truncate<usize>(Ptr.toBorrow(frame).rsp);
 
 /// Safety: as above.
+@context(irq)
 @export("arch_trap_frame_fp")
 unsafe fn fp(frame: *arch_trap_frame) -> usize => truncate<usize>(Ptr.toBorrow(frame).rbp);
 
 /// Whether the instruction that faulted is one with a fixup; the frame then goes on there.
 /// Safety: as above, and nobody else has the frame.
+@context(irq)
 @export("arch_trap_fixup")
 unsafe fn fixup(frame: *mut arch_trap_frame) -> bool {
     let f = Ptr.toBorrowMut(frame);
