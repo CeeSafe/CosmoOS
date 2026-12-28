@@ -485,6 +485,7 @@ Open lines (struck lines are not counted):
 - ~~**TEST-49** correctness, S. `virtio-remove-inflight` waited for a full table and then counted again: a bio that the disk's handler had taken before the test's hold could be completed in between, on a busy machine, and the test failed, with `device-reset` after it.~~ Found and fixed 2026-12-27 ([report](audit/2026-12-27-full-table-report.md)).
 - ~~**TEST-46** correctness, S. `lxcgroup`'s test of `cpu.weight` counted on 16 threads staying where they were placed, and `test-chaos` moves them (CI, 2026-12-27).~~ Fixed 2026-12-27: 64 threads ([report](audit/2026-12-27-audit-clock-report.md)).
 - ~~**TEST-47** correctness, S. `make test-sound` played its files with `cat`, whose writes hold 20 ms: on a busy machine the second one came too late, and the gap was taken for the USB speakers' (CI, 2026-12-27).~~ Fixed 2026-12-27: writes of a third of a second ([report](audit/2026-12-27-sound-writes-report.md)). The failures in CI were DRV-42's.
+- ~~**TEST-48** correctness, S. The firmware could still stop before the loader on AArch64, and in the guide's commands on both architectures: its network asks the virtio-rng from timers (CI on main, 2026-12-27).~~ Fixed 2026-12-27: `bootindex` names the disk, and the firmware leaves the network card alone ([report](audit/2026-12-27-firmware-bootindex-report.md)).
 
 ## Commands
 

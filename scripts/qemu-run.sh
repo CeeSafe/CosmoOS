@@ -46,7 +46,7 @@
 #   QEMU_BOOT_MEDIA  cdrom attaches the image as a CD instead of a disk (the
 #               installer ISO: make test-images): on q35 the ICH9 AHCI's, on virt
 #               a virtio-SCSI CD drive
-#   QEMU_FIRMWARE_NET  1 leaves the x86 firmware's own network on. Off
+#   QEMU_FIRMWARE_NET  1 leaves the firmware's own network on. Off
 #               otherwise: nothing here boots from the network, and its timers
 #               could stop the firmware for good before the loader's banner
 #               (docs/testing/flakes.md; tools/firmware-net-probe.py)
@@ -393,6 +393,11 @@ if [ "$arch" = aarch64 ]; then
     # "Exception level 2"). QEMU_EL2=0 boots at EL1 as before.
     el2_machine=""
     [ "${QEMU_EL2:-1}" != "0" ] && el2_machine=",virtualization=on"
+    # The firmware's network off (QEMU_FIRMWARE_NET above): this firmware has no switch for it, but told which device to
+    # start from it leaves the others alone. With a variable store (QEMU_VARS) the order in there is what counts, and a
+    # USB disk behind a hub is one that it does not find by QEMU's name.
+    [ "${QEMU_FIRMWARE_NET:-0}" = 1 ] || [ -n "${QEMU_VARS:-}" ] || [ "${QEMU_DISK_BUS:-}" = usb ] ||
+        a64_dev="$a64_dev,bootindex=1"
     semihosting="-semihosting-config enable=on,target=native"
     [ "${QEMU_SEMIHOSTING:-1}" = "0" ] && semihosting=""
     exec ${QEMU_WRAP:-} qemu-system-aarch64 \
@@ -432,7 +437,7 @@ fi
 iommu_dev=""
 [ "${QEMU_IOMMU:-1}" != "0" ] && iommu_dev="-device intel-iommu,intremap=off"
 # The firmware's network off (QEMU_FIRMWARE_NET above). Firmware for AArch64
-# has no such switch, and firmware that doesn't know these ignores them.
+# has no such switch (see there), and firmware that doesn't know these ignores them.
 fw_net="-fw_cfg name=opt/org.tianocore/IPv4Support,string=no -fw_cfg name=opt/org.tianocore/IPv6Support,string=no"
 [ "${QEMU_FIRMWARE_NET:-0}" = 1 ] && fw_net=""
 exec ${QEMU_WRAP:-} qemu-system-x86_64 \
