@@ -1,10 +1,14 @@
 # desktop: the package (ports/desktop/README.md). Paths are in the stage desktop.mk makes, and are installed at the same
 # path.
 name: desktop
-version: 0.1.0
-summary: The CosmoOS desktop: a menu bar, a dock and windows, and a Terminal (run cosmo-desktop)
+version: 0.2.0
+summary: The CosmoOS desktop: a menu bar, a dock and windows; Files, Terminal and Settings (run cosmo-desktop)
 file: usr/bin/cosmo-desktop 0755
+file: usr/bin/cosmo-files 0755
+file: usr/bin/cosmo-settings 0755
 file: usr/bin/cosmo-terminal 0755
+file: usr/share/applications/files.desktop 0644
+file: usr/share/applications/settings.desktop 0644
 file: usr/share/applications/terminal.desktop 0644
 file: usr/share/fonts/cosmo/Inter.ttf 0644
 file: usr/share/fonts/cosmo/Inter-LICENSE.txt 0644

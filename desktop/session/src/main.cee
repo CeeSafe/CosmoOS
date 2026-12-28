@@ -142,7 +142,7 @@ struct Desktop<region r> {
         return true;
     }
 
-    /// Does what the person chose (choices.cee).
+    /// Does what the person chose (Settings).
     fn follow(borrow mut this) {
         let c = this.choices.now;
         let dark = c.dark(Clock.localNow().time().hour());
@@ -215,7 +215,7 @@ struct Desktop<region r> {
                 }
             }
             Ask.Layout(i) => {
-                var c = this.choices.now;
+                var c = this.choices.latest();
                 c.layout = truncate<u32>(i);
                 let _ = this.choices.keep(c);
                 this.follow();
@@ -247,10 +247,11 @@ struct Desktop<region r> {
 
     /// A press on the dock: the program's window comes up, or goes when it is in front, and with none it is started.
     fn pick(borrow mut this, i: usize) {
-        if (i >= this.shell.state.apps.length) {
+        let known = this.shell.state.apps.length;
+        if (i >= known + this.shell.state.strays.length) {
             return;
         }
-        let id = this.shell.state.apps[i].id.view();
+        let id = this.shell.state.docked(i).id.view();
         for (k in 0..this.shell.state.windows.length) {
             let one = borrow this.shell.state.windows[k];
             if (one.app.view() == id) {
@@ -262,7 +263,9 @@ struct Desktop<region r> {
                 return;
             }
         }
-        launch(this.shell.state.apps[i].run.view());
+        if (i < known) {
+            launch(this.shell.state.apps[i].run.view());
+        }
     }
 
     // ---- The picture ----

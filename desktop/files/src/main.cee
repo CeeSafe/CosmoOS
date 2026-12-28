@@ -1,0 +1,253 @@
+// main.cee - cosmo-files: folders and files in a window.
+//
+//     cosmo-files [FOLDER]
+
+import ceeui;
+import cosmo_keys;
+import cosmo_look;
+import cosmo_window;
+import cosmo_wire;
+
+fn main() -> i32 {
+    quietPipes();
+    let home = Environment.variable("HOME") ?? "/root";
+    let place = wholePath(Process.argument(1) ?? home, currentDirectory().view());
+    var window = Window.open("Files", "files", 860, 540) ?? {
+        Console.writeErrorLine("cosmo-files: there is no desktop to have a window on");
+        return 1;
+    };
+    window.setLeast(620, 320);
+    let most = truncate<usize>(window.mostWidth.max(window.width));
+    let high = truncate<usize>(window.mostHeight.max(window.height));
+    var memory = Memory.withPictures(most, high, 4096, 200000, 1400000, 131072);
+    let room = FixedBufferAllocator.over(mut memory.small.viewMut());
+    var board = Board.over(room, mut memory.large) ?? { return 1; };
+    if (!board.loadFonts(fontDirectory()) || !board.resize(window.width, window.height)) {
+        Console.writeErrorLine("cosmo-files: its fonts are missing");
+        return 1;
+    }
+    var kept = ChoiceFile.create();
+    var files = Files.create(place.view());
+    var feed = Feed.create();
+    var parts = Vector<Part>.create();
+    var ready = Vector<bool>.create();
+    var next: u32 = 0;
+    var whole = true;
+    var title = String.from("");
+    loop {
+        if (window.closing) {
+            files.act(Act.Close, 0);
+            if (files.leave || !window.stay()) {
+                break;
+            }
+        }
+        if (files.leave) {
+            break;
+        }
+        window.wait(mut feed, [][..], mut ready, next.min(1000));
+        if (window.resized()) {
+            let _ = board.resize(window.width, window.height);
+            whole = true;
+        }
+        if (kept.look()) {
+            board.redraw();
+        }
+        let _ = files.tick();
+        if (!window.ready()) {
+            next = 100;
+            continue;
+        }
+        // Keys that no field has are the files'.
+        let focus = board.ui.focused();
+        if (focus != hashId("rename") && focus != hashId("search")) {
+            for (k in feed.pressed()) {
+                let m = k.modifiers;
+                let held = (if (m.shift) 1u32 else 0) | (if (m.control) 4u32 else 0) | (if (m.alt) 8u32 else 0) | (if (m.command) 64u32 else 0);
+                if ((m.control || m.command) && k.character == 'f' && files.asking == 0) {
+                    board.ui.setFocus(hashId("search"));
+                } else {
+                    let _ = files.key(k.key, k.character, held);
+                }
+            }
+            for (c in feed.asked()) {
+                if (files.asking != 0) {
+                    break;
+                }
+                match (c) {
+                    'c' => { files.act(Act.Copy, 0); }
+                    'x' => { files.act(Act.Cut, 0); }
+                    'v' => { files.act(Act.Paste, 0); }
+                    'a' => { files.act(Act.SelectAll, 0); }
+                    _ => {}
+                }
+            }
+        } else {
+            for (k in feed.pressed()) {
+                if (k.key is Some(key) && key is Key.Escape) {
+                    if (files.naming) {
+                        files.act(Act.NameLeft, 0);
+                    }
+                    files.query.clear();
+                    board.ui.clearFocus();
+                }
+            }
+        }
+        if (files.query.view() != files.asked.view()) {
+            files.filter();
+        }
+        if (files.info) {
+            showInside(mut files, mut board);
+        }
+        feed.resize(window.width, window.height);
+        let theme = kept.now.theme();
+        board.ui.setDarkMode(theme.dark);
+        let held = window.modifiers();
+        let out = Outbox<Act>.create();
+        let clear = theme.page;
+        next = board.frame(mut feed, clear, mut parts, 1000, (ui) => { filesView(mut ui, mut files, theme, borrow out); });
+        if (feed.copied.length > 0) {
+            window.copy(feed.copied.view());
+        }
+        if (files.nameAll) {
+            files.nameAll = false;
+            feed.edit('a');
+            next = 0;
+        }
+        while (out.take() is Some(act)) {
+            files.act(act, held);
+            next = 0;
+        }
+        if (files.open.length > 0) {
+            let path = replace(mut files.open, String.from(""));
+            openFile(mut files, path.view());
+            next = 0;
+        }
+        let name = if (files.place.view() == files.trash.view()) "Trash" else if (files.place.view() == "/") "CosmoOS disk" else nameOf(files.place.view());
+        if (title.view() != name) {
+            title = String.from(name);
+            window.setTitle(name);
+        }
+        if (whole) {
+            parts.clear();
+            parts.push(Part { x: 0, y: 0, w: window.width, h: window.height });
+            whole = false;
+        }
+        window.setCursor(if (feed.wantedCursor() == 9) 9 else 1); // the hand is for links
+        if (parts.length > 0) {
+            window.show(borrow board, borrow parts);
+        }
+    }
+    files.act(Act.StopWork, 0); // else the end waits for it
+    return 0;
+}
+
+/// Reads the beginning of the file that is chosen, or its picture, when that is another than before.
+fn showInside<region r>(f: borrow mut Files, board: borrow mut Board<r>) {
+    let path = if (f.onlyChosen() is Some(i)) joined(f.place.view(), f.items[i].name.view()) else String.from("");
+    if (path.view() == f.beside.view()) {
+        return;
+    }
+    f.text = String.from("");
+    f.picture = String.from("");
+    if (f.onlyChosen() is Some(i)) {
+        let sort = f.items[i].sort;
+        if (sort == Sort.Text) {
+            if (wholeFile(path.view(), 3000) is Some(bytes)) {
+                var end = bytes.length;
+                while (end > 0 && end + 4 > bytes.length && StringView.fromUtf8(bytes.view()[0..end]) == null) {
+                    end -= 1; // half a character at the end
+                }
+                f.text = String.from(StringView.fromUtf8(bytes.view()[0..end]) ?? "");
+            }
+        } else if (sort == Sort.Picture && f.items[i].size < 64 * 1024 * 1024) {
+            if (wholeFile(path.view(), 64 * 1024 * 1024) is Some(bytes)) {
+                if (smallPicture(bytes.view(), mut board.raster) is Some(size)) {
+                    f.picture = path.clone();
+                    f.pictureW = size.w;
+                    f.pictureH = size.h;
+                }
+            }
+        }
+    }
+    f.beside = path;
+}
+
+/// Decodes a picture and keeps it small as the raster's picture 1. Its size in dots; null when it is none.
+fn smallPicture<region r>(bytes: Slice<u8>, raster: borrow mut Raster<r>) -> Dims? {
+    let Ok(real) = imageInfo(bytes) else { return null; };
+    let Ok(info) = imageInfoScaled(bytes, if (real.w > 2000) 8 else 1) else { return null; };
+    if (info.w == 0 || info.h == 0 || info.w > 20000 || info.h > 20000 || info.w * info.h > 16000000) {
+        return null;
+    }
+    var pixels = Vector<u32>.create();
+    var scratch = Vector<u8>.create();
+    pixels.resize(info.w * info.h, 0);
+    scratch.resize(info.scratchBytes, 0);
+    if (decodeImageScaled(bytes, if (real.w > 2000) 8 else 1, mut pixels.viewMut(), mut scratch.viewMut()) is Err(_)) {
+        return null;
+    }
+    let scale = (198.0 / round<f32>(info.w)).min(180.0 / round<f32>(info.h)).min(1.0);
+    let w = saturatingTruncate<usize>((round<f32>(info.w) * scale).max(1.0));
+    let h = saturatingTruncate<usize>((round<f32>(info.h) * scale).max(1.0));
+    if (!raster.addImage(1, w, h)) {
+        return null;
+    }
+    let into = raster.imagePixelsMut(1) ?? { return null; };
+    for (y in 0..h) {
+        let top = y * info.h / h;
+        let bottom = ((y + 1) * info.h / h).max(top + 1);
+        for (x in 0..w) {
+            let left = x * info.w / w;
+            let right = ((x + 1) * info.w / w).max(left + 1);
+            var sum = [0u64; 4];
+            for (v in top..bottom) {
+                for (u in left..right) {
+                    let p = pixels[v * info.w + u];
+                    let a = (p >> 24) as u64;
+                    sum[0] += (p & 255) as u64 * a;
+                    sum[1] += (p >> 8 & 255) as u64 * a;
+                    sum[2] += (p >> 16 & 255) as u64 * a;
+                    sum[3] += a;
+                }
+            }
+            let n = ((bottom - top) * (right - left)) as u64;
+            let a = sum[3].max(1);
+            into[y * w + x] = truncate<u32>(sum[0] / a | sum[1] / a << 8 | sum[2] / a << 16 | sum[3] / n << 24);
+        }
+    }
+    return Some(Dims { w: round<f32>(w), h: round<f32>(h) });
+}
+
+/// Opens a file with a program: itself when it is one, else the one that says it opens files of this kind, else the
+/// Terminal for text.
+fn openFile(f: borrow mut Files, path: StringView) {
+    let item = itemAt(path) ?? { return; };
+    let words = opener(path) ?? String.from("");
+    var arguments = Vector<StringView>.create();
+    var program = String.from("");
+    if (words.length == 0 || item.sort == Sort.Program) {
+        if (isProgram(path, item.permissions)) {
+            program.append(path);
+        }
+    }
+    if (program.length > 0) {
+    } else if (words.length > 0) {
+        program.append("/bin/sh");
+        arguments.push("-c");
+        arguments.push(words.view());
+        arguments.push("files");
+        arguments.push(path);
+    } else if (item.sort == Sort.Text) {
+        program.append("cosmo-terminal");
+        arguments.push("--run");
+        arguments.push(Environment.variable("EDITOR") ?? "vi");
+        arguments.push(path);
+    } else {
+        f.info = true; // there is no program for it: what it is, at least
+        f.note = String.from("No program here says that it opens this kind of file.");
+        return;
+    }
+    if (Process.spawn(program.view(), borrow arguments, borrow ChildOptions.quiet()) is Err(e)) {
+        f.complain("It did not start", e);
+    }
+}

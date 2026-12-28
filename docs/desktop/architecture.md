@@ -4,13 +4,13 @@ The desktop is programs and nothing in the kernel. `cosmo-desktop` has the scree
 (`/dev/display`), the keyboard and the pointer (`/dev/input`;
 [diagnostics](../kernel/diagnostics/design.md), "A program's screen"), draws the menu bar, the
 dock and the windows with the processor alone, and is the server that programs with windows
-speak to. Its Terminal is an ordinary client.
+speak to. Its own programs, Terminal, Files and Settings, are ordinary clients.
 
 ```
-        cosmo-terminal        any Wayland client
-               \                    /
-         a UNIX socket each: wayland-0 in XDG_RUNTIME_DIR
-                 \                /
+ cosmo-terminal   cosmo-files   cosmo-settings   any Wayland client
+        \              |              |              /
+         \   a UNIX socket each: wayland-0 in XDG_RUNTIME_DIR
+          \            |              |            /
                  cosmo-desktop (one process, one thread)
                  |                         |
            /dev/display               /dev/input
@@ -36,7 +36,7 @@ Each is a CeeSafe package with a `ceesafe.toml`, built by the compiler that buil
 | `look` | A picture that CeeUI draws (`Board`), and the colours and choices of the desktop | CeeUI |
 | `session` | `cosmo-desktop` | `wire`, `keyboard`, `look` |
 | `window` | A window, for a program that CeeUI draws | `wire`, `keyboard`, `look` |
-| `terminal` | `cosmo-terminal` | `window` |
+| `terminal`, `files`, `settings` | `cosmo-terminal`, `cosmo-files`, `cosmo-settings` | `window` |
 
 They are an installed package, `desktop` (`ports/desktop/`), and in no boot image.
 

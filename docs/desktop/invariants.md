@@ -37,5 +37,12 @@ connected may paste what was copied. Check: `bars` reads the mode; `unix_connect
 asks for the right to write (`kernel/ipc/unix.c`).
 
 **D8. The console comes back.** The screen and the input are given up when the process ends, however it
-ends, by the kernel's own rule for the two devices. Check: `make test-desktop`, step e; `make
+ends, by the kernel's own rule for the two devices. Check: `make test-desktop`, step f; `make
 test-display`, check h.
+
+**D9. Files never writes over a file, and removes one for good only from the trash and after a question.** A
+new name that is taken is refused, a copy takes a free one, and a copy that fails takes away only what it
+made itself. What is asked about is what is deleted, whatever is chosen while the question waits. In the
+trash is what lies there by the real folders on its way: a link in it leads nowhere from which anything
+can be deleted. Check: `folder_tests.cee`; `files_test.py`, `rename`, `copy`, `trash`, `question`, `which`, `into_trash`, `close`. A name is taken by a rename that does not replace, so another program cannot
+come in between; where a system has none (CosmoOS and Linux have), Files looks first, and then it can.

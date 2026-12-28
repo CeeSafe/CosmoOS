@@ -1,6 +1,6 @@
 // choices.cee - What the person chose for the desktop, and the colours that follow from it.
 //
-// It is a file of lines, "name=value", in the person's own directory: an editor writes it, and the desktop and its
+// It is a file of lines, "name=value", in the person's own directory: Settings writes it, and the desktop and its
 // programs read it again when it has changed.
 
 import ceeui;
@@ -34,7 +34,7 @@ public struct Theme {
     };
 }
 
-/// The colours to choose from for what is chosen; the first is the desktop's own.
+/// The colours that Settings offers for what is chosen; the first is the desktop's own.
 public const ACCENTS: [u32; 6] = [0x0E9FA8FF, 0x4B74E0FF, 0x8E5BD0FF, 0xD9577FFF, 0xD97B2FFF, 0x3C9A5FFF];
 /// The layouts of keys by the names that the file has, in the order of cosmo_keys.
 public const LAYOUT_CODES: [StringView; 4] = ["us", "gb", "de", "fr"];
@@ -95,7 +95,7 @@ public struct Choices {
     }
 
     public fn text(borrow this) -> String {
-        var s = String.from("# What was chosen for the desktop.\n");
+        var s = String.from("# What Settings keeps for the desktop.\n");
         let look: StringView = if (this.look == 1) "dark" else if (this.look == 2) "evening" else "light";
         let accent = this.accent >> 8;
         let keys = LAYOUT_CODES[(this.layout as usize).min(LAYOUT_CODES.length - 1)];
@@ -108,10 +108,75 @@ public struct Choices {
         return s;
     }
 
+    /// The same in the place of what `old` says of it: other lines of the file, and notes in it, stay.
+    public fn textIn(borrow this, old: StringView) -> String {
+        let own = this.text();
+        if (old.trim().length == 0) {
+            return own;
+        }
+        var text = String.from("");
+        var said = Vector<StringView>.create();
+        for (line in old.trimEnd().split("\n")) {
+            let mine = lineOf(own.view(), line) ?? {
+                text.append(line);
+                text.append("\n");
+                continue;
+            };
+            var twice = false;
+            for (s in said.view()) {
+                twice = twice || s == mine;
+            }
+            if (!twice) {
+                said.push(mine);
+                text.append(mine);
+                text.append("\n");
+            }
+        }
+        for (mine in own.view().trimEnd().split("\n")) {
+            var there = mine.startsWith("#");
+            for (s in said.view()) {
+                there = there || s == mine;
+            }
+            if (!there) {
+                text.append(mine);
+                text.append("\n");
+            }
+        }
+        return text;
+    }
+
     /// Whether the desktop is dark now.
     public fn dark(borrow this, hour: u32) -> bool => this.look == 1 || (this.look == 2 && (hour >= 19 || hour < 7));
 
     public fn theme(borrow this) -> Theme => Theme.of(this.dark(Clock.localNow().time().hour()), this.accent);
+}
+
+/// The line of `own` that says the same as `line` does. Null for a note, and for what we don't know.
+fn lineOf<region r>(own: StringView<r>, line: StringView) -> StringView<r>? {
+    let at = line.indexOf("=") ?? { return null; };
+    let name = line[..at].trim();
+    for (mine in own.split("\n")) {
+        if (!mine.startsWith("#") && mine.indexOf("=") is Some(end) && mine[..end] == name) {
+            return Some(mine);
+        }
+    }
+    return null;
+}
+
+/// What a link names in the end, so that the file is replaced and not the link.
+fn behindLinks(path: StringView) -> String {
+    var at = String.from(path);
+    for (_ in 0..8) {
+        let Ok(to) = File.readSymbolicLink(at.view()) else { break; };
+        let name = to.view().toUtf8() ?? { break; };
+        var next = String.from("");
+        if (!name.startsWith("/") && at.view().lastIndexOf("/") is Some(end)) {
+            next.append(at.view()[..end + 1]);
+        }
+        next.append(name);
+        at = next;
+    }
+    return at;
 }
 
 /// Where the file is: the person's own, or COSMO_DESKTOP_CHOICES.
@@ -120,7 +185,7 @@ public fn choicesPath() -> String {
         return String.from(path);
     }
     var path = String.from("");
-    if (Environment.variable("XDG_CONFIG_HOME") is Some(place)) {
+    if (Environment.variable("XDG_CONFIG_HOME") is Some(place) && place.startsWith("/")) {
         path.append(place);
     } else {
         path.append(Environment.variable("HOME") ?? "/root");
@@ -141,6 +206,13 @@ public struct ChoiceFile {
         var k = ChoiceFile { path: choicesPath(), at: null, next: 0, now: Choices.usual() };
         let _ = k.look();
         return k;
+    }
+
+    /// What the file says now, for who is about to change it.
+    public fn latest(borrow mut this) -> Choices {
+        this.next = 0;
+        let _ = this.look();
+        return this.now;
     }
 
     /// True when they are others than before. It looks at the file once a second at most.
@@ -168,7 +240,9 @@ public struct ChoiceFile {
     /// Keeps other choices, in the file too. False when that cannot be written.
     public fn keep(borrow mut this, c: Choices) -> bool {
         this.now = c;
-        let path = this.path.view();
+        let real = behindLinks(this.path.view());
+        let path = real.view();
+        let old = fileBytes(path);
         if (path.lastIndexOf("/") is Some(end)) {
             var place = path[..end];
             if (place.lastIndexOf("/") is Some(above)) {
@@ -179,7 +253,7 @@ public struct ChoiceFile {
         let replaced = match (FileReplacement.create(path)) {
             Ok(r) => {
                 var file = r;
-                if (file.write(c.text().bytes()) is Err(_)) {
+                if (file.write(c.textIn(StringView.fromUtf8(old.view()) ?? "").bytes()) is Err(_)) {
                     file.discard();
                     false
                 } else {

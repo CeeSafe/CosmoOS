@@ -1,5 +1,5 @@
-# The desktop (desktop/, docs/desktop/) as a package (ports/desktop/README.md): the desktop itself, its
-# Terminal, and the two typefaces they draw with. The programs are this tree's own, in CeeSafe, built by the pinned
+# The desktop (desktop/, docs/desktop/) as a package (ports/desktop/README.md): the desktop itself, its three
+# programs, and the two typefaces they draw with. The programs are this tree's own, in CeeSafe, built by the pinned
 # ceesafec (scripts/cee-gen.py) as hosted packages: static, against the musl sysroot and compiler-rt builtins the
 # BusyBox port builds, through its cc wrapper. CeeUI, which draws them, and the typefaces are pinned by commit or tag
 # and SHA-256, and fetched once into $(PORTS_CACHE) through scripts/fetch-pinned.py, from GitHub, then from this
@@ -33,8 +33,8 @@ DESKTOP_DIR      ?= $(dir $(OUT))desktop-$(ARCH)
 DESKTOP_STAGE    := $(DESKTOP_DIR)/stage
 DESKTOP_SHARE    := $(DESKTOP_STAGE)/usr/share
 DESKTOP_SOURCES  := $(wildcard $(ROOT)/desktop/*/ceesafe.* $(ROOT)/desktop/*/src/*.cee)
-DESKTOP_PROGRAMS := $(addprefix $(DESKTOP_DIR)/cosmo-,desktop terminal)
-DESKTOP_FILES    := $(addprefix $(ROOT)/ports/desktop/,package terminal.desktop)
+DESKTOP_PROGRAMS := $(addprefix $(DESKTOP_DIR)/cosmo-,desktop files settings terminal)
+DESKTOP_FILES    := $(addprefix $(ROOT)/ports/desktop/,package files.desktop settings.desktop terminal.desktop)
 
 $(CEEUI_TAR):
 	$(Q)$(PYTHON) $(ROOT)/scripts/fetch-pinned.py $@ $(CEEUI_SHA256) $(CEEUI_URL) $(PINNED_MIRROR)/$(notdir $@)
