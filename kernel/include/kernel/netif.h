@@ -26,6 +26,7 @@
 #define NETIF_RP_STRICT (1u << 9)  /* a datagram whose answer would not go out here is dropped (RFC 3704: Linux's rp_filter 1) */
 #define NETIF_RP_LOOSE (1u << 10)  /* one whose source nothing here could answer at all is (rp_filter 2) */
 #define NETIF_ARP_NOTIFY (1u << 11) /* its address is told to the link when it gets one or comes up (arp_notify) */
+#define NETIF_GUEST (1u << 12)     /* /dev/net/port's: a bridge's port or nothing, never an interface of the machine's own */
 
 /* nif->caps, set by the driver before netif_register (unit 11). */
 #define NETIF_CAP_TXCSUM (1u << 0)   /* finishes NET_CSUM_* transport checksums (virtio NEEDS_CSUM) */
@@ -36,13 +37,13 @@ struct netif;
 struct netif_ops {
     /* Takes the packet; any errno. Runs inside a read-side section (docs/kernel/quiesce/): must not sleep. */
     int (*transmit)(struct netif *nif, struct mbuf *m);
-    /* Mandatory: last reference dropped after netif_unregister; free the
-     * memory the netif is embedded in (netif_release_static for static). */
+    /* Mandatory: the last reference is gone; free the memory the netif is in (netif_release_static for a static one). */
     void (*release)(struct netif *nif);
     /* Optional diagnostic: descriptors handed to the device and not yet completed, and the ring's capacity in
      * `*capacity`. A statistic (racy against the completion path); any context. NULL: unknown. */
     unsigned (*tx_pending)(struct netif *nif, unsigned *capacity);
     void (*remove)(struct netif *nif);   /* takes an interface that is only software away; NULL: a device's stays */
+    int (*promisc)(struct netif *nif, bool on);   /* a device's: frames for any address, so it can be a bridge's port. Sleeps */
 };
 
 struct netif_stats {
@@ -88,10 +89,9 @@ int netif_register(struct netif *nif);
  * Sleeps. */
 void netif_unregister(struct netif *nif);
 void netif_release_static(struct netif *nif);
-/* The largest IP datagram the interface sends whole, from NETIF_MTU_MIN
- * to what its driver registered it with; -EINVAL past either. Learnt path
- * MTUs are forgotten; a connection with longer segments cuts them anew at
- * its next send. Thread context. */
+/* The largest IP datagram the interface sends whole, from NETIF_MTU_MIN to what its driver registered it with; -EINVAL
+ * past either. Learnt path MTUs are forgotten; a connection with longer segments cuts them anew at its next send. Thread
+ * context. */
 #define NETIF_MTU_MIN 576u   /* what IPv4 asks of every link (RFC 791); below 1280 IPv6 has no large segments */
 int netif_set_mtu(struct netif *nif, uint32_t mtu);
 

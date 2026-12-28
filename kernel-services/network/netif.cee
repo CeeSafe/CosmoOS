@@ -42,6 +42,7 @@ extern "C" {
         release: extern "C" fn(*mut netif);
         tx_pending: extern "C" fn(*mut netif, *mut u32) -> u32;
         remove: extern "C" fn(*mut netif);
+        promisc: extern "C" fn(*mut netif, bool) -> i32;
     }
     struct netif {
         obj: kobject;
@@ -221,6 +222,7 @@ extern "C" {
     /// netdev.cee: a frame that came in by an interface that is a port of a bridge, a port that leaves, and what an
     /// interface is to others: its kind, the other end of a pair, and the bridge that it is a port of.
     fn bridge_input(port: *mut netif, m: *mut mbuf);
+    fn bridge_sent(port: *mut netif, m: *mut mbuf) -> i32;
     fn bridge_leave(port: *mut netif);
     fn netdev_facts(nif: *netif, kind: *mut u32, peer: *mut u32, there: *mut u32, master: *mut u32);
     /// netns.cee: the network that the calling thread acts in.
@@ -237,6 +239,7 @@ extern "C" {
 /// protocols.
 const NETIF_UP: u32 = 1;
 const NETIF_LOOPBACK: u32 = 2;
+const NETIF_GUEST: u32 = 4096;
 const NETIF_GONE: u32 = 8;
 const NETIF_NODEFAULT: u32 = 16;
 const NETIF_FORWARD: u32 = 32;
@@ -1513,11 +1516,23 @@ unsafe fn txPending(nif: *mut netif, pending: *mut u32, capacity: *mut u32) -> b
     return live;
 }
 
-/// netif.h's netif_transmit: hands a packet to the driver, in a read-side section (netif_unregister sets GONE, then
-/// waits a grace period before the driver frees its queues), finishing a transport checksum the device cannot.
+/// netif.h's netif_transmit: hands a packet to the driver. What the machine sends by a device that is a port of a
+/// bridge is the bridge's to pass on: it may be for another port (netdev.cee).
 /// Safety: `nif` is a referenced interface; `m` a packet handed over.
 @export("netif_transmit")
 unsafe fn transmit(nif: *mut netif, m: *mut mbuf) -> i32 {
+    let n = Ptr.toBorrow(nif as *netif);
+    if (n.port.loadWith(LoadOrdering.Acquire) != 0 && !Ptr.toBorrow(n.ops).promisc.isNull()) {
+        return bridge_sent(nif, m);
+    }
+    return transmitBy(nif, m);
+}
+
+/// Hands a packet to the driver, in a read-side section (netif_unregister sets GONE, then waits a grace period before
+/// the driver frees its queues), finishing a transport checksum the device cannot.
+/// Safety: as netif_transmit.
+@export("netif_transmit_by")
+unsafe fn transmitBy(nif: *mut netif, m: *mut mbuf) -> i32 {
     quiesce_read_lock();
     let n = Ptr.toBorrow(nif as *netif);
     let flags = n.flags.loadWith(LoadOrdering.Acquire);
@@ -1686,6 +1701,10 @@ unsafe fn inputOne(m: *mut mbuf) {
     }
     if (Ptr.toBorrow(nif as *netif).port.loadWith(LoadOrdering.Acquire) != 0) {
         bridge_input(nif, m);
+        return;
+    }
+    if ((Ptr.toBorrow(nif as *netif).flags.loadWith(LoadOrdering.Relaxed) & NETIF_GUEST) != 0) {
+        m_freem(m); // its bridge has gone: it is on no network, and not on the machine's
         return;
     }
     ether_input(nif, m);

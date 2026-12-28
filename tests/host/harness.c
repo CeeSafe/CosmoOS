@@ -260,6 +260,8 @@ void netdev_addressed(struct netif *nif);
 void netdev_facts(const struct netif *nif, uint32_t *kind, uint32_t *peer, uint32_t *there, uint32_t *master);
 void bridge_input(struct netif *nif, struct mbuf *m);
 void bridge_leave(struct netif *nif);
+int bridge_sent(struct netif *nif, struct mbuf *m);
+int netport_init(void);
 __attribute__((weak)) uint32_t netns_here(void) { return harness_net; }
 __attribute__((weak)) uint32_t netns_act(uint32_t net)
 {
@@ -279,6 +281,8 @@ __attribute__((weak)) void netdev_facts(const struct netif *nif, uint32_t *kind,
 }
 __attribute__((weak)) void bridge_input(struct netif *nif, struct mbuf *m) { (void)nif, (void)m; }
 __attribute__((weak)) void bridge_leave(struct netif *nif) { (void)nif; }
+__attribute__((weak)) int bridge_sent(struct netif *nif, struct mbuf *m) { (void)nif, (void)m; return -1; }
+__attribute__((weak)) int netport_init(void) { return 0; }
 
 /* rtnetlink.c's, for a test of what calls it and not of what it tells. */
 void rtnetlink_changed(void);

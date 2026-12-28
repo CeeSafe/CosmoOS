@@ -105,7 +105,9 @@ list in order with no lock held across `ops->submit` (a driver may
 complete synchronously and re-enter); a refused resubmission goes back
 to the head. `blk_unregister` completes what is still pending with
 `-ENODEV`. Check: `blk-queue` (eight writes against two slots on the RAM
-device in deferred mode: all complete, in order, six requeued).
+device in deferred mode: all complete, in order, six requeued). The stack
+a drain takes does not depend on how many bios wait. Check: `test_blk`
+(`blk_drain_depth_complete`, `blk_drain_depth_refuse`, `blk_drain_again`).
 
 **D7b. Bio flags are the block layer's, not the driver's.** `BIO_PREFLUSH`
 and `BIO_FUA` are implemented as flush, write, flush chained by

@@ -11,7 +11,7 @@ six:
 | `net` | network configuration (`/dev/net/netctl`) and binding ports below 1024 |
 | `proc` | signalling, seeing and inspecting any process; raising resource limits |
 | `cred` | starting a process with other ids; changing uid, gid and groups |
-| `device` | opening raw device nodes (`/dev/net/tap`, `/dev/vmm`) |
+| `device` | opening raw device nodes (`/dev/net/tap`, `/dev/net/port`, `/dev/vmm`) |
 
 (`kernel/include/uapi/cosmo/syscall.h`, `COSMO_PRIV_*`.)
 init starts with all six. A child inherits its parent's set; a set can

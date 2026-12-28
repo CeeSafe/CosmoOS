@@ -16,6 +16,7 @@ extern "C" {
         transmit: extern "C" fn(*mut netif, *mut mbuf) -> i32;
         release: extern "C" fn(*mut netif);
         tx_pending: extern "C" fn(*mut netif, *mut u32) -> u32;
+        promisc: extern "C" fn(*mut netif, bool) -> i32;
     }
     public struct netif {
         obj: kobject;
