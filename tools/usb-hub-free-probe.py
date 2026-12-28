@@ -95,7 +95,8 @@ def main() -> int:
         freed = "the hub was freed under its removal"
         unplugged = re.search(r"^SELFTEST: usb-hub-unplug +\.\.\. ok", said, re.M) is not None
         ok = freed in found if a.old else bool(found) and freed not in found and unplugged
-        seen = ", ".join(sorted(set(found))) + (", usb-hub-unplug passed" if unplugged else "") if found else "" or f"no verdict (see {work / 'run.log'})"
+        seen = ", ".join(sorted(set(found))) or f"no verdict (see {work / 'run.log'})"
+        seen += ", usb-hub-unplug passed" if unplugged else ", usb-hub-unplug did not pass"
         print(f"PROBE: {'PASS' if ok else 'FAIL'} arch={a.arch} mode={mode} smp={a.smp}: {seen} ({work})")
         return 0 if ok else 1
     finally:
