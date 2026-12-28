@@ -200,7 +200,7 @@ unsafe fn panicFlush(arg: *mut void, y0: u32, y1: u32) -> bool {
     return driver.panic_flush(driver.arg, y0, last);
 }
 
-/// The boot framebuffer, seen while the console is on it.
+/// The boot framebuffer, seen while the console is on it: from a driver's surface nothing is learnt.
 /// Safety: thread context, under DISPLAY.
 unsafe fn seeBoot(d: borrow mut Display) {
     if (fbconGeometry(borrow mut GEOMETRY as *mut fbcon_geometry) && !GEOMETRY.surface && GEOMETRY.bytes_pp == 4) {
@@ -322,9 +322,7 @@ unsafe fn attach(s: *fbcon_surface) -> i32 {
     var guard = DISPLAY.lock();
     let d = guard.data();
     if (!d.held) {
-        if (d.driver == 0) {
-            seeBoot(mut d);
-        }
+        seeBoot(mut d);
         let rc = fbcon_attach(s);
         if (rc == 0) {
             d.driver = s as usize;
@@ -398,9 +396,7 @@ unsafe fn openFile(vn: *mut vnode, f: *mut file) -> i32 {
     if (d.held) {
         return truncate<i32>(-EBUSY);
     }
-    if (d.driver == 0) {
-        seeBoot(mut d);
-    }
+    seeBoot(mut d);
     let rc = cover(mut d);
     if (rc != 0) {
         return rc;
@@ -493,9 +489,7 @@ unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usi
             return -EINVAL;
         }
         let _ = memcpy((screen + at) as *mut void, pixels as *void, n);
-        if (n > 0) {
-            wrote(mut d, truncate<u32>(at / pitch), truncate<u32>((at + n + pitch - 1) / pitch));
-        }
+        wrote(mut d, truncate<u32>(at / pitch), truncate<u32>((at + n + pitch - 1) / pitch));
         return truncate<i64>(len);
     }
     let row = part[2] * 4;
@@ -506,9 +500,7 @@ unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usi
         let to = screen + (part[1] + y) * pitch + part[0] * 4;
         let _ = memcpy(to as *mut void, (pixels + y * row) as *void, row);
     }
-    if (n > 0) {
-        wrote(mut d, truncate<u32>(part[1]), truncate<u32>(part[1] + part[3]));
-    }
+    wrote(mut d, truncate<u32>(part[1]), truncate<u32>(part[1] + part[3]));
     return truncate<i64>(len);
 }
 

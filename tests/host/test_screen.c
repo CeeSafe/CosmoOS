@@ -87,7 +87,7 @@ bool fbcon_geometry(struct fbcon_geometry *out)
     if (g_shown == NULL && g_boot == NULL)
         return false;
     out->surface = g_shown != NULL;
-    out->bytes_pp = 4;
+    out->bytes_pp = g_boot_fb.bpp / 8;
     out->base = g_shown != NULL ? g_shown->base : g_boot;
     out->width = g_shown != NULL ? g_shown->width : g_boot_fb.width;
     out->height = g_shown != NULL ? g_shown->height : g_boot_fb.height;
@@ -236,6 +236,9 @@ static void test_console(void)
 static void test_boot(void)
 {
     boot_screen(50, 12, 208);   /* 8 bytes of a row are not shown */
+    g_boot_fb.bpp = 16;         /* not a screen for programs */
+    EXPECT(open_it(g_display) == -ENODEV);
+    g_boot_fb.bpp = 32;
     g_root = false;
     EXPECT(open_it(g_display) == -EPERM);
     g_root = true;
@@ -276,6 +279,8 @@ static void test_driver(bool boot)
     g_dmg0 = 1, g_dmg1 = 2;
     EXPECT(put(rect(60, 4, 4, 2), 0x44, 32) == 40 && put(256 * 9 + 8, 0x55, 256) == 264);
     EXPECT(display_take_damage(a, &y0, &y1) && y0 == 4 && y1 == 11 && !display_take_damage(a, &y0, &y1));
+    EXPECT(put(rect(0, 9, 1, 2), 0x44, 8) == 16 && put(rect(0, 3, 1, 1), 0x44, 4) == 12 && put(rect(0, 5, 1, 1), 0x44, 4) == 12);
+    EXPECT(display_take_damage(a, &y0, &y1) && y0 == 3 && y1 == 11);
     EXPECT(put(rect(0, 1, 1, 1), 0x44, 4) == 12 && display_take_damage(a, &y0, &y1) && y0 == 1 && y1 == 2);
     EXPECT(put(256 * 20, 0, 0) == 8 && !display_take_damage(a, &y0, &y1));
 
