@@ -1511,16 +1511,16 @@ static bool rm_pass(struct blkdev *bd, struct pci_device *pdev, bool held, unsig
     RM_CHECK(s.c_ok >= 4);
 
     if (held) {
-        /* Nothing completes from here: accepted minus completed grows
-         * until the driver's table is full and the excess is pending. */
+        /* Nothing is taken off the ring from here, so the table fills up.
+         * Asked once: a bio taken before can still complete (TEST-49). */
         g_rm->hold_completions(bd);
         end = clock_now_ns() + 2000ull * 1000000ull;
-        while (rm_outstanding(&s) <= nr_slots && clock_now_ns() < end) {
+        bool full;
+        while (!(full = rm_outstanding(&s) > nr_slots) && clock_now_ns() < end) {
             RM_CHECK(rm_order_ok(&s));
             sched_yield();
         }
-        RM_CHECK(rm_order_ok(&s));
-        RM_CHECK(rm_outstanding(&s) > nr_slots);
+        RM_CHECK(rm_order_ok(&s) && full);
     }
 
     unsigned releases0 = g_rm->releases();
