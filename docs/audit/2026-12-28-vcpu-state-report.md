@@ -48,7 +48,7 @@ the interrupts above, and the vector last offered to the guest, which VMX's part
 - Hyper-V with nested VT-x on an Intel i7-8700B: every self-test passes (558), `hv-guest-state` in 348 ms and
   `hv-state-refused` in 2.4 s.
 - `make BUILD=debug test` in QEMU for x86-64 (nested SVM) and AArch64: passed. `make host-test`: passed.
-- These ran on VIRT-21's branch before its merge; main has the same code since (its last commit changed no generated C).
+- These ran on this branch as it is, on main with VIRT-21 and SEC-29.
 - `check-docs.py` and the `cee-share.py` gate pass.
 - Not run: the full matrix, by the owner's rule for these units.
 
