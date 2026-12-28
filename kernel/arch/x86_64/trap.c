@@ -9,7 +9,6 @@
  * has to know about the controller.
  */
 
-#include <kernel/extable.h>
 #include <kernel/interrupt.h>
 #include <kernel/lockup.h>
 #include <kernel/lockdep.h>
@@ -76,6 +75,8 @@ void x86_trap_dispatch(struct arch_trap_frame *frame)
     bool is_interrupt = vector >= X86_EXCEPTION_COUNT;
     struct percpu *pc = this_cpu();
 
+    if (vector == X86_TRAP_GP && (frame->cs & 3) == 0 && x86_wrmsr_refused(&frame->rip))
+        return;
     if (is_interrupt) {
         pc->irq_depth++;
         pc->irq_count++;
@@ -311,26 +312,6 @@ const char *arch_trap_name(unsigned vector)
     return "interrupt";
 }
 
-uintptr_t arch_trap_frame_pc(const struct arch_trap_frame *frame)
-{
-    return (uintptr_t)frame->rip;
-}
-
-uint64_t arch_trap_frame_detail(const struct arch_trap_frame *frame)
-{
-    return frame->error_code;
-}
-
-uintptr_t arch_trap_frame_sp(const struct arch_trap_frame *frame)
-{
-    return (uintptr_t)frame->rsp;
-}
-
-uintptr_t arch_trap_frame_fp(const struct arch_trap_frame *frame)
-{
-    return (uintptr_t)frame->rbp;
-}
-
 void arch_trap_frame_dump(const struct arch_trap_frame *f)
 {
     kprintf("trap %llu (%s) error=0x%llx\n",
@@ -408,15 +389,6 @@ void arch_trap_unhandled(unsigned vector, struct arch_trap_frame *frame)
 void arch_debug_break(void)
 {
     __asm__ volatile("int3" ::: "memory");
-}
-
-bool arch_trap_fixup(struct arch_trap_frame *frame)
-{
-    uintptr_t fixup = extable_fixup((uintptr_t)frame->rip);
-    if (fixup == 0)
-        return false;
-    frame->rip = fixup;
-    return true;
 }
 
 uintptr_t arch_trap_fault_address(const struct arch_trap_frame *frame)

@@ -2747,6 +2747,13 @@ See the [history index](README.md).
   `tests/boot/test_firmware_stall.py`. Report:
   `docs/audit/2026-10-11-firmware-stall-retry-report.md`.
 
+- **ceesafec 0.95.132** (2026-12-28, `ceesafec-132`): the pin moves from
+  0.95.69 to the latest release, which the desktop's CeeUI needs. No source
+  changed. TinyCC, the system's C compiler, passes `-Wl,--gc-sections` over,
+  with which the new compiler links, and has the two functions of
+  `<immintrin.h>` that its runtime uses on x86-64: without them no CeeSafe
+  program could be built on CosmoOS (`tools/tcc-ceesafec-probe.py`).
+  `docs/audit/2026-12-28-ceesafec-0.95.132-report.md`.
 - **`net-bench` counters and fixed windows (2026-10-11; PR #363).** A
   blocker for M4: #351 sent aarch64 CI's `net-bench` over its 8 s budget
   and was reverted (#356). `net-bench` now prints, per round, wall time,
@@ -5659,8 +5666,34 @@ See the [history index](README.md).
   - A process that was waited for is in no group and no user's any more (SMP-13):
     `tools/reaped-group-probe.py`.
   - Report: `docs/audit/2026-12-24-pkg-build-report.md`.
+- **Signals to Hyper-V** (2026-12-28, `vmbus-signals`):
+  - `vmbus` signals the host only when it had read everything before the packet
+    and does not mask signals: Hyper-V let a guest that signalled for every
+    packet stand still for seconds.
+  - `test_vmbus`, "signals"; `tools/vmbus-signals-probe.py`.
+  - `tools/hyperv-vmbus-test.sh` passed on a real Hyper-V, the network adapter's first.
+  - Backlog DRV-26 and DRV-43 closed; DRV-44 and TEST-51 opened.
+  - Report: `docs/audit/2026-12-28-vmbus-signals-report.md`.
 - **Perl as a package** (2026-12-24, `perl-package`):
   - `ports/perl` (5.40.2, with perl-cross 1.6.2): a static perl with every extension linked
     in, its scripts and its library.
   - `make test-ports`, step l (`tests/perlport/check.pl`).
   - Report: `docs/audit/2026-12-24-perl-package-report.md`.
+- **MSR values that the CPU refuses** (2026-12-28, `guest-msr-check`):
+  - A guest's bad value for LSTAR, CSTAR, SFMASK, KERNEL_GS_BASE, TSC_AUX or XCR0 is its
+    own #GP; under VT-x it stopped the host.
+  - Self-test `hv-guest-msr` (`guest_msr.S`); `tools/guest-msr-probe.py`.
+  - Backlog VIRT-16 closed; VIRT-17 and VIRT-18 opened. Report:
+    `docs/audit/2026-12-28-guest-msr-report.md`.
+- **STAR too** (2026-12-28, `guest-star`):
+  - A guest's STAR that an Intel CPU refuses is the guest's #GP; it stopped the host, which
+    `guest-msr-check` had missed. A guest's MSR that the rules miss now fails the vCPU's
+    entry and not the host (`x86_wrmsr_try`).
+  - `hv-guest-msr`; `tools/guest-msr-probe.py --star`.
+  - Backlog VIRT-21. Report: `docs/audit/2026-12-28-guest-star-report.md`.
+- **A thread pointer that is no address** (2026-12-28, `tls-base`):
+  - `SYS_thread_create`, Linux's `clone` with `CLONE_SETTLS` and a `ptrace` that sets registers
+    refuse a thread pointer outside the program's addresses on x86-64, as `SYS_set_tls` and
+    `arch_prctl` did: loading one that is not canonical stopped the kernel.
+  - `tptest` (CeeSafe, rc.test), `lxtest`, `lxtrace`; `tools/thread-pointer-probe.py`.
+  - Backlog SEC-29 closed. Report: `docs/audit/2026-12-28-thread-pointer-report.md`.

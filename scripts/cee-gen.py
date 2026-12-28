@@ -62,7 +62,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-CEESAFEC_VERSION = "0.95.69"
+CEESAFEC_VERSION = "0.95.132"
 
 # Each port: its CeeSafe source, the C it generates, what that C is, the header ceesafec generates for it (None
 # when the port's header is hand-written C, imported by the source), and whether it uses CeeSafe's kernel library
@@ -212,6 +212,8 @@ PORTS = [
     ("kernel/arch/aarch64/spec.cee", "kernel/arch/aarch64/spec.c",
      "The speculative-execution policy on AArch64 (docs/kernel/security/speculation.md)",
      "kernel/include/kernel/aarch64_spec_types.h", True),
+    ("kernel/arch/x86_64/trapframe.cee", "kernel/arch/x86_64/trapframe.c",
+     "What generic code asks of a trap's frame (arch/trap.h)", None, False),
     ("kernel/arch/x86_64/modreloc.cee", "kernel/arch/x86_64/modreloc.c",
      "x86-64 relocations for ET_REL kernel modules (arch/module.h)", None, False),
     ("kernel/arch/x86_64/i8042.cee", "kernel/arch/x86_64/i8042.c",
@@ -819,6 +821,8 @@ PORTS = [
      "screentest: /dev/display and /dev/input as a desktop uses them (tests/boot/display_test.py)", None, False),
     ("userland/system/trunctest.cee", "userland/system/trunctest.c",
      "trunctest: SYS_ftruncate from a program: grown, cut, refused (rc.test; TRUNCTEST: PASS)", None, False),
+    ("userland/tests/tptest.cee", "userland/tests/tptest.c",
+     "tptest: the thread pointer SYS_thread_create is given (rc.test; TPTEST: PASS)", None, False),
     ("userland/tests/mathtest.cee", "userland/tests/mathtest.c",
      "mathtest: <math.h>, printf's and strtod's doubles on the machine itself (rc.test; MATHTEST: PASS)", None, False),
     ("userland/system/locktest.cee", "userland/system/locktest.c",

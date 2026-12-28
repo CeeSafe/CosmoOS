@@ -1,6 +1,7 @@
 // hvtest_x86.cee - the x86 guest tests of roadmap 1.2 C1 (docs/kernel-services/virtualization/testing.md):
 //
 //   hv-guest-dr       the debug registers, RDPMC, WBINVD and RDTSCP (guest_dr.S prints "11GWT")
+//   hv-guest-msr      MSR and XCR0 values that a CPU refuses (guest_msr.S prints "LCKFGSIMTAPX"; VIRT-16, VIRT-21)
 //   hv-guest-leaves   the CPUID leaves and the TSC a guest sees (guest_leaves.S prints "MVNASFTR" where the host is
 //                     one whose guests are told their TSC's rate in leaf 0x15, "MVNASfTR" on any other)
 //   hv-guest-string   INS/OUTS element by element, the owner answering two INS elements, and a 32-bit paged guest's
@@ -112,6 +113,10 @@ extern "C" {
         affinity: u64,
     ) -> *mut thread;
     fn thread_join(t: *mut thread) -> i32;
+    fn x86_wrmsr_try(msr: u32, value: u64) -> bool;
+    fn hv_rdmsr(msr: u32) -> u64;
+    fn arch_irq_save_hw() -> u64;
+    fn arch_irq_restore_hw(state: u64);
     fn cpu_online_mask() -> u64;
     fn vm_msi(vm: *mut vm, address: u64, data: u64) -> i32;
     fn vm_irqchip(vm: *mut vm) -> i32;
@@ -394,6 +399,22 @@ unsafe fn memHigh(reason: *mut *CChar) -> bool {
 @export("selftest_hv_guest_mtrr")
 unsafe fn guestMtrr(reason: *mut *CChar) -> bool =>
     haltsPrinting(reason, "hv-mtrr", "tests/hv/guest_mtrr.bin\0", "MCDVFZ");
+
+/// MSR and XCR0 values that the CPU refuses are the guest's #GP, not the host's (VIRT-16, VIRT-21). And one that is
+/// loaded all the same is refused with no harm to the host: an LSTAR that is not canonical, which the CPU never takes.
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_msr")
+unsafe fn guestMsr(reason: *mut *CChar) -> bool {
+    let s = arch_irq_save_hw();
+    let lstar = hv_rdmsr(0xC0000082);
+    let took = x86_wrmsr_try(0xC0000082, 1u64 << 63);
+    let back = x86_wrmsr_try(0xC0000082, lstar);
+    arch_irq_restore_hw(s);
+    if ((took && !Ptr.toBorrow(cpuInfo()).tcg) || !back) { // QEMU's own CPU takes any
+        return failed(reason, "WRMSR took an address that is not canonical, or not one that is\0");
+    }
+    return haltsPrinting(reason, "hv-msr", "tests/hv/guest_msr.bin\0", "LCKFGSIMTAPX");
+}
 
 /// One of the host's own CPUID leaves: EAX, EBX, ECX, EDX.
 /// Safety: none beyond the instruction's.

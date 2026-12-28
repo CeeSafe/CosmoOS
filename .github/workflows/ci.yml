@@ -166,7 +166,7 @@ jobs:
 
       - name: Install the pinned ceesafec
         env:
-          CEESAFEC_SHA256: 696e16f190cdcdeda460fd363459a3f7effc0d82d869fb100c714d0d85f4d354   # ceesafec-linux-x64.tar.gz of the pinned release
+          CEESAFEC_SHA256: a67000c64620a232860da0bb01d67f973e188cc9a4e309286e05fb842d071e6d   # ceesafec-linux-x64.tar.gz of the pinned release
           GH_TOKEN: ${{ github.token }}
         run: |
           v=$(python3 scripts/cee-gen.py --pinned)
