@@ -1294,7 +1294,9 @@ of it. This unit is the missing door, and it adds no mechanism.
 **Five system calls.** `SYS_thread_create` takes a `struct cosmo_thread`
 (as `SYS_spawn` takes a `struct cosmo_spawn`, and for the same reason: the
 fields will grow, and appending them behind a flag is how this interface
-grows without a version number) and returns the new thread's id.
+grows without a version number) and returns the new thread's id. Its `tls`
+is 0 or an address whose first eight bytes are in the caller's space
+(`-EFAULT`), as `SYS_set_tls`'s is.
 `SYS_thread_exit` ends the calling thread; `SYS_exit` still ends the
 process, which is what it already meant, `process_exit` and
 `process_thread_exit` having been two functions since §11.

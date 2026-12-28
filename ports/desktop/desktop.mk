@@ -92,8 +92,9 @@ desktop: $(DESKTOP_STAGE)/.stamp
 SERVER_PACKAGES     += $(ROOT)/ports/desktop/package=$(DESKTOP_STAGE)
 SERVER_PACKAGE_DEPS += $(DESKTOP_STAGE)/.stamp $(ROOT)/ports/desktop/package
 
-# A repository with this package alone, for the desktop's test (tests/boot/desktop_test.py).
-DESKTOP_REPO := $(OUT)/desktop-repo
+# A repository with this package alone, for the desktop's test (tests/boot/desktop_test.py): one for each version, so that
+# none holds an older one.
+DESKTOP_REPO := $(OUT)/desktop-repo-$(shell sed -n 's/^version: //p' $(ROOT)/ports/desktop/package)
 
 $(DESKTOP_REPO)/INDEX: $(DESKTOP_STAGE)/.stamp $(ROOT)/ports/desktop/package $(ROOT)/tools/pkgbuild.py $(PKGSIGN_KEY)
 	$(Q)mkdir -p $(DESKTOP_REPO)

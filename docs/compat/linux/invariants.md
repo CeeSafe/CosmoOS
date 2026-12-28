@@ -158,8 +158,11 @@ value before loading the incoming one's; a clone starts with
 stores into `thread->tls_base` and writes `MSR_FS_BASE` at once;
 `arch_thread_switch_prepare` writes `MSR_FS_BASE` from
 `next->tls_base` on every switch to a thread with a process, so a
+value that is not canonical must never get there (a #GP in the kernel):
+`arch_prctl`, `CLONE_SETTLS` and a tracer's FS base are refused outside the
+program's addresses (`lxtest`, `lxtrace`; SEC-29). A
 Linux process resumes with its own `%fs` base after any preemption or
-sleep, and a native process resumes with 0. Check: `lxtest` sets the
+sleep, and a native process with its own (`SYS_set_tls`). Check: `lxtest` sets the
 base, reads it back with `ARCH_GET_FS`, reads a word through `%fs:0`,
 sleeps 10 ms (a switch away and back) and reads through `%fs:0` again;
 `hello_musl` runs musl's TLS set-up and `errno` accesses through `%fs`.
