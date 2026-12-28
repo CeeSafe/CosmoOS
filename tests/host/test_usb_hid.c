@@ -249,6 +249,21 @@ bool input_pointer(uint8_t buttons, int16_t dx, int16_t dy, int8_t wheel)
     M = (struct moved){ M.n + 1, buttons, dx, dy, wheel };
     return g_open;
 }
+static struct { unsigned n; int buttons, x, y, wheel; } P;   /* the places told */
+bool input_pointer_at(uint8_t buttons, uint16_t x, uint16_t y, int8_t wheel);
+bool input_pointer_at(uint8_t buttons, uint16_t x, uint16_t y, int8_t wheel)
+{
+    P.n++;
+    P.buttons = buttons, P.x = x, P.y = y, P.wheel = wheel;
+    return g_open;
+}
+static bool at_place(unsigned n, int buttons, int x, int y, int wheel)
+{
+    bool same = P.n == n && P.buttons == buttons && P.x == x && P.y == y && P.wheel == wheel;
+    if (!same)
+        fprintf(stderr, "place %u: %d %d,%d %d\n", P.n, P.buttons, P.x, P.y, P.wheel);
+    return same;
+}
 static bool moved(unsigned n, int buttons, int dx, int dy, int wheel)
 {
     bool same = M.n == n && M.buttons == buttons && M.dx == dx && M.dy == dy && M.wheel == wheel;
@@ -352,13 +367,24 @@ static const uint8_t receiver_mouse[] = {
     0x06, 0x00, 0xff, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x11, 0x75, 0x08, 0x95, 0x13, 0x15, 0x00, 0x26, 0xff, 0x00,
     0x09, 0x02, 0x81, 0x00, 0x09, 0x02, 0x91, 0x00, 0xc0,
 };
-/* QEMU's tablet: a place, in fifteen bits each way. */
+/* QEMU's tablet: a place, in fifteen bits each way, and a wheel. */
 static const uint8_t tablet[] = {
     0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00,
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,
     0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
     0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+    0x05, 0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
     0xc0, 0xc0,
+};
+/* A pointer in sixteen bits without a sign, whose most is written in two bytes, where it reads as -1; and one that goes
+ * from -100 to 100. */
+static const uint8_t wide_tablet[] = {
+    0x05, 0x01, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x26, 0xff, 0xff, 0x09, 0x30, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
+    0x15, 0x9c, 0x25, 0x64, 0x09, 0x31, 0x75, 0x08, 0x81, 0x02, 0xc0,
+};
+/* One that says nothing of how far it goes. */
+static const uint8_t endless_tablet[] = {
+    0x05, 0x01, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x30, 0x09, 0x31, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xc0,
 };
 /* A mouse whose two reports are described in turns: the first's buttons, a maker's own byte of the second, and the
  * first's motion. */
@@ -579,12 +605,50 @@ static void test_receiver(void)
     unplug();
 }
 
+static void test_tablet(void)
+{
+    SETUP(cfg_tablet);
+    memset(&P, 0, sizeof(P));
+    S.report[0] = tablet;
+    S.report_len[0] = sizeof(tablet);
+    EXPECT(probe() == 0 && S.submits == 1 && S.protocol[0] == -1);
+    REPORT(1, 0, 0xff, 0x7f, 0, 0, 0);
+    EXPECT(at_place(1, 0, 65535, 0, 0) && M.n == 0);
+    REPORT(1, 0, 0xff, 0x7f, 0, 0, 0);     /* the same again: nothing has changed */
+    EXPECT(P.n == 1);
+    REPORT(1, 5, 0xff, 0x7f, 0, 0, 0);
+    EXPECT(at_place(2, 5, 65535, 0, 0));
+    REPORT(1, 5, 0x00, 0x40, 0xff, 0x3f, 0xff);
+    EXPECT(at_place(3, 5, 0x4000 * 65535 / 0x7fff, 0x3fff * 65535 / 0x7fff, -1));
+    REPORT(1, 5, 0x00, 0x40, 0xff, 0x3f, 0xff);   /* the wheel is a distance */
+    EXPECT(P.n == 4);
+    REPORT(1, 0, 0x00, 0x80, 0x01, 0x80, 0);      /* past the end it named */
+    EXPECT(at_place(5, 0, 65535, 65535, 0));
+    unplug();
+    SETUP(cfg_tablet);
+    memset(&P, 0, sizeof(P));
+    S.report[0] = wide_tablet;
+    S.report_len[0] = sizeof(wide_tablet);
+    g_udev.raw_config[9 + 9 + 7] = sizeof(wide_tablet);
+    EXPECT(probe() == 0 && S.submits == 1);
+    REPORT(1, 0xff, 0xff, 0x64);
+    EXPECT(at_place(1, 0, 65535, 65535, 0));
+    REPORT(1, 0x00, 0x80, 0x00);
+    EXPECT(at_place(2, 0, 0x8000, 32767, 0));
+    REPORT(1, 0x01, 0x00, 0x9c);
+    EXPECT(at_place(3, 0, 1, 0, 0));
+    REPORT(1, 0x00, 0x00, 0x80);
+    EXPECT(at_place(4, 0, 0, 0, 0));
+    unplug();
+}
+
 static void test_neither(void)
 {
     SETUP(cfg_tablet);
-    S.report[0] = tablet;
-    S.report_len[0] = sizeof(tablet);
-    EXPECT(probe() == 0 && S.submits == 0 && logged("usb-hid: usb0-3: an absolute pointer; not driven\n"));
+    S.report[0] = endless_tablet;
+    S.report_len[0] = sizeof(endless_tablet);
+    g_udev.raw_config[9 + 9 + 7] = sizeof(endless_tablet);
+    EXPECT(probe() == 0 && S.submits == 0 && logged("usb-hid: usb0-3: a pointer that does not say how far it goes; not driven\n"));
     unplug();
     SETUP(cfg_knob);
     S.report[0] = volume_knob;
@@ -777,6 +841,15 @@ static void put_bits(uint8_t *r, unsigned at, unsigned n, uint32_t v)
 
 /* A mouse whose fields come in any order, of any width, between padding, fields of no interest and reports of no
  * interest, said in the several ways a descriptor can: then what it reports must come out as it went in. */
+/* A logical extent, which has a sign, in as many bytes as it needs, or more. */
+static void extent(uint8_t tag, int64_t v)
+{
+    unsigned n = v >= -128 && v < 128 && rnd(2) ? 1 : v >= -32768 && v < 32768 && rnd(2) ? 2 : 4;
+    g_desc[g_ndesc++] = (uint8_t)(tag | (n == 4 ? 3 : n));
+    for (unsigned i = 0; i < n; i++)
+        g_desc[g_ndesc++] = (uint8_t)(v >> (8 * i));
+}
+
 static void test_any_layout(void)
 {
     for (unsigned round = 0; round < 3000; round++) {
@@ -792,6 +865,10 @@ static void test_any_layout(void)
         if (id) item(0x84, id);
         bool nested = rnd(2);
         if (nested) { item(0x08, 1); item(0xa0, 0); }
+        bool place = rnd(3) == 0, sign = rnd(2);   /* a place and not a distance; from less than nothing */
+        int64_t low = !place ? 0 : sign ? -(int64_t)rnd(1u << (xy - 1)) - 1 : (int64_t)rnd(1u << (xy - 1));
+        int64_t high = !place ? 0 : low + 1 + rnd((uint32_t)((sign ? 1ll << (xy - 1) : 1ll << xy) - low - 1));
+        unsigned kind = place ? 2 : 6;
         unsigned todo = 7;               /* buttons, motion, wheel */
         unsigned page = 1;               /* in force: said again only when it must be, or by chance */
         while (todo != 0) {
@@ -823,12 +900,15 @@ static void test_any_layout(void)
                 bool swapped = rnd(2), whole = rnd(2);   /* a usage may name its page, whichever is in force */
                 if (whole || page != 1) item(0x04, page = whole ? 0x0c : 1);
                 item(0x74, xy);
+                if (place) {
+                    extent(0x14, low); extent(0x24, high);
+                }
                 item(0x08, (whole ? 0x10000 : 0) | (swapped ? 0x31 : 0x30));
                 if (rnd(2)) {
-                    item(0x08, swapped ? 0x10030 : 0x10031); item(0x94, 2); item(0x80, 6);
+                    item(0x08, swapped ? 0x10030 : 0x10031); item(0x94, 2); item(0x80, kind);
                 } else {
-                    item(0x94, 1); item(0x80, 6);
-                    item(0x08, (whole ? 0x10000 : 0) | (swapped ? 0x30 : 0x31)); item(0x80, 6);
+                    item(0x94, 1); item(0x80, kind);
+                    item(0x08, (whole ? 0x10000 : 0) | (swapped ? 0x30 : 0x31)); item(0x80, kind);
                 }
                 at_x = bits + (swapped ? xy : 0);
                 at_y = bits + (swapped ? 0 : xy);
@@ -853,6 +933,8 @@ static void test_any_layout(void)
         g_udev.intf[0].ep[0].desc.wMaxPacketSize = (uint16_t)(1 + rnd(64));
         EXPECT(probe() == 0 && S.protocol[0] == 1 && S.out[1] != NULL && S.out[1]->len >= (bits + 7) / 8);
         unsigned events = 0, held = 0;
+        int64_t was_x = 0, was_y = 0;
+        memset(&P, 0, sizeof(P));
         for (unsigned k = 0; k < 8; k++) {
             uint8_t r[128];
             for (unsigned i = 0; i < sizeof(r); i++)
@@ -870,9 +952,17 @@ static void test_any_layout(void)
             r[0] = id ? (uint8_t)id : r[0];
             report(1, r, (bits + 7) / 8);
 #define LIMIT(v, m) ((v) > (m) ? (m) : (v) < -(m) ? -(m) : (v))
-            if (b != held || x != 0 || y != 0 || w != 0)
+            if (place) {
+                int64_t px = sign ? x : x & ((1 << xy) - 1), py = sign ? y : y & ((1 << xy) - 1);
+                px = ((px < low ? low : px > high ? high : px) - low) * 65535 / (high - low);
+                py = ((py < low ? low : py > high ? high : py) - low) * 65535 / (high - low);
+                if (b != held || px != was_x || py != was_y || w != 0)
+                    EXPECT(at_place(++events, (int)b, (int)px, (int)py, LIMIT(w, 127)));
+                was_x = px, was_y = py;
+            } else if (b != held || x != 0 || y != 0 || w != 0) {
                 EXPECT(moved(++events, (int)b, LIMIT(x, 32767), LIMIT(y, 32767), LIMIT(w, 127)));
-            EXPECT(M.n == events);
+            }
+            EXPECT((place ? P.n : M.n) == events && (place ? M.n : P.n) == 0);
             held = b;
         }
         unplug();
@@ -934,7 +1024,7 @@ int main(void)
         { "keyboard", test_keyboard },
         { "mouse", test_mouse },
         { "receiver", test_receiver },
-        { "neither", test_neither },
+        { "tablet", test_tablet }, { "neither", test_neither },
         { "errors", test_errors },
         { "gone", test_gone },
         { "no-memory", test_no_memory },

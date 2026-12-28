@@ -187,7 +187,8 @@ is no other.
 
 **`tests/host/test_usb_hid.c`** runs the driver against a simulated device:
 the reports of a keyboard, of a boot mouse, of a wireless receiver with twelve
-bits of motion in the second of its numbered reports; a tablet and a volume
+bits of motion in the second of its numbered reports; two tablets, whose places
+must come out at both edges and past them, one that does not say how far it goes, and a volume
 knob; endpoints that halt once, ten times, for ever, and while the worker is at
 another; removal with a request out, called back late, or kept by the
 controller; no memory at each allocation. Three thousand descriptors are made

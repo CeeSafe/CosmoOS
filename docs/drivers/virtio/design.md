@@ -340,9 +340,10 @@ MSI-X vectors, the configuration's and one queue's).
   `vm_unmap_phys` tears a region down 128 KiB at a time and neither MMU
   splits a 2 MiB block (selftest `vm-direct-ranges`). The frame is
   set on the scanout, flushed whole, then handed to fbcon as a
-  `struct fbcon_surface` (`fbcon_attach`; `docs/kernel/diagnostics/design.md`).
+  `struct fbcon_surface` (`display_attach`; `docs/kernel/diagnostics/design.md`).
+  While a program has `/dev/display` the frame is the program's.
 - **The `vgpu` thread**, every 16 ms:
-  - takes the band fbcon drew (`fbcon_take_damage`) and sends
+  - takes the band that fbcon or the program drew (`display_take_damage`) and sends
     `TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH` for those rows. Rows whose
     flush fails stay pending, merged with the next band;
   - reads the configuration's `events_read`. On `VIRTIO_GPU_EVENT_DISPLAY`
@@ -362,7 +363,7 @@ MSI-X vectors, the configuration's and one queue's).
     context.
 - **In panic mode** fbcon calls `vgpu_panic_flush` after each write,
   with the frame the surface belongs to (not `g->frame`, which names a
-  new frame only after `fbcon_attach` returns). It
+  new frame only after `display_attach` returns). It
   sends the transfer and flush from its own pair of pages and polls
   for each, at most 200 ms, through `virtq_add_panic` and
   `virtq_pop_panic`, which take the queue's lock untracked: in debug
@@ -383,7 +384,7 @@ MSI-X vectors, the configuration's and one queue's).
 - **After a timeout** (`broken`) no request is built in `g->cmd`, which
   the device may still be reading: each command's builder returns
   `-EIO` first, including the scanout restore on a failed resize.
-- **Remove:** stop and join the thread, `fbcon_detach` (the console
+- **Remove:** stop and join the thread, `display_detach` (the console
   returns to the boot framebuffer, or to the serial port alone), turn the
   scanout off (resource 0), drop the frame, reset the device.
 

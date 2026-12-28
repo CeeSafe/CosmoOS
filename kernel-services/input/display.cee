@@ -1,20 +1,37 @@
-// display.cee - /dev/display: the screen the firmware lit, for one program (a VM engine showing its guest; roadmap 2.0
-// VM5).
+// display.cee - /dev/display: the machine's screen, for one program (a desktop; a VM engine showing its guest, roadmap
+// 2.0 VM5).
+//
+// The screen is the boot framebuffer that the firmware lit, or the memory of a display driver (virtio-gpu). A driver
+// gives its memory to the console here, not to fbcon itself (display_attach, display_detach, display_take_damage: fbcon's
+// own while no program holds the device), so that both are the same to a program.
 //
 // While a program holds it open the kernel's console draws into memory of this device's that nobody sees (fbcon_attach
 // with an off-screen surface), so its log lines do not land on the program's picture; the last close gives the screen
-// back (fbcon_detach repaints the console's text). A panic meanwhile still shows: in panic mode fbcon calls the surface's
-// panic_flush, which copies the rows it drew onto the real screen.
+// back (the console's text is drawn again). A panic meanwhile still shows: in panic mode fbcon calls the surface's
+// panic_flush, which copies the rows it drew onto the real screen and has a driver show them.
 //
 // A read returns the screen's shape, 16 bytes: width, height and pitch (u32 each, little-endian), then the red, green
-// and blue fields' shifts (u8 each) and a zero byte; pixels are 32 bits. A write is a byte offset N into the screen
-// (u64, little-endian; row y, column x is N = y * pitch + x * 4), then the bytes that go there; they must lie inside
-// pitch * height bytes. Nothing here depends on the file's position: a device is not seekable, and a program whose
-// libc has no pread (CosmoOS's) uses plain reads and writes. The boot framebuffer only: with a display driver's surface (virtio-gpu) the device refuses to
-// open (ENODEV), and with no screen at all.
+// and blue fields' shifts (u8 each) and a byte that counts the screen's changes; pixels are 32 bits. A write is eight
+// bytes that say where, then pixels:
+//
+//   - a byte offset N into the screen (u64, little-endian; row y, column x is N = y * pitch + x * 4), then the bytes that
+//     go there; they must lie inside pitch * height bytes;
+//   - or a rectangle, x, y, width and height (u16 each, little-endian; the upper half of an offset is always 0, a
+//     rectangle's never), then its rows, width * 4 bytes each, with nothing between them.
+//
+// A write is one piece or none. The kernel hands a device up to 256 KiB at once, 64 KiB when its memory is short and a
+// kilobyte when that is not there either (syscall.h's bounce), so a program draws in pieces, and tries smaller ones when
+// one is refused.
+//
+// Nothing here depends on the file's position: a device is not seekable, and a program whose libc has no pread
+// (CosmoOS's) uses plain reads and writes. A display driver shows what was written within one of its ticks (16 ms).
+//
+// The screen can change its shape while a program holds it (a virtual machine's window is resized), or go away with its
+// driver. The program then draws on the new one: a pointer's event of kind 3 says so (/dev/input), the shape's last byte
+// too, and the new screen is black until it does. With no screen left a write is refused (ENODEV); so is an open.
 
-@header("kernel/bootinfo.h", "kernel/console.h", "kernel/cred.h", "kernel/errno.h", "kernel/fbcon.h", "kernel/kmalloc.h",
-    "kernel/spinlock.h", "kernel/string.h", "kernel/vfs.h", "kernel/vmm.h")
+@header("kernel/bootinfo.h", "kernel/console.h", "kernel/cred.h", "kernel/errno.h", "kernel/fbcon.h",
+    "kernel/string.h", "kernel/vfs.h", "kernel/vmm.h")
 extern "C" {
     struct credentials;
     struct vnode;
@@ -70,6 +87,7 @@ extern "C" {
     fn fbconGeometry(out: *mut fbcon_geometry) -> bool;
     fn fbcon_attach(s: *fbcon_surface) -> i32;
     fn fbcon_detach(s: *fbcon_surface);
+    fn fbcon_take_damage(s: *fbcon_surface, y0: *mut u32, y1: *mut u32) -> bool;
     @cname("bootinfo_framebuffer")
     fn bootFramebuffer() -> *bootinfo_framebuffer;
     fn console_in_panic_mode() -> bool;
@@ -90,34 +108,73 @@ extern "C" {
     const FACT_BASE: bool = true;
 }
 
+/// input.cee's: the program that holds /dev/input is told that the screen is another.
+extern "C" {
+    fn input_screen_changed();
+}
+
 /// rw-------
 const MODE: u32 = 0x180;
 const SHAPE: usize = 16;
+/// The bytes of a write that say where.
+const WHERE: usize = 8;
 
-static mut LOCK: spinlock_t = SPINLOCK_INIT("display\0".ptr as *CChar);
-static mut OPEN: bool = false;
-static mut SCREEN: *mut u8 = 0 as *mut u8; // the boot framebuffer's mapping, never freed
-static mut SHADOW: *mut u8 = 0 as *mut u8; // the console's off-screen surface while the device is open
-static mut BYTES: usize = 0; // pitch * height
-static mut SURFACE: fbcon_surface = fbcon_surface {
-    base: 0 as *mut void,
-    width: 0,
-    height: 0,
-    pitch: 0,
-    bpp: 32,
-    red_shift: 0,
-    red_bits: 0,
-    green_shift: 0,
-    green_bits: 0,
-    blue_shift: 0,
-    blue_bits: 0,
-    panic_flush: panicFlush,
-    arg: 0 as *mut void,
-};
+/// A screen's shape, as fbcon_surface has it.
+struct Shape {
+    width: u32;
+    height: u32;
+    pitch: u32;
+    red: [u8; 2]; // the field's shift and its bits
+    green: [u8; 2];
+    blue: [u8; 2];
+}
+
+/// What a program's writes go to, and what the console draws on meanwhile. Addresses, 0 for none.
+struct Cover {
+    memory: usize; // the console's surface, this device's memory; 0 while the cover is not used
+    screen: usize; // the real screen's first pixel; 0 when it is gone
+    driver: usize; // the driver's surface (fbcon_surface) that `screen` is; 0 for the boot framebuffer
+    shape: Shape;
+}
+
+struct Display {
+    held: bool;       // a program has the device open
+    now: usize;       // the cover in use, while held
+    driver: usize;    // the driver's surface (fbcon_surface), 0 while there is none
+    boot: usize;      // the boot framebuffer's first pixel, once it has been seen
+    from: u32;        // the rows [from, to) that the program wrote and the driver has not taken
+    to: u32;
+    changes: u8;
+}
+
+@constant
+fn noShape() -> Shape => Shape { width: 0, height: 0, pitch: 0, red: [0; 2], green: [0; 2], blue: [0; 2] };
+
+@constant
+fn noCover() -> Cover => Cover { memory: 0, screen: 0, driver: 0, shape: noShape() };
+
+@constant
+fn noScreen() -> Display => Display { held: false, now: 0, driver: 0, boot: 0, from: 0, to: 0, changes: 0 };
+
+/// Held over every use of the screen's memory: once a driver's call has returned, nothing writes to the surface it took
+/// away. Thread context alone; a driver may hold a lock of its own around its calls, and none is called from here but in
+/// a panic.
+static DISPLAY: Mutex<Display> = Mutex<Display>.constant("display\0".ptr as *CChar, noScreen());
+/// fbcon keeps a pointer to the surface it draws on, and a panic's writer, which takes no lock, may still use the one
+/// before: two, used in turn. A cover is written before fbcon gets its surface.
+static mut SURFACES: [fbcon_surface; 2] = [
+    fbcon_surface {
+        base: 0 as *mut void, width: 0, height: 0, pitch: 0, bpp: 32, red_shift: 0, red_bits: 0, green_shift: 0,
+        green_bits: 0, blue_shift: 0, blue_bits: 0, panic_flush: panicFlush, arg: 0 as *mut void,
+    },
+    fbcon_surface {
+        base: 0 as *mut void, width: 0, height: 0, pitch: 0, bpp: 32, red_shift: 0, red_bits: 0, green_shift: 0,
+        green_bits: 0, blue_shift: 0, blue_bits: 0, panic_flush: panicFlush, arg: 0 as *mut void,
+    },
+];
+static mut COVERS: [Cover; 2] = [noCover(), noCover()];
+static mut GEOMETRY: fbcon_geometry = fbcon_geometry { pitch: 0, bytes_pp: 0, width: 0, height: 0, surface: false };
 static mut NODE: *mut vnode = 0 as *mut vnode;
-static mut GEOMETRY: fbcon_geometry = fbcon_geometry {
-    pitch: 0, bytes_pp: 0, width: 0, height: 0, surface: false,
-};
 
 static mut OPS: chrdev_ops = chrdev_ops {
     open: openFile,
@@ -127,18 +184,212 @@ static mut OPS: chrdev_ops = chrdev_ops {
 };
 
 /// In panic mode, the console's rows [y0, y1) onto the real screen: a panic shows over the program's picture.
-/// Safety: panic context, no lock (fbcon.h); SHADOW and SCREEN are pitch * height bytes while attached.
+/// Safety: panic context, no lock (fbcon.h); `arg` is the cover's surface in SURFACES. Nothing it names is freed in panic
+/// mode.
 @export("display_panic_flush")
 unsafe fn panicFlush(arg: *mut void, y0: u32, y1: u32) -> bool {
-    let _ = arg;
-    let pitch = SURFACE.pitch as usize;
-    let last = if (y1 > SURFACE.height) SURFACE.height else y1;
-    if (SHADOW.isNull() || SCREEN.isNull() || y0 >= last) {
+    let k: usize = if (arg == borrow mut SURFACES[1] as *mut fbcon_surface as *mut void) 1 else 0;
+    let c = COVERS[k];
+    let last = if (y1 > c.shape.height) c.shape.height else y1;
+    if (c.memory == 0 || c.screen == 0 || y0 >= last) {
         return true;
     }
-    let from = y0 as usize * pitch;
-    let n = (last - y0) as usize * pitch;
-    let _ = memcpy((SCREEN as usize + from) as *mut void, (SHADOW as usize + from) as *void, n);
+    let from = y0 as usize * c.shape.pitch as usize;
+    let n = (last - y0) as usize * c.shape.pitch as usize;
+    let _ = memcpy((c.screen + from) as *mut void, (c.memory + from) as *void, n);
+    if (c.driver == 0) {
+        return true;
+    }
+    let driver = Ptr.toBorrow(c.driver as *fbcon_surface);
+    return driver.panic_flush(driver.arg, y0, last);
+}
+
+/// The boot framebuffer, seen while the console is on it: from a driver's surface nothing is learnt.
+/// Safety: thread context, under DISPLAY.
+unsafe fn seeBoot(d: borrow mut Display) {
+    if (fbconGeometry(borrow mut GEOMETRY as *mut fbcon_geometry) && !GEOMETRY.surface && GEOMETRY.bytes_pp == 4) {
+        d.boot = *Ptr.toBorrow(borrow GEOMETRY as *fbcon_geometry as *usize); // `base` (FACT_BASE)
+    }
+}
+
+/// The screen's shape: the driver's, else the boot framebuffer's.
+/// Safety: under DISPLAY; `driver` is an attached surface or 0.
+unsafe fn shapeOf(driver: usize) -> Shape {
+    if (driver != 0) {
+        let s = Ptr.toBorrow(driver as *fbcon_surface);
+        return Shape {
+            width: s.width, height: s.height, pitch: s.pitch, red: [s.red_shift, s.red_bits],
+            green: [s.green_shift, s.green_bits], blue: [s.blue_shift, s.blue_bits],
+        };
+    }
+    let boot = bootFramebuffer();
+    if (boot.isNull()) {
+        return noShape();
+    }
+    let f = Ptr.toBorrow(boot);
+    return Shape {
+        width: f.width, height: f.height, pitch: f.pitch, red: [f.red_shift, f.red_bits],
+        green: [f.green_shift, f.green_bits], blue: [f.blue_shift, f.blue_bits],
+    };
+}
+
+/// The console onto memory that nobody sees, of the shape of the screen there is now: the driver's, else the boot
+/// framebuffer. The cover that was used before is given back. -ENODEV without a screen.
+/// Safety: thread context, under DISPLAY.
+unsafe fn cover(d: borrow mut Display) -> i32 {
+    var screen = if (bootFramebuffer().isNull()) 0usize else d.boot;
+    if (d.driver != 0) {
+        screen = Ptr.toBorrow(d.driver as *fbcon_surface).base as usize;
+    }
+    if (screen == 0) {
+        return truncate<i32>(-ENODEV);
+    }
+    let shape = shapeOf(d.driver);
+    // A 1920x1080 screen is 8100 KiB, past kmalloc's 4 MiB page path (a laptop: ENOMEM). Mapped now and zeroed: the
+    // console draws into it with interrupts off, where no page fault may come.
+    let bytes = shape.pitch as usize * shape.height as usize;
+    let memory = vm_kernel_alloc((bytes + 4095) & ~4095usize, VM_KALLOC_POPULATE, VM_PROT_RW);
+    if (memory == 0) {
+        return truncate<i32>(-ENOMEM);
+    }
+    let _ = memset(memory as *mut void, 0, bytes);
+    let k = 1 - d.now;
+    COVERS[k] = Cover { memory: memory, screen: screen, driver: d.driver, shape: shape };
+    SURFACES[k].base = memory as *mut void;
+    SURFACES[k].width = shape.width;
+    SURFACES[k].height = shape.height;
+    SURFACES[k].pitch = shape.pitch;
+    SURFACES[k].red_shift = shape.red[0];
+    SURFACES[k].red_bits = shape.red[1];
+    SURFACES[k].green_shift = shape.green[0];
+    SURFACES[k].green_bits = shape.green[1];
+    SURFACES[k].blue_shift = shape.blue[0];
+    SURFACES[k].blue_bits = shape.blue[1];
+    SURFACES[k].arg = borrow mut SURFACES[k] as *mut fbcon_surface as *mut void;
+    let rc = fbcon_attach(borrow SURFACES[k] as *fbcon_surface);
+    if (rc != 0) {
+        COVERS[k] = noCover();
+        vm_kernel_free(memory);
+        return rc;
+    }
+    uncover(d.now);
+    d.now = k;
+    d.from = 0;
+    d.to = 0;
+    return 0;
+}
+
+/// A cover that fbcon no longer draws on: its memory goes back, unless a panic's writer, which takes no lock, may still
+/// be drawing on it (fbcon.h).
+/// Safety: thread context, under DISPLAY.
+unsafe fn uncover(k: usize) {
+    let memory = COVERS[k].memory;
+    if (memory == 0 || console_in_panic_mode()) {
+        return;
+    }
+    COVERS[k] = noCover();
+    vm_kernel_free(memory);
+}
+
+/// The rows [y0, y1) of a driver's screen, for its next tick.
+fn wrote(d: borrow mut Display, y0: u32, y1: u32) {
+    if (d.from == d.to) {
+        d.from = y0;
+        d.to = y1;
+        return;
+    }
+    if (y0 < d.from) {
+        d.from = y0;
+    }
+    if (y1 > d.to) {
+        d.to = y1;
+    }
+}
+
+/// The program's screen is another one: black, and it is told.
+/// Safety: thread context, under DISPLAY, after cover().
+unsafe fn changed(d: borrow mut Display) {
+    d.changes = d.changes.wrappingAdd(1);
+    let c = COVERS[d.now];
+    if (c.screen != 0) {
+        let _ = memset(c.screen as *mut void, 0, c.shape.pitch as usize * c.shape.height as usize);
+        wrote(mut d, 0, c.shape.height);
+    }
+    input_screen_changed();
+}
+
+/// fbcon_attach for a display driver (fbcon.h): the console, or the program that holds the screen, is on `s` when it
+/// returns 0, and nothing writes to the driver's surface before it.
+/// Safety: as fbcon_attach's.
+@export("display_attach")
+unsafe fn attach(s: *fbcon_surface) -> i32 {
+    var guard = DISPLAY.lock();
+    let d = guard.data();
+    if (!d.held) {
+        seeBoot(mut d);
+        let rc = fbcon_attach(s);
+        if (rc == 0) {
+            d.driver = s as usize;
+            uncover(d.now); // one that a close had to leave (release)
+        }
+        return rc;
+    }
+    let before = d.driver;
+    d.driver = s as usize;
+    let rc = cover(mut d);
+    if (rc != 0) {
+        d.driver = before;
+        return rc;
+    }
+    changed(mut d);
+    return 0;
+}
+
+/// fbcon_detach for a display driver: back to the boot framebuffer, or to no screen.
+/// Safety: as fbcon_detach's.
+@export("display_detach")
+unsafe fn detach(s: *fbcon_surface) {
+    var guard = DISPLAY.lock();
+    let d = guard.data();
+    if (d.driver != s as usize || console_in_panic_mode()) {
+        return;
+    }
+    d.driver = 0;
+    if (!d.held) {
+        fbcon_detach(s);
+        // A close that had no memory left the console in the cover, whose driver and screen are now going.
+        if (COVERS[d.now].memory != 0) {
+            fbcon_detach(borrow SURFACES[d.now] as *fbcon_surface);
+            uncover(d.now);
+        }
+        return;
+    }
+    if (cover(mut d) != 0) {
+        // No screen, or no memory for one's cover: the console goes on in this one, over nothing.
+        COVERS[d.now].screen = 0;
+        COVERS[d.now].driver = 0;
+    }
+    changed(mut d);
+}
+
+/// fbcon_take_damage for a display driver: the rows to show, the console's or the program's.
+/// Safety: as fbcon_take_damage's.
+@export("display_take_damage")
+unsafe fn takeDamage(s: *fbcon_surface, y0: *mut u32, y1: *mut u32) -> bool {
+    var guard = DISPLAY.lock();
+    let d = guard.data();
+    if (!d.held) {
+        return fbcon_take_damage(s, y0, y1);
+    }
+    if (d.driver != s as usize || d.from == d.to) {
+        return false;
+    }
+    let first = SliceMut.fromRaw(y0, 1);
+    first[0] = d.from;
+    let end = SliceMut.fromRaw(y1, 1);
+    end[0] = d.to;
+    d.from = 0;
+    d.to = 0;
     return true;
 }
 
@@ -150,57 +401,17 @@ unsafe fn openFile(vn: *mut vnode, f: *mut file) -> i32 {
     if (!cred_has(cred_current(), PRIV_SYS_ADMIN)) {
         return truncate<i32>(-EPERM);
     }
-    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
-    if (OPEN) {
-        spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    var guard = DISPLAY.lock();
+    let d = guard.data();
+    if (d.held) {
         return truncate<i32>(-EBUSY);
     }
-    OPEN = true;
-    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
-    let rc = attach();
+    seeBoot(mut d);
+    let rc = cover(mut d);
     if (rc != 0) {
-        let s2 = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
-        OPEN = false;
-        spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s2);
-    }
-    return rc;
-}
-
-/// Move the console off the boot framebuffer onto an off-screen copy of its shape.
-/// Safety: thread context, OPEN held by this opener.
-unsafe fn attach() -> i32 {
-    let fb = bootFramebuffer();
-    if (!fbconGeometry(borrow mut GEOMETRY as *mut fbcon_geometry) || GEOMETRY.surface || GEOMETRY.bytes_pp != 4 || fb.isNull()) {
-        return truncate<i32>(-ENODEV);
-    }
-    let info = Ptr.toBorrow(fb);
-    let bytes = GEOMETRY.pitch as usize * GEOMETRY.height as usize;
-    // A 1920x1080 screen is 8100 KiB, past kmalloc's 4 MiB page path (a laptop: ENOMEM). Mapped now and zeroed: the
-    // console draws into it with interrupts off, where no page fault may come.
-    let shadow = vm_kernel_alloc((bytes + 4095) & ~4095usize, VM_KALLOC_POPULATE, VM_PROT_RW) as *mut u8;
-    if (shadow.isNull()) {
-        return truncate<i32>(-ENOMEM);
-    }
-    let _ = memset(shadow as *mut void, 0, bytes);
-    SCREEN = *Ptr.toBorrow(borrow GEOMETRY as *fbcon_geometry as *void as **mut u8); // `base` (FACT_BASE)
-    SHADOW = shadow;
-    BYTES = bytes;
-    SURFACE.base = shadow as *mut void;
-    SURFACE.width = GEOMETRY.width;
-    SURFACE.height = GEOMETRY.height;
-    SURFACE.pitch = GEOMETRY.pitch;
-    SURFACE.red_shift = info.red_shift;
-    SURFACE.red_bits = info.red_bits;
-    SURFACE.green_shift = info.green_shift;
-    SURFACE.green_bits = info.green_bits;
-    SURFACE.blue_shift = info.blue_shift;
-    SURFACE.blue_bits = info.blue_bits;
-    let rc = fbcon_attach(borrow SURFACE as *fbcon_surface);
-    if (rc != 0) {
-        SHADOW = 0 as *mut u8;
-        vm_kernel_free(shadow as usize);
         return rc;
     }
+    d.held = true;
     return 0;
 }
 
@@ -210,16 +421,22 @@ unsafe fn attach() -> i32 {
 unsafe fn release(vn: *mut vnode, f: *mut file) {
     let _ = vn;
     let _ = f;
-    fbcon_detach(borrow SURFACE as *fbcon_surface);
-    // A panic's writer takes no lock and may still draw on the surface: in panic mode it is kept (fbcon.h).
-    if (!console_in_panic_mode()) {
-        let shadow = SHADOW;
-        SHADOW = 0 as *mut u8;
-        vm_kernel_free(shadow as usize);
+    var guard = DISPLAY.lock();
+    let d = guard.data();
+    d.held = false;
+    d.from = 0;
+    d.to = 0;
+    if (d.driver != 0 && fbcon_attach(d.driver as *fbcon_surface) != 0) {
+        var buffer: [u8; 80] = [0; 80];
+        var line = TextWriter.create(mut buffer[..]);
+        line.text("display: no memory to give the screen back to the console");
+        KernelLog.send(LogLevel.Error, line);
+        return; // it goes on in the cover, until the next open or another screen
     }
-    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
-    OPEN = false;
-    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    if (d.driver == 0) {
+        fbcon_detach(borrow SURFACES[d.now] as *fbcon_surface);
+    }
+    uncover(d.now);
 }
 
 /// The screen's shape, whatever the offset.
@@ -232,40 +449,68 @@ unsafe fn readFile(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: 
     if (len < SHAPE) {
         return -EINVAL;
     }
+    var guard = DISPLAY.lock();
+    let d = guard.data();
+    let s = COVERS[d.now].shape;
     var shape: [u8; 16] = [0; 16];
-    let words = [SURFACE.width, SURFACE.height, SURFACE.pitch];
+    let words = [s.width, s.height, s.pitch];
     for (w in 0..3) {
         for (b in 0..4) {
             shape[w * 4 + b] = truncate<u8>(words[w] >> truncate<u32>(b as u64 * 8));
         }
     }
-    shape[12] = SURFACE.red_shift;
-    shape[13] = SURFACE.green_shift;
-    shape[14] = SURFACE.blue_shift;
+    shape[12] = s.red[0];
+    shape[13] = s.green[0];
+    shape[14] = s.blue[0];
+    shape[15] = d.changes;
     let _ = memcpy(buf, borrow shape as *[u8; 16] as *u8 as *void, SHAPE);
     return truncate<i64>(SHAPE);
 }
 
-/// A byte offset into the screen (u64, little-endian), then pixels for it.
-/// Safety: `buf` is `len` readable kernel bytes; the opener's file (SCREEN is mapped while OPEN).
+/// Where, then pixels: an offset's bytes or a rectangle's rows.
+/// Safety: `buf` is `len` readable kernel bytes; the opener's file.
 @export("display_write_file")
 unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
     let _ = vn;
     let _ = f;
     let _ = off;
-    if (SCREEN.isNull() || len < 8) {
+    if (len < WHERE) {
         return -EINVAL;
     }
     let head = Ptr.toBorrow(buf as *[u8; 8]);
-    var at: u64 = 0;
-    for (i in 0..8) {
-        at = at | ((head[i] as u64) << truncate<u64>(i as u64 * 8));
+    var part: [usize; 4] = [0; 4]; // the four halves of its words
+    for (i in 0..4) {
+        part[i] = head[i * 2] as usize | (head[i * 2 + 1] as usize << 8);
     }
-    let n = len - 8;
-    if (at > BYTES as u64 || n > BYTES - at as usize) {
+    let n = len - WHERE;
+    let pixels = buf as usize + WHERE;
+    var guard = DISPLAY.lock();
+    let d = guard.data();
+    let c = COVERS[d.now];
+    if (c.screen == 0) {
+        return -ENODEV;
+    }
+    let screen = c.screen;
+    let pitch = c.shape.pitch as usize;
+    let height = c.shape.height as usize;
+    if (part[2] == 0 && part[3] == 0) {
+        let at = part[0] | (part[1] << 16);
+        if (at > pitch * height || n > pitch * height - at) {
+            return -EINVAL;
+        }
+        let _ = memcpy((screen + at) as *mut void, pixels as *void, n);
+        wrote(mut d, truncate<u32>(at / pitch), truncate<u32>((at + n + pitch - 1) / pitch));
+        return truncate<i64>(len);
+    }
+    let row = part[2] * 4;
+    if (part[0] + part[2] > c.shape.width as usize || part[1] + part[3] > height || n != row * part[3]) {
         return -EINVAL;
     }
-    let _ = memcpy((SCREEN as usize + at as usize) as *mut void, (buf as usize + 8) as *void, n);
+    for (y in 0..part[3]) {
+        let to = screen + (part[1] + y) * pitch + part[0] * 4;
+        let _ = memcpy(to as *mut void, (pixels + y * row) as *void, row);
+    }
+    wrote(mut d, truncate<u32>(part[1]), truncate<u32>(part[1] + part[3]));
     return truncate<i64>(len);
 }
 

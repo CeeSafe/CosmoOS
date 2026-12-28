@@ -5638,6 +5638,15 @@ See the [history index](README.md).
     found by a hash; it was 256 KB in a list, and directories were read from the disk each time.
   - `make test-selfhost` builds BusyBox on the installed system, with its tests: roadmap 1.2 A2.
   - Backlog CFS-45. Report: `docs/audit/2026-12-26-metadata-cache-report.md`.
+- **Any screen for a program, and places from a pointer** (2026-12-28, `screen-any`):
+  - `/dev/display` gives a program the screen of a display driver as well as the
+    firmware's, takes rectangles, and follows a change of the display; a driver calls
+    `display_attach` and its like instead of fbcon's.
+  - `/dev/input` can be waited for with poll, and tells a tablet's places: `usb_hid`
+    drives the pointer that virtual machines offer.
+  - `make test-display`, check h; `tests/host/test_screen.c`; `screentest`.
+  - Backlog DRV-16, its first part, and DRV-37 narrowed. Report:
+    `docs/audit/2026-12-28-screen-any-report.md`.
 - **A seek in `/dev/null`** (2026-12-26, `null-seek`):
   - `lseek` on `/dev/null`, `/dev/zero`, `/dev/full` and the random devices answers 0, as on
     Linux, where it refused: `chrdev_ops.rewinds`.

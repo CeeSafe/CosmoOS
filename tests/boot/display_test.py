@@ -39,6 +39,14 @@ own face (tools/mkfont.py), ink being any channel above half. It requires:
      and a key held down make of three lines (docs/kernel/tty/design.md,
      "The console's keys").
 
+  h. in all three shapes (`on` is the firmware's framebuffer alone), a
+     program that has the screen (/dev/display, /dev/input:
+     userland/system/screentest.cee): its picture is on the whole screen,
+     with nothing of the console's, a square follows the mouse and the tablet, and after
+     Escape the console's text is back. In `virtio` the display also changes
+     twice while the program has it: it is told, and its picture is on the
+     new screen.
+
 With --panic-image (a CRASH_TEST=1 image; x86-64, where QEMU_DEBUG_EXIT=0
 leaves the exit device out so a panic halts with QEMU running):
 
@@ -304,6 +312,7 @@ def main():
     try:
         for shape in ("virtio", "both"):
             check_shape(args, face, shape, want_w, want_h, results)
+        firmware_screen(args, face, results)
         if args.panic_image:
             results.append(panic_screen(args, face, args.panic_image, "panic", "d. the crash-test kernel's panic",
                                         "page fault: kernel write at 0xffff900000000000"))
@@ -332,9 +341,10 @@ def check_shape(args, face, shape, want_w, want_h, results):
     shot = os.path.join(args.workdir, f"screen-{shape}.ppm")
     vnc = os.path.join(args.workdir, f"vnc-{shape}.sock")
     env = {"QEMU_DISPLAY": shape, "QEMU_GPU_SIZE": args.size, "QEMU_QMP": sock}
+    extra = os.environ.get("QEMU_EXTRA", "") + mouse()
     if shape == "virtio":
-        # check f's display change, after whatever the caller passes
-        env["QEMU_EXTRA"] = f"{os.environ.get('QEMU_EXTRA', '')} -vnc unix:{vnc},display=gpu0".strip()
+        extra += f" -vnc unix:{vnc},display=gpu0"   # check f's display change, after whatever the caller passes
+    env["QEMU_EXTRA"] = extra.strip()
     b = Boot(shape, args.image, args.workdir, env, args.timeout)
     try:
         b.wait_prompt("the first prompt")
@@ -383,8 +393,11 @@ def check_shape(args, face, shape, want_w, want_h, results):
         if shape == "virtio":
             check_colour(b, sock, shot, face, want_w, want_h, scale, results)
             check_editor(b, sock, shot, face, want_w, want_h, scale, results)
+            check_program(b, sock, shot, face, want_w, want_h, "gpu0", shape, results, vnc)
             b.run(f"echo '{marker}'")   # the editor's `clear` took it away
             check_resize(args, face, b, sock, vnc, want_w, want_h, marker, results)
+        else:
+            check_program(b, sock, shot, face, want_w, want_h, "gpu0", shape, results)
         rc = b.finish()
         if rc != install_test.EXIT_SUCCESS:
             raise Fail(f"{shape}: QEMU exit code {rc}")
@@ -492,19 +505,143 @@ def check_editor(b, sock, shot, face, w, h, scale, results):
                    "cursor after the last one typed")
 
 
+def mouse():
+    """A mouse for the machine that has none of its own (x86-64's is the PS/2 one), and a tablet, which tells places."""
+    return (" -device usb-mouse" if os.environ.get("QEMU_ARCH") == "aarch64" else "") + " -device usb-tablet"
+
+
+SQUARE = 32   # screentest.cee's SIDE
+GREY, WHITE = (0x60, 0x60, 0x60), (0xff, 0xff, 0xff)
+
+
+def picture(w, h, square=None):
+    """screentest's picture as a PPM's pixels, with the pointer's square at `square`."""
+    px = bytearray(bytes(GREY) * (w * h))
+
+    def put(x, y, colour):
+        for row in range(y, y + SQUARE):
+            px[(row * w + x) * 3:(row * w + x + SQUARE) * 3] = bytes(colour) * SQUARE
+
+    for x, y, colour in ((0, 0, (0xff, 0, 0)), (w - SQUARE, 0, (0, 0xff, 0)), (0, h - SQUARE, (0, 0, 0xff)),
+                         (w - SQUARE, h - SQUARE, WHITE)):
+        put(x, y, colour)
+    if square is not None:
+        put(*square, WHITE)
+    return bytes(px)
+
+
+def shows(sock, shot, device, w, h, squares, what):
+    """Screendumps until the screen is screentest's picture of w x h, the pointer's square at each place of `squares`."""
+    want = bytearray(picture(w, h))
+    for at in squares:
+        with_square = picture(w, h, at)
+        for row in range(at[1], at[1] + SQUARE):
+            a, z = (row * w + at[0]) * 3, (row * w + at[0] + SQUARE) * 3
+            want[a:z] = with_square[a:z]
+    want = bytes(want)
+    deadline = time.monotonic() + 30
+    while True:
+        qmp(sock, "screendump", {"filename": shot, **({"device": device} if device else {})})
+        sw, sh, px = read_ppm(shot)
+        if (sw, sh) == (w, h) and px[:len(want)] == want:
+            return
+        if time.monotonic() > deadline:
+            if (sw, sh) != (w, h):
+                raise Fail(f"program: {what}: the screen is {sw}x{sh}, not {w}x{h}")
+            bad = [i for i in range(w * h) if px[i * 3:i * 3 + 3] != want[i * 3:i * 3 + 3]]
+            raise Fail(f"program: {what}: {len(bad)} pixels are not the program's, the first at "
+                       f"{bad[0] % w},{bad[0] // w}: {tuple(px[bad[0] * 3:bad[0] * 3 + 3])} ({shot})")
+        time.sleep(0.25)
+
+
+def check_program(b, sock, shot, face, w, h, device, shape, results, vnc=None):
+    """h: a program with the screen."""
+    start = b.mark()
+    b.type("/sbin/screentest")
+    at = b.wait_text(b"SCREENTEST: drawn", start, "the program's picture")
+    shows(sock, shot, device, w, h, [], f"{shape}: its picture")
+    # The pointer: the square goes from the middle, and every place it was at stays white.
+    places = []
+    x, y = w // 2, h // 2
+    for dx, dy in ((-40, 30), (-40, 30), (90, -20)):
+        qmp(sock, "input-send-event", {"events": [{"type": "rel", "data": {"axis": "x", "value": dx}},
+                                                   {"type": "rel", "data": {"axis": "y", "value": dy}}]})
+        x, y = x + dx, y + dy
+        places.append((x, y))
+        shows(sock, shot, device, w, h, places, f"{shape}: the pointer's square at {x},{y}")
+    for ax, ay in ((0x7fff, 0x2000), (0x3001, 0x5555)):   # of 0x7fff each way
+        qmp(sock, "input-send-event", {"events": [{"type": "abs", "data": {"axis": "x", "value": ax}},
+                                                   {"type": "abs", "data": {"axis": "y", "value": ay}}]})
+        x, y = (at * 65535 // 0x7fff * (side - SQUARE) // 65535 for at, side in ((ax, w), (ay, h)))
+        places.append((x, y))
+        shows(sock, shot, device, w, h, places, f"{shape}: the square at the tablet's place, {x},{y}")
+    changes = ""
+    if vnc is not None:
+        other = (800, 600) if (w, h) != (800, 600) else (1024, 768)
+        for nw, nh in (other, (w, h)):
+            status = vnc_resize(vnc, nw, nh)
+            if status not in (0, 4):
+                raise Fail(f"program: QEMU refused SetDesktopSize {nw}x{nh} (status {status})")
+            at = b.wait_text(f"SCREENTEST: now {nw}x{nh} ".encode(), at, "the program to be told of the new size")
+            at = b.wait_text(b"SCREENTEST: drawn again", at, "the program's new picture")
+            shows(sock, shot, device, nw, nh, [], f"{shape}: its picture at the new size")
+        changes = f", and followed the display to {other[0]}x{other[1]} and back to {w}x{h}"
+    press(sock, "esc")
+    b.wait_text(b"SCREENTEST: PASS", at, "the program's end")
+    b.wait_prompt("screentest")
+    scale = cell_scale(b.text(), w, h) if device else None
+    if scale is not None:
+        lines = screen_until(sock, shot, face, w, h, scale, lambda ls: "SCREENTEST: PASS" in ls)
+        if "SCREENTEST: PASS" not in lines:
+            raise Fail(f"program: {shape}: the console's text did not come back; its last rows:\n" + "\n".join(lines[-12:]))
+    results.append(f"program: {shape}: a program had the {w}x{h} screen, all of it and nothing of the console's, moved a square "
+                   f"with the mouse and the tablet{changes}; after Escape the console's text was back")
+    return scale
+
+
+def firmware_screen(args, face, results):
+    """h on the firmware's framebuffer, with no driver's."""
+    sock = os.path.join(args.workdir, "qmp-on.sock")
+    shot = os.path.join(args.workdir, "screen-on.ppm")
+    b = Boot("on", args.image, args.workdir, {"QEMU_DISPLAY": "on", "QEMU_QMP": sock,
+             "QEMU_EXTRA": (os.environ.get("QEMU_EXTRA", "") + mouse()).strip()}, args.timeout)
+    try:
+        b.wait_prompt("the first prompt")
+        m = need(b.text(), r"^\[ INFO\] fbcon: (\d+)x(\d+) cells of (\d+)x(\d+) pixels at 0x", "fbcon on the firmware's framebuffer")
+        qmp(sock, "screendump", {"filename": shot})
+        w, h, _ = read_ppm(shot)
+        check_program(b, sock, shot, face, w, h, None, "on", results)
+        deadline = time.monotonic() + 10
+        while True:
+            qmp(sock, "screendump", {"filename": shot})
+            lines = decode(*read_ppm(shot), face, int(m.group(3)) // 8)
+            if "SCREENTEST: PASS" in lines:
+                break
+            if time.monotonic() > deadline:
+                raise Fail("program: on: the console's text did not come back; its last rows:\n" + "\n".join(lines[-12:]))
+            time.sleep(0.25)
+        rc = b.finish()
+        if rc != install_test.EXIT_SUCCESS:
+            raise Fail(f"on: QEMU exit code {rc}")
+    except BaseException:
+        b.kill()
+        raise
+
+
 def check_resize(args, face, b, sock, vnc, w0, h0, marker, results):
     """f: a display change through QEMU's VNC server, followed."""
     w, h = (1024, 768) if (w0, h0) != (1024, 768) else (800, 600)
+    start = len(b.text())   # the screen may have had this size before
     status = vnc_resize(vnc, w, h)
     if status not in (0, 4):
         raise Fail(f"resize: QEMU refused SetDesktopSize {w}x{h} (status {status})")
     want = re.compile(rf"^\[ INFO\] virtio-gpu: (\S+): scanout 0 {w}x{h}, resource (\d+) in \d+ chunk\(s\)$", re.M)
     deadline = time.monotonic() + 30
-    while not want.search(b.text()):
+    while not want.search(b.text(), start):
         if time.monotonic() > deadline:
             raise Fail(f"resize: the driver did not follow the display to {w}x{h} in 30 s")
         time.sleep(0.2)
-    m = want.search(b.text())
+    m = want.search(b.text(), start)
     shot = os.path.join(args.workdir, "screen-resized.ppm")
     scale = cell_scale(b.text(), w, h)
     lines = screen_until(sock, shot, face, w, h, scale, lambda ls: marker in ls)

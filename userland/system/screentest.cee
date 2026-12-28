@@ -1,0 +1,234 @@
+// screentest.cee - /dev/display and /dev/input as a desktop uses them. It takes the screen, draws a picture on it, moves
+// a white square with the pointer, waits for events with SYS_poll, draws again when the screen becomes another one, and
+// ends with the Escape key. It says what it did on its standard output; tests/boot/display_test.py looks at the picture.
+//
+// The picture: grey, and in the corners a red, a green, a blue and a white square of 32 pixels, each written as a
+// rectangle; the grey is written by offset.
+
+@header("cosmo/syscall.h", "unistd.h", "stdio.h", "fcntl.h", "stdlib.h", "errno.h")
+extern "C" {
+    fn cosmo_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
+    fn open(path: *CChar, flags: i32, ...) -> i32;
+    fn read(fd: i32, buf: *mut void, n: usize) -> isize;
+    fn write(fd: i32, buf: *void, n: usize) -> isize;
+    fn malloc(n: usize) -> *mut void;
+    fn free(p: *mut void);
+    @cvalue("O_RDWR")
+    const O_RDWR: i32 = 2;
+    @cvalue("SYS_poll")
+    const SYS_POLL: i64 = 120;
+    @cvalue("COSMO_IO_READABLE")
+    const READABLE: u16 = 1;
+    @cvalue("sizeof(struct cosmo_pollfd) == 8")
+    const POLLFD_LAYOUT: bool = true;
+}
+
+/// A struct cosmo_pollfd (POLLFD_LAYOUT).
+struct PollFd {
+    handle: i32;
+    events: u16;
+    revents: u16;
+}
+
+const SIDE: u32 = 32;
+const MINUTE: i64 = 60000000000;
+const ESCAPE: u8 = 0x29;
+
+struct Screen {
+    fd: i32;
+    width: u32;
+    height: u32;
+    pitch: u32;
+    shifts: [u8; 3];
+    change: u8;
+    x: i64; // the pointer's square
+    y: i64;
+}
+
+/// Safety: `text` is the program's own; the C library's write.
+fn say(line: borrow TextWriter) {
+    let t = line.written();
+    let _ = unsafe { write(1, t.ptr as *void, t.length) };
+}
+
+fn wordAt(b: borrow [u8; 16], i: usize) -> u32 =>
+    b[i] as u32 | (b[i + 1] as u32 << 8) | (b[i + 2] as u32 << 16) | (b[i + 3] as u32 << 24);
+
+/// The screen's shape, said on one line.
+/// Safety: the C library's read, into 16 bytes.
+fn look(s: borrow mut Screen, word: StringView) -> bool {
+    var b = [0u8; 16];
+    if (unsafe { read(s.fd, borrow mut b as *mut [u8; 16] as *mut void, 16) } != 16) {
+        return false;
+    }
+    s.width = wordAt(borrow b, 0);
+    s.height = wordAt(borrow b, 4);
+    s.pitch = wordAt(borrow b, 8);
+    s.shifts = [b[12], b[13], b[14]];
+    s.change = b[15];
+    var buffer = [0u8; 120];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("SCREENTEST: ");
+    line.text(word);
+    line.text(" ");
+    line.decimal(s.width as u64);
+    line.text("x");
+    line.decimal(s.height as u64);
+    line.text(" pitch ");
+    line.decimal(s.pitch as u64);
+    line.text(" change ");
+    line.decimal(s.change as u64);
+    line.text("\n");
+    say(borrow line);
+    return true;
+}
+
+fn colour(s: borrow Screen, r: u32, g: u32, b: u32) -> u32 =>
+    (r << s.shifts[0] as u32) | (g << s.shifts[1] as u32) | (b << s.shifts[2] as u32);
+
+/// One write: `n` bytes of `value`'s pixels after `place`. Its answer, or the negative error.
+/// Safety: `buf` holds 8 + n bytes.
+unsafe fn put(fd: i32, buf: *mut u8, place: u64, value: u32, n: usize) -> isize {
+    let b = SliceMut.fromRaw(buf, 8 + n);
+    for (i in 0..8usize) {
+        b[i] = truncate<u8>(place >> truncate<u64>(i as u64 * 8));
+    }
+    for (i in 0..n) {
+        b[8 + i] = truncate<u8>(value >> truncate<u32>((i as u64 % 4) * 8));
+    }
+    return write(fd, buf as *void, 8 + n);
+}
+
+fn rectangle(x: u32, y: u32, w: u32, h: u32) -> u64 =>
+    x as u64 | (y as u64 << 16) | (w as u64 << 32) | (h as u64 << 48);
+
+/// A square of SIDE pixels at x, y.
+/// Safety: `buf` is the 8 + n bytes that put writes, freed after it.
+fn square(s: borrow Screen, x: u32, y: u32, value: u32) -> bool {
+    let n = (SIDE * SIDE * 4) as usize;
+    unsafe {
+        let buf = malloc(8 + n) as *mut u8;
+        if (buf.isNull()) {
+            return false;
+        }
+        let rc = put(s.fd, buf, rectangle(x, y, SIDE, SIDE), value, n);
+        free(buf as *mut void);
+        return rc == truncate<isize>(8 + n);
+    }
+}
+
+/// The whole picture.
+/// Safety: `buf` is a row and the 8 bytes before it, freed after the last row.
+fn draw(s: borrow Screen) -> bool {
+    let grey = colour(s, 0x60, 0x60, 0x60);
+    unsafe {
+        let buf = malloc(8 + s.pitch as usize) as *mut u8;
+        if (buf.isNull()) {
+            return false;
+        }
+        for (y in 0..s.height) {
+            if (put(s.fd, buf, y as u64 * s.pitch as u64, grey, s.pitch as usize) != truncate<isize>(8 + s.pitch as usize)) {
+                free(buf as *mut void);
+                return false;
+            }
+        }
+        free(buf as *mut void);
+    }
+    let right = s.width - SIDE;
+    let bottom = s.height - SIDE;
+    return square(s, 0, 0, colour(s, 0xff, 0, 0)) && square(s, right, 0, colour(s, 0, 0xff, 0)) &&
+        square(s, 0, bottom, colour(s, 0, 0, 0xff)) && square(s, right, bottom, colour(s, 0xff, 0xff, 0xff));
+}
+
+/// What a write must refuse: past the end by a byte, a rectangle over each edge, one whose pixels are too few, and one
+/// with no place in it.
+/// Safety: `b` holds what each write names: 8 bytes and 12 at the most.
+fn refused(s: borrow Screen) -> bool {
+    var b = [0u8; 64];
+    let p = borrow mut b as *mut [u8; 64] as *mut u8;
+    let end = s.pitch as u64 * s.height as u64;
+    unsafe {
+        return put(s.fd, p, end - 3, 0, 4) < 0 && put(s.fd, p, end + 1, 0, 0) < 0 && put(s.fd, p, end, 0, 0) == 8 &&
+            put(s.fd, p, rectangle(s.width - 1, 0, 2, 1), 0, 8) < 0 && put(s.fd, p, rectangle(0, s.height, 1, 1), 0, 4) < 0 &&
+            put(s.fd, p, rectangle(0, 0, 2, 2), 0, 12) < 0 && put(s.fd, p, rectangle(0, 0, 65535, 65535), 0, 4) < 0 &&
+            write(s.fd, p as *void, 7) < 0;
+    }
+}
+
+fn end(word: StringView, code: i32) -> i32 {
+    var buffer = [0u8; 120];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text(word);
+    line.text("\n");
+    say(borrow line);
+    return code;
+}
+
+/// A 16-bit number of an event's, which may be negative.
+fn signed(low: u8, high: u8) -> i64 {
+    let v = low as i64 + high as i64 * 256;
+    return if (v > 32767) v - 65536 else v;
+}
+
+/// The square's edge for a place on a side of the screen.
+fn place(low: u8, high: u8, side: u32) -> i64 => (low as i64 + high as i64 * 256) * (side - SIDE) as i64 / 65535;
+
+fn within(v: i64, most: u32) -> i64 => if (v < 0) 0 else if (v > most as i64) most as i64 else v;
+
+/// Safety: crt0's call; the arguments are not used.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, PROG_MAIN_<name>)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    let _ = argc;
+    let _ = argv;
+    let input = open("/dev/input\0".ptr as *CChar, O_RDWR);
+    var s = Screen { fd: open("/dev/display\0".ptr as *CChar, O_RDWR), width: 0, height: 0, pitch: 0, shifts: [0; 3], change: 0, x: 0, y: 0 };
+    if (input < 0 || s.fd < 0) {
+        return end("SCREENTEST: FAIL: no screen or no input", 1);
+    }
+    if (open("/dev/display\0".ptr as *CChar, O_RDWR) >= 0) {
+        return end("SCREENTEST: FAIL: the screen was given twice", 1);
+    }
+    if (!look(mut s, "screen")) {
+        return end("SCREENTEST: FAIL: no shape", 1);
+    }
+    if (!refused(borrow s)) {
+        return end("SCREENTEST: FAIL: a write outside the screen was taken", 1);
+    }
+    if (!draw(borrow s)) {
+        return end("SCREENTEST: FAIL: a write was refused", 1);
+    }
+    s.x = (s.width / 2) as i64;
+    s.y = (s.height / 2) as i64;
+    let _ = end("SCREENTEST: drawn", 0);
+    var fds = [PollFd { handle: input, events: READABLE, revents: 0 }];
+    loop {
+        if (cosmo_syscall6(SYS_POLL, truncate<i64>(borrow mut fds as *mut [PollFd; 1] as usize), 1, MINUTE, 0, 0, 0) != 1) {
+            return end("SCREENTEST: FAIL: a minute without an event", 1);
+        }
+        var e = [0u8; 8];
+        if (read(input, borrow mut e as *mut [u8; 8] as *mut void, 8) != 8) {
+            return end("SCREENTEST: FAIL: readable, and no event", 1);
+        }
+        if (e[0] == 1 && e[1] == ESCAPE && e[2] == 1) {
+            return end("SCREENTEST: PASS", 0);
+        }
+        if (e[0] == 2) {
+            let dx = signed(e[4], e[5]);
+            let dy = signed(e[6], e[7]);
+            s.x = within(s.x + dx, s.width - SIDE);
+            s.y = within(s.y + dy, s.height - SIDE);
+            let _ = square(borrow s, truncate<u32>(s.x), truncate<u32>(s.y), colour(borrow s, 0xff, 0xff, 0xff));
+        }
+        if (e[0] == 4) { // a place, 65535 at the far edges
+            s.x = place(e[4], e[5], s.width);
+            s.y = place(e[6], e[7], s.height);
+            let _ = square(borrow s, truncate<u32>(s.x), truncate<u32>(s.y), colour(borrow s, 0xff, 0xff, 0xff));
+        }
+        if (e[0] == 3) {
+            if (!look(mut s, "now") || !draw(borrow s)) {
+                return end("SCREENTEST: FAIL: the new screen", 1);
+            }
+            let _ = end("SCREENTEST: drawn again", 0);
+        }
+    }
+}
