@@ -168,7 +168,9 @@ has the driver flush them, so a panic is seen over the program's picture.
   rectangle and its rows. Writing rather than mapping tells the driver which
   rows to flush, and lets it free a frame: every use of the screen's memory is
   under one mutex, and once `display_attach` has returned nothing writes to
-  the frame before.
+  the frame before. A write is one piece or none, and the kernel hands a
+  device up to 256 KiB at once, less when its memory is short, so a program
+  draws in pieces and tries smaller ones when one is refused.
 - The driver's next frame (a virtual machine's window is resized) gets a cover
   of its own shape. It is black until the program draws, and the program is
   told by an event on `/dev/input`. When the driver goes, the program has the

@@ -19,6 +19,10 @@
 //   - or a rectangle, x, y, width and height (u16 each, little-endian; the upper half of an offset is always 0, a
 //     rectangle's never), then its rows, width * 4 bytes each, with nothing between them.
 //
+// A write is one piece or none. The kernel hands a device up to 256 KiB at once, 64 KiB when its memory is short and a
+// kilobyte when that is not there either (syscall.h's bounce), so a program draws in pieces, and tries smaller ones when
+// one is refused.
+//
 // Nothing here depends on the file's position: a device is not seekable, and a program whose libc has no pread
 // (CosmoOS's) uses plain reads and writes. A display driver shows what was written within one of its ticks (16 ms).
 //
