@@ -55,6 +55,7 @@ struct Screen {
             let at = size.indexOf("x") ?? { return null; };
             s.width = numberAt(size[0..at], 0) ?? { return null; };
             s.height = numberAt(size[at + 1..], 0) ?? { return null; };
+            s.display = openDevice(c"/dev/null"); // so that a test sends its pictures too
         } else {
             s.display = openDevice(c"/dev/display");
             s.input = openDevice(c"/dev/input");
@@ -65,7 +66,6 @@ struct Screen {
         return if (s.width < 320 || s.height < 200 || s.width > SIDE_MOST || s.height > SIDE_MOST) null else Some(s);
     }
 
-    fn real(borrow this) -> bool => match (borrow this.display) { Some(_) => true, null => false, };
     fn inputFd(borrow this) -> i32 => match (borrow this.input) { Some(f) => f.fd, null => -1, };
 
     /// Reads the screen's shape.
