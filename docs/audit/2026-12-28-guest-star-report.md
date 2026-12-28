@@ -29,7 +29,12 @@ Measured there, each bit of the host's own value flipped in turn (Intel i7-8700B
 
 ## Validation
 
-@@V@@
+- Hyper-V with nested VT-x on an Intel i7-8700B (`tools/guest-msr-probe.py --star`): fixed, every self-test passes;
+  `--old`, the kernel panics with "unhandled exception 13 (#GP general protection)" in `hv-guest-msr`. After that run only
+  the self-test's exemption for QEMU changed; with it the self-tests pass under Hyper-V again (556).
+- `make BUILD=debug test` in QEMU for x86-64 (nested SVM, 556 self-tests) and AArch64: passed.
+- `make host-test`: passed. `check-docs.py` and the `cee-share.py` gate pass.
+- Not run: the full matrix, by the owner's rule for these units.
 
 ## Review
 
