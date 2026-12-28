@@ -44,6 +44,11 @@ self-tests' and boots' time limits doubled for these runs alone:
 - The first whole boots of this branch did not build: the pointer's description had grown,
   and with it a function's stack frame, over the 2048 bytes that debug kernels allow. The
   range is kept once for each axis now, and the frame is 1320 bytes.
+- The review of PR #776 found that a close without memory for the console's text left the
+  console in the cover, with the driver's surface still named by it when the driver went.
+  The cover is left now when a driver goes or another comes, and `test_screen.c` has both
+  (without the change it reads freed memory). It found too that the test asked for a size
+  that a small screen has already; it passes with `--size 800x600` now, on x86-64.
 - `make test-display`'s panics (its steps d and e) were not run here: nothing in them but
   the flush through the cover changed, which `test_screen.c` has. CI runs them.
 

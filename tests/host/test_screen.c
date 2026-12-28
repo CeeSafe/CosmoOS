@@ -328,6 +328,28 @@ static void test_driver(bool boot)
     EXPECT(g_live == 1 && open_it(g_display) == 0 && g_live == 1 && put(0, 0x22, 4) == 12);
     g_display->release(NULL, &g_file);
     EXPECT(g_shown == d && g_live == 0);
+    /* Or another driver's screen does, or its own goes: the console leaves the cover, and nothing of either is kept. */
+    for (int again = 0; again < 2; again++) {
+        EXPECT(open_it(g_display) == 0);
+        g_attach_error = -ENOMEM;
+        g_display->release(NULL, &g_file);
+        g_attach_error = 0;
+        EXPECT(g_live == 1 && g_shown != d && g_shown != NULL);
+        if (again == 0) {
+            struct fbcon_surface *e = frame(48, 10, 192);
+            EXPECT(display_attach(e) == 0 && g_shown == e && g_live == 0);
+            display_detach(e);
+            frame_free(e);
+            EXPECT(g_shown == NULL && display_attach(d) == 0 && g_shown == d);
+        } else {
+            const struct fbcon_surface *left = g_shown;
+            g_flushes = 0;
+            display_detach(d);
+            EXPECT(g_shown == NULL && g_live == 0 && left->panic_flush != NULL);
+            left->panic_flush(left->arg, 0, 1);
+            EXPECT(g_flushes == 0 && display_attach(d) == 0 && g_shown == d);
+        }
+    }
     /* No memory at an open: refused, and not held. */
     g_fail_at = g_allocs + 1;
     EXPECT(open_it(g_display) == -ENOMEM && g_shown == d && open_it(g_display) == 0);

@@ -577,14 +577,15 @@ def check_program(b, sock, shot, face, w, h, device, shape, results, vnc=None):
         shows(sock, shot, device, w, h, places, f"{shape}: the square at the tablet's place, {x},{y}")
     changes = ""
     if vnc is not None:
-        for nw, nh in ((800, 600), (w, h)):
+        other = (800, 600) if (w, h) != (800, 600) else (1024, 768)
+        for nw, nh in (other, (w, h)):
             status = vnc_resize(vnc, nw, nh)
             if status not in (0, 4):
                 raise Fail(f"program: QEMU refused SetDesktopSize {nw}x{nh} (status {status})")
             at = b.wait_text(f"SCREENTEST: now {nw}x{nh} ".encode(), at, "the program to be told of the new size")
             at = b.wait_text(b"SCREENTEST: drawn again", at, "the program's new picture")
             shows(sock, shot, device, nw, nh, [], f"{shape}: its picture at the new size")
-        changes = f", and followed the display to 800x600 and back to {w}x{h}"
+        changes = f", and followed the display to {other[0]}x{other[1]} and back to {w}x{h}"
     press(sock, "esc")
     b.wait_text(b"SCREENTEST: PASS", at, "the program's end")
     b.wait_prompt("screentest")
@@ -630,16 +631,17 @@ def firmware_screen(args, face, results):
 def check_resize(args, face, b, sock, vnc, w0, h0, marker, results):
     """f: a display change through QEMU's VNC server, followed."""
     w, h = (1024, 768) if (w0, h0) != (1024, 768) else (800, 600)
+    start = len(b.text())   # the screen may have had this size before
     status = vnc_resize(vnc, w, h)
     if status not in (0, 4):
         raise Fail(f"resize: QEMU refused SetDesktopSize {w}x{h} (status {status})")
     want = re.compile(rf"^\[ INFO\] virtio-gpu: (\S+): scanout 0 {w}x{h}, resource (\d+) in \d+ chunk\(s\)$", re.M)
     deadline = time.monotonic() + 30
-    while not want.search(b.text()):
+    while not want.search(b.text(), start):
         if time.monotonic() > deadline:
             raise Fail(f"resize: the driver did not follow the display to {w}x{h} in 30 s")
         time.sleep(0.2)
-    m = want.search(b.text())
+    m = want.search(b.text(), start)
     shot = os.path.join(args.workdir, "screen-resized.ppm")
     scale = cell_scale(b.text(), w, h)
     lines = screen_until(sock, shot, face, w, h, scale, lambda ls: marker in ls)

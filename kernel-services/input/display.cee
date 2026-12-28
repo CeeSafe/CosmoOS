@@ -330,6 +330,7 @@ unsafe fn attach(s: *fbcon_surface) -> i32 {
         let rc = fbcon_attach(s);
         if (rc == 0) {
             d.driver = s as usize;
+            uncover(d.now); // one that a close had to leave (release)
         }
         return rc;
     }
@@ -356,6 +357,11 @@ unsafe fn detach(s: *fbcon_surface) {
     d.driver = 0;
     if (!d.held) {
         fbcon_detach(s);
+        // A close that had no memory left the console in the cover, whose driver and screen are now going.
+        if (COVERS[d.now].memory != 0) {
+            fbcon_detach(borrow SURFACES[d.now] as *fbcon_surface);
+            uncover(d.now);
+        }
         return;
     }
     if (cover(mut d) != 0) {
@@ -425,7 +431,7 @@ unsafe fn release(vn: *mut vnode, f: *mut file) {
         var line = TextWriter.create(mut buffer[..]);
         line.text("display: no memory to give the screen back to the console");
         KernelLog.send(LogLevel.Error, line);
-        return; // it goes on in the cover, which the next open replaces
+        return; // it goes on in the cover, until the next open or another screen
     }
     if (d.driver == 0) {
         fbcon_detach(borrow SURFACES[d.now] as *fbcon_surface);
