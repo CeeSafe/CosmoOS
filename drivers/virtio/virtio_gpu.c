@@ -5,10 +5,10 @@
  *
  * One scanout (0), one host resource in B8G8R8X8, backed by guest memory
  * in chunks of at most 4 MiB (the page allocator's largest block) that
- * vm_map_direct_ranges maps back to back, so fbcon draws one linear frame
- * (fbcon_attach). The device shows that memory only when told: the
- * `vgpu` thread takes the band fbcon drew (fbcon_take_damage) every
- * VGPU_TICK_MS and sends TRANSFER_TO_HOST_2D and RESOURCE_FLUSH for it.
+ * vm_map_direct_ranges maps back to back, so fbcon, or the program that has
+ * /dev/display, draws one linear frame (display_attach). The device shows it
+ * only when told: the `vgpu` thread takes the band drawn (display_take_damage)
+ * every VGPU_TICK_MS and sends TRANSFER_TO_HOST_2D and RESOURCE_FLUSH for it.
  * The same thread watches the configuration's events_read for a display
  * change (Parallels resizes the scanout with its window) and moves the
  * console to a frame of the new size. In panic mode fbcon calls
@@ -487,7 +487,7 @@ static int vgpu_show(struct vgpu *g, uint32_t w, uint32_t h)
     struct vgpu_frame *f = vgpu_frame_new(g, w, h, &rc);
     if (f == NULL)
         return rc;
-    rc = fbcon_attach(&f->surface);
+    rc = display_attach(&f->surface);
     if (rc) {
         vgpu_restore_scanout(g);
         vgpu_frame_free(g, f);
@@ -500,9 +500,9 @@ static int vgpu_show(struct vgpu *g, uint32_t w, uint32_t h)
      * frame and flush it (fbcon.h): kept. */
     if (old && !console_in_panic_mode())
         vgpu_frame_free(g, old);
-    /* The console's first screen, drawn by fbcon_attach. */
+    /* The console's first screen, drawn by display_attach. */
     uint32_t y0, y1;
-    if (fbcon_take_damage(&f->surface, &y0, &y1) && vgpu_transfer_flush(g, f, y0, y1) != 0) {
+    if (display_take_damage(&f->surface, &y0, &y1) && vgpu_transfer_flush(g, f, y0, y1) != 0) {
         g->pend_y0 = y0;   /* the thread retries it */
         g->pend_y1 = y1;
     }
@@ -552,7 +552,7 @@ static void vgpu_thread(void *arg)
         }
         /* Rows whose flush failed stay pending, merged with new ones. */
         uint32_t y0, y1;
-        if (fbcon_take_damage(&g->frame->surface, &y0, &y1)) {
+        if (display_take_damage(&g->frame->surface, &y0, &y1)) {
             if (g->pend_y0 == g->pend_y1) {
                 g->pend_y0 = y0;
                 g->pend_y1 = y1;
@@ -570,7 +570,7 @@ static void vgpu_thread(void *arg)
 /*
  * From fbcon in panic mode: no thread runs and console.c holds no lock.
  * `arg` is the frame fbcon draws on, which g->frame names only once
- * fbcon_attach has returned. The two commands go on controlq from
+ * display_attach has returned. The two commands go on controlq from
  * vgpu_panic's own buffers and are polled for, each for at most
  * VGPU_PANIC_POLL_NS. The queue's lock may be held by a CPU the panic
  * stopped: then nothing is sent (the serial console has the panic either
@@ -658,7 +658,7 @@ static void vgpu_buf_free(struct vgpu *g, struct vgpu_buf *b)
 static bool vgpu_teardown(struct vgpu *g)
 {
     if (g->frame) {
-        fbcon_detach(&g->frame->surface);
+        display_detach(&g->frame->surface);
         if (console_in_panic_mode())
             return false;
         mutex_lock(&g->cmd_lock);
