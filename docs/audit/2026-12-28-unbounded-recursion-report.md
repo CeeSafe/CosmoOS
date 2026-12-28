@@ -22,6 +22,9 @@ Measured on the host, with its sanitizers, from the first level to the last:
 | 199 waiting bios, each refused with `-EIO` | 22,176 bytes | 0 |
 | a first flight of ten segments, the MTU 20 less after each | 18,656 bytes | 832 (what started each) |
 
+In a debug kernel, where nothing is added by sanitizers, a waiting bio completed inside `submit` took 144 bytes on x86-64 and
+128 on AArch64 (the probe below: 2,160 and 1,920 bytes for 15 of them); now it takes none.
+
 ## The decision
 
 - A drain is on its device's `drains` while it works. One that starts in the same thread, or in the same interrupt, sets
@@ -41,6 +44,9 @@ Measured on the host, with its sanitizers, from the first level to the last:
 - `test_blk`: `blk_drain_depth_complete`, `blk_drain_depth_refuse` (the frame of the first and of the last waiting bio's
   `done` are at one address) and `blk_drain_again`. All three fail on the code before; without `again`, the last does.
 - `test_tcp_link`: `tcp-link-mtu-falls`, which fails on the code before.
+- `tools/unbounded-recursion-probe.py` runs those four, and a debug boot with a driver of its own that 16 flushes wait for.
+  Fixed: the four pass, 0 bytes from the first bio to the last. `--old`: the four fail, 2,160 bytes on x86-64 and 1,920 on
+  AArch64. All four runs passed.
 - `test_blk`'s digest is recorded again, since the driver sees the waiting bios in another order. That this is the only
   difference: with a driver that neither completes nor fails a bio inside `submit`, 20,000 rounds give
   `0xb4c4e16c949845cf` before and after. `test_tcp`'s digest is unchanged.
@@ -56,7 +62,9 @@ Measured on the host, with its sanitizers, from the first level to the last:
   reviewed finding of `shorten` is now one in `pmtuNotify` and one in `sendBatch`, which put the lookup's reference in its
   place; the code before gives the old baseline exactly. The baseline's entries for Apple's clang are as they were: that
   version was not at hand.
-- Not run: `make host-test` as a whole, `make analyze` as a whole, `make test-chaos`.
+- The rest of the matrix ran in CI and not before the PR was opened: run 52358481609 on `f0ec4ab3`, green on both
+  architectures. It has `make host-test`, `fuzz`, `analyze`, `test-smp1`, `test-smp2`, `test-chaos`,
+  `test-harness-retry`, and the release build and boot.
 
 ## Gaps
 

@@ -5738,5 +5738,6 @@ See the [history index](README.md).
 - **Recursions that nothing bounded** (2026-12-28, `no-unbounded-recursion`):
   - The block layer's drain of waiting bios, TCP's cutting anew after `-EMSGSIZE` and `tcp_send`
     after its buffer grew are loops: `ceesafec stack` names no recursion in either file.
-  - `test_blk` (`blk_drain_depth_*`, `blk_drain_again`), `test_tcp_link` (`tcp-link-mtu-falls`).
+  - `test_blk` (`blk_drain_depth_*`, `blk_drain_again`), `test_tcp_link` (`tcp-link-mtu-falls`);
+    `tools/unbounded-recursion-probe.py`.
   - Backlog BLK-16 and NET-41 closed. Report: `docs/audit/2026-12-28-unbounded-recursion-report.md`.
