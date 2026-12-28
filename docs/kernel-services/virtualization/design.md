@@ -232,7 +232,15 @@ x87/SSE/AVX registers live in a per-vCPU area swapped with the owner
 thread's around every entry (`docs/kernel/arch/design.md`, "FPU and SIMD
 state"). RDTSC and RDTSCP are not intercepted (the guest reads the host's
 TSC plus the VM's offset, 0 until a state is restored);
-exceptions are not intercepted (the guest handles its own faults); nested
+exceptions are not intercepted (the guest handles its own faults) but for
+#DB and #AC (VIRT-22, both backends): the delivery of either can raise it
+again, with no end and no instruction between, where the CPU looks at no
+interrupt. Each exits and is given to the guest with the next entry, in
+the place of an event that its delivery cut short, and the host's
+interrupts, a stop and a kill get in between. Under VMX the CPU tracks
+whether the guest blocks NMIs ("virtual NMIs", required); `vlapic.cee`
+keeps an NMI until it does not, until an STI's or MOV SS's shadow is over
+and until no other event waits; nested
 paging turns a guest access to unmapped guest-physical memory into an NPF
 exit. NP_ENABLE = 1, N_CR3 = the VM's table, ASID = the VM's,
 TLB_CONTROL = flush-all on every VMRUN (correct and simple; the

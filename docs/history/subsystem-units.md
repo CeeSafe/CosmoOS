@@ -5706,3 +5706,12 @@ See the [history index](README.md).
   - Self-tests `hv-guest-state` (`guest_state.S`) and `hv-state-refused`.
   - Backlog VIRT-5 closed for x86; VIRT-19 and VIRT-20 opened. Report:
     `docs/audit/2026-12-28-vcpu-state-report.md`.
+- **Exceptions that a host must see** (2026-12-28, `fault-loop`):
+  - A guest's #DB and #AC exit and are given back: their delivery can go on with no end, and
+    kept a host CPU for good.
+  - Under VMX: DR6 says what a #DB was; ring 3's MOV to or from a debug register is #GP; a
+    single step in an interrupt shadow no longer fails the entry. An INIT drops an event that
+    waits, and an NMI waits for one and for the IRET of the one before it. An interrupt window that
+    is no longer wanted is given up.
+  - Self-tests `hv-guest-fault` (`guest_fault.S`) and `hv-guest-nmi` (`guest_nmi.S`); `tools/guest-fault-probe.py`.
+  - Backlog VIRT-22 closed; VIRT-23 opened. Report: `docs/audit/2026-12-28-guest-fault-report.md`.
