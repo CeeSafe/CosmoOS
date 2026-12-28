@@ -96,9 +96,19 @@ follow-up (the pipe layer itself honours `PIPE_BUF`).
 ### Release
 
 ```text
-end_release(obj, reader): lock ring; reader ? readers-- : writers--; last = readers == 0 && writers == 0; unlock
-                          wake_all(reader ? wr_wq : rd_wq); if last: pipe_ring_free(ring); kfree(pair)
+end_release(obj, reader): lock ring; reader ? readers-- : writers--; unlock
+                          wake_all(reader ? wr_wq : rd_wq); if pipe_ring_put(ring): kfree(pair)
 ```
+
+The queue that is woken is part of the ring, and the wake comes after the
+ring's lock is given up. So the counts can't say when the ring may go: with
+the writer's end in its wake and the reader's end released meanwhile, both
+are at zero. Each end has a **hold** on the ring instead (`holds`, atomic),
+given up after its wake, and the last to give one up frees the ring and the
+pair. Until 2026-12-28 the release that saw both counts at zero freed them,
+and the other's wake ended with a zero written into memory that somebody
+else could have by then (backlog TEST-45,
+`docs/audit/2026-12-28-pipe-close-report.md`).
 
 Waking after the decrement lets a blocked reader see `writers == 0`
 (EOF) and a blocked writer see `readers == 0` (`-EPIPE`).
@@ -141,8 +151,9 @@ added; ramfs implements it, cosmofs and procfs have none and refuse
 record holds a `struct fifo` -- a spinlock, a ring pointer (NULL while
 nobody has the FIFO open) and an openers' wait queue -- allocated at
 `mknod` and freed at evict, which asserts the ring is gone. The ring is
-made by the first open and freed by the last release: a FIFO's data
-does not outlive its openers. Its `readers` and `writers` are the live
+made by the first open and leaves the fifo with the last release: a FIFO's
+data does not outlive its openers. Each open has a hold on the ring, given
+up after its release's wakes, and the last one frees it. Its `readers` and `writers` are the live
 **opens** of each side, counted in the open hook and taken back in the
 release hook, and the ring's own rules then give end of file when the
 last writer has closed and the ring is empty (bytes written before the

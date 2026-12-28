@@ -1,6 +1,6 @@
 # The guide test shows a dead session's last words
 
-2026-12-27, branch `guide-last-words`, on `late-root`. Backlog TEST-45, which stays open.
+2026-12-27, branch `guide-last-words`, on `late-root`. Backlog TEST-45, which stayed open (its cause was found on 2026-12-28: `2026-12-28-pipe-close-report.md`).
 
 ## Before and after
 

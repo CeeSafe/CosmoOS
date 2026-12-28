@@ -23,6 +23,8 @@ after `tty-ldisc` and before the process tests.
 | `write "abc"`, `stat` on the read end | `COSMO_DT_FIFO`, `size == 3`; the read returns `abc`; after the write end's put the read returns 0 |
 | two writer threads each write 200 records of 1000 bytes (`0x11`, `0x22`) through one write end (`kobject_get` for the second reference); the reader assembles 1000-byte records | 400 records, every record uniform: writes of at most `PIPE_BUF` never interleave (I3) |
 | `pipe_stats` | `created` grew by 4, `alive` is back to its start (I1) |
+| debug builds: a thread puts one end and stops between its count and its wake (`pipe_test_hold_arm`); the test sees the end of file, or `-EPIPE`, puts the other end, and lets the thread go on; for each end | `alive` counts the ring until the stopped release has gone on, and not after (I1) |
+| debug builds: a FIFO's writer is put and stops between its count and its wakes; the reader reads 0 and is put, and a new reader opens | the ring stays for the stopped release, the FIFO has none, the new open makes another, and both go (I1, I9) |
 
 The test logs `selftest: ipc-pipe: 1024 KiB streamed, 400 records`.
 It is unchanged by the named-pipes unit, which is the proof that the
