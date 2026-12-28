@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Settings
+Exec=cosmo-settings
+X-Cosmo-Symbol=gearshape.fill
+X-Cosmo-Colors=A9B6C4,6B7B8C
+X-Cosmo-Dock=true

@@ -1,0 +1,88 @@
+// main.cee - cosmo-settings: how the desktop looks and how the keys and the pointer behave, and what the machine is.
+
+import ceeui;
+import cosmo_look;
+import cosmo_window;
+import cosmo_wire;
+
+fn main() -> i32 {
+    quietPipes();
+    var window = Window.open("Settings", "settings", 740, 500) ?? {
+        Console.writeErrorLine("cosmo-settings: there is no desktop to have a window on");
+        return 1;
+    };
+    window.setLeast(660, 320);
+    let most = truncate<usize>(window.mostWidth.max(window.width));
+    let high = truncate<usize>(window.mostHeight.max(window.height));
+    var memory = Memory.create(most, high, 1024, 200000, 1400000);
+    let room = FixedBufferAllocator.over(mut memory.small.viewMut());
+    var board = Board.over(room, mut memory.large) ?? { return 1; };
+    if (!board.loadFonts(fontDirectory()) || !board.resize(window.width, window.height)) {
+        Console.writeErrorLine("cosmo-settings: its fonts are missing");
+        return 1;
+    }
+    var file = ChoiceFile.create();
+    var shown = Shown { page: 0, choices: file.now, facts: Facts.read(), typed: FieldText.empty(), refused: false };
+    var feed = Feed.create();
+    var parts = Vector<Part>.create();
+    var ready = Vector<bool>.create();
+    var next: u32 = 0;
+    var whole = true;
+    var again = Timer.now() + 5000;
+    while (!window.closing) {
+        window.wait(mut feed, [][..], mut ready, next.min(1000));
+        if (window.resized()) {
+            let _ = board.resize(window.width, window.height);
+            whole = true;
+        }
+        if (file.look()) {
+            shown.choices = file.now; // the layout was chosen in the menu bar
+        }
+        if (Timer.now() >= again) {
+            again = Timer.now() + 5000;
+            shown.facts = Facts.read();
+        }
+        if (!window.ready()) {
+            next = 100;
+            continue;
+        }
+        feed.resize(window.width, window.height);
+        let theme = file.now.theme();
+        board.ui.setDarkMode(theme.dark);
+        let out = Outbox<Act>.create();
+        next = board.frame(mut feed, theme.page, mut parts, 1000, (ui) => { settingsView(mut ui, mut shown, theme, borrow out); });
+        if (feed.copied.length > 0) {
+            window.copy(feed.copied.view());
+        }
+        while (out.take() is Some(act)) {
+            var c = file.latest(); // another program may have changed one of them a moment ago
+            shown.choices = c;
+            match (act) {
+                Act.Go(page) => { shown.page = page; }
+                Act.Look(v) => { c.look = v; }
+                Act.Accent(v) => { c.accent = v; }
+                Act.Icon(v) => { c.icon = v; }
+                Act.Layout(v) => { c.layout = v; }
+                Act.First(v) => { c.first = v; }
+                Act.Every(v) => { c.every = v; }
+                Act.Speed(v) => { c.speed = v; }
+                Act.Natural => { c.natural = !c.natural; }
+            }
+            if (c != shown.choices) {
+                shown.choices = c;
+                shown.refused = !file.keep(c);
+            }
+            next = 0;
+        }
+        if (whole) {
+            parts.clear();
+            parts.push(Part { x: 0, y: 0, w: window.width, h: window.height });
+            whole = false;
+        }
+        window.setCursor(if (feed.wantedCursor() == 9) 9 else 1);
+        if (parts.length > 0) {
+            window.show(borrow board, borrow parts);
+        }
+    }
+    return 0;
+}

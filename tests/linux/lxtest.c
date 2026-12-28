@@ -437,6 +437,114 @@ static long lx_poll_ms(struct lx_pollfd *fds, unsigned long n, int ms)
 #endif
 }
 
+/* FUTEX_WAKE_OP: a word changed in one step, and waiters woken on two words, on the second where its old value says so. */
+#define LX_FUTEX_WAKE_OP 5
+#define WAKE_OP(op, with, cmp, value) \
+    ((unsigned)(op) << 28 | (unsigned)(cmp) << 24 | ((unsigned)(with) & 0xfff) << 12 | ((unsigned)(value) & 0xfff))
+enum { OP_SET, OP_ADD, OP_OR, OP_ANDN, OP_XOR, OP_SHIFT = 8, IS_EQ = 0, IS_NE, IS_LT, IS_LE, IS_GT, IS_GE };
+static volatile uint32_t g_sum;
+static int lx_join(int32_t *word);
+
+static int t_adder(void *arg)
+{
+    for (int i = 0; i < 5000; i++)
+        if (sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, &g_sum, WAKE_OP(OP_ADD, 1, IS_LT, 0)) != 0)
+            *(volatile int *)arg += 1;
+    return 0;
+}
+
+/* Moves whoever sleeps on one of two words to the other, and back. */
+static volatile uint32_t g_two[2];
+static volatile int g_move;
+static volatile long g_moved;
+
+static int t_mover(void *arg)
+{
+    (void)arg;
+    for (int i = 0; g_move; i ^= 1) {
+        long n = sc6(LX_futex, &g_two[i], LX_FUTEX_REQUEUE, 0, 1, &g_two[1 - i], 0);
+        g_moved += n > 0;
+        sc0(LX_sched_yield);
+    }
+    return 0;
+}
+
+static int t_sleeper(void *arg)
+{
+    (void)arg;
+    while (g_two[0] == 0)
+        sc6(LX_futex, &g_two[0], LX_FUTEX_WAIT, 0, 0, 0, 0);
+    return 0;
+}
+
+static void wake_op_tests(void)
+{
+    static const struct { unsigned code; uint32_t from, to; } made[] = {
+        { WAKE_OP(OP_SET, 7, IS_EQ, 1), 3, 7 },          { WAKE_OP(OP_SET, -1, IS_EQ, 1), 3, 0xffffffff },
+        { WAKE_OP(OP_ADD, 5, IS_EQ, 1), 0xfffffffe, 3 }, { WAKE_OP(OP_ADD, -2, IS_EQ, 1), 1, 0xffffffff },
+        { WAKE_OP(OP_OR, 6, IS_EQ, 1), 3, 7 },           { WAKE_OP(OP_ANDN, 6, IS_EQ, 1), 7, 1 },
+        { WAKE_OP(OP_XOR, 6, IS_EQ, 1), 3, 5 },          { WAKE_OP(OP_SHIFT | OP_OR, 31, IS_EQ, 1), 3, 0x80000003 },
+    };
+    static const struct { int cmp; int value; int asks; } asked[] = {
+        { IS_EQ, 0, 1 }, { IS_EQ, 1, 0 }, { IS_NE, 1, 1 },  { IS_NE, 0, 0 }, { IS_LT, 1, 1 }, { IS_LT, 0, 0 },
+        { IS_LE, 0, 1 }, { IS_LE, -1, 0 }, { IS_GT, -1, 1 }, { IS_GT, 0, 0 }, { IS_GE, 0, 1 }, { IS_GE, 1, 0 },
+    };
+    volatile uint32_t word;
+    for (unsigned i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
+        word = made[i].from;
+        CHECKV(sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, &word, made[i].code) == 0 && word == made[i].to, i);
+    }
+    int wrong = 0, missed = 0, ptid;
+    for (unsigned i = 0; i < sizeof(asked) / sizeof(asked[0]); i++) {
+        /* One waiter on A, whose word the call leaves as it is: it is woken only where the comparison holds. */
+        g_waiting = 0;
+        long t = lx_clone(t_waiter, g_stacks[2] + sizeof(g_stacks[2]), (void *)0, THREAD_FLAGS, &ptid, &g_tidword[2], g_tcb);
+        CHECKV(t > 0, t);
+        while (g_waiting < 1)
+            nap_ms(1);
+        while (sc6(LX_futex, &g_futex_a, LX_FUTEX_CMP_REQUEUE, 0, 1, &g_futex_a, 0) != 1)
+            nap_ms(1);   /* counted where it is: it is asleep */
+        long n = sc6(LX_futex, &word, LX_FUTEX_WAKE_OP, 1, 1, &g_futex_a, WAKE_OP(OP_ADD, 0, asked[i].cmp, asked[i].value));
+        wrong += n != asked[i].asks;
+        if (n == 0)
+            missed += sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, &word, WAKE_OP(OP_SET, 0, IS_EQ, 0)) != 1;
+        lx_join(&g_tidword[2]);
+    }
+    CHECKV(wrong == 0 && missed == 0, wrong * 100 + missed);
+    CHECKV(sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, &word, WAKE_OP(5, 0, IS_EQ, 0)) == -38, 0);
+    CHECKV(sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, &word, WAKE_OP(OP_ADD, 0, 6, 0)) == -38, 0);
+    CHECKV(sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, (long)&word + 1, 0) == -22, 0);
+    CHECKV(sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, 4096, 0) == -14, 0);
+    long ro = sc6(LX_mmap, 0, 4096, LX_PROT_READ, LX_MAP_PRIVATE | LX_MAP_ANONYMOUS, -1, 0);
+    CHECKV(ro > 0 && sc6(LX_futex, &g_futex_a, LX_FUTEX_WAKE_OP, 1, 1, ro, 0) == -14 && sc2(LX_munmap, ro, 4096) == 0, ro);
+    /* In one step: two threads add to one word, 5000 times each, and none is lost. */
+    static int bad[2];
+    g_sum = 0;
+    long t = lx_clone(t_adder, g_stacks[2] + sizeof(g_stacks[2]), &bad[0], THREAD_FLAGS, &ptid, &g_tidword[2], g_tcb);
+    CHECKV(t > 0, t);
+    t_adder(&bad[1]);
+    CHECKV(lx_join(&g_tidword[2]) == 0 && g_sum == 10000 && bad[0] == 0 && bad[1] == 0, g_sum);
+    /* One sleeper that a third thread moves between the two words without end: it is on one of them at every moment, so
+     * each call wakes it. */
+    int lost = 0;
+    g_move = 1;
+    CHECKV(lx_clone(t_mover, g_stacks[2] + sizeof(g_stacks[2]), (void *)0, THREAD_FLAGS, &ptid, &g_tidword[2], g_tcb) > 0, 0);
+    CHECKV(lx_clone(t_sleeper, g_stacks[1] + sizeof(g_stacks[1]), (void *)0, THREAD_FLAGS, &ptid, &g_tidword[1], g_tcb) > 0, 0);
+    for (int i = 0; i < 3000 && !lost; i++) {
+        while (sc6(LX_futex, &g_two[i & 1], LX_FUTEX_REQUEUE, 0, 1, &g_two[i & 1], 0) != 1)
+            sc0(LX_sched_yield);   /* counted where it is: it is asleep, and nobody else wakes it */
+        lost = sc6(LX_futex, &g_two[0], LX_FUTEX_WAKE_OP, 1, 1, &g_two[1], WAKE_OP(OP_ADD, 0, IS_EQ, 0)) != 1;
+    }
+    CHECKV(lost == 0 && g_moved > 0, g_moved);
+    g_move = 0;
+    g_two[0] = 1;
+    do
+        nap_ms(1);
+    while (sc6(LX_futex, &g_two[0], LX_FUTEX_WAKE_OP, 1, 1, &g_two[1], WAKE_OP(OP_ADD, 0, IS_EQ, 0)) > 0);
+    CHECKV(lx_join(&g_tidword[2]) == 0 && lx_join(&g_tidword[1]) == 0, 0);
+    g_futex_a = 0;
+}
+
 /* The shared-futex unit's flag test: wait on the word `arg` points at,
  * with FUTEX_PRIVATE_FLAG when the low bit of the argument's second word
  * says so. */
@@ -657,6 +765,68 @@ static void seal_tests(void)
     fd = sc2(LX_memfd_create, "program", LX_MFD_ALLOW_SEALING | 16);
     CHECKV(sc3(LX_fcntl, fd, ADD, EXEC) == 0 && sc2(LX_fcntl, fd, GET) == (SHRINK | GROW | WRITE | FUTURE | EXEC), 0);
     CHECKV(sc1(LX_close, fd) == 0, 0);
+}
+
+#if defined(__x86_64__)
+enum { NR_fallocate = 285 };
+#else
+enum { NR_fallocate = 47 };
+#endif
+
+/* What is only in memory takes as much of it as was written, however long the file is, and a hole gives it back: a
+ * terminal's 512 MiB of windows, and a file system of 16 pages, where each page counts. */
+static void memory_file_tests(void)
+{
+    enum { PAGE = 4096, HOLE = 3, ZERO = 16, LIMIT = 16 };
+    const long size = 512L << 20;
+    static char b[PAGE];
+    long fd = sc2(LX_memfd_create, "windows", 0);
+    CHECKV(fd >= 3 && sc2(LX_ftruncate, fd, size) == 0, fd);
+    long at = sc6(LX_mmap, 0, size, LX_PROT_READ | LX_PROT_WRITE, LX_MAP_SHARED, fd, 0);
+    CHECKV(at > 0, at);
+    if (at > 0) {
+        volatile char *m = (volatile char *)at;
+        m[0] = 'a', m[size - 1] = 'z';
+        for (long i = 0; i < 80; i++) /* a page in every 4 MiB */
+            m[i << 22 | 5] = (char)(i + 1);
+        CHECKV(sc4(LX_pread64, fd, b, 1, size - 1) == 1 && b[0] == 'z' && m[79L << 22 | 5] == 80, b[0]);
+        /* A hole below a mapping: both see zeros, and what is on either side stays. */
+        CHECKV(sc4(NR_fallocate, fd, HOLE, 100, 8L << 20) == 0 && m[0] == 'a' && m[5] == 1 && m[1L << 22 | 5] == 0, 0);
+        CHECKV(m[2L << 22 | 5] == 0 && m[3L << 22 | 5] == 4 && sc2(LX_munmap, at, size) == 0, 0);
+    }
+    CHECKV(sc2(LX_ftruncate, fd, 1L << 48) == -27 && sc1(LX_close, fd) == 0, 0); /* EFBIG: more than can be mapped */
+
+    CHECKV(sc3(LX_mkdirat, LX_AT_FDCWD, "/tmp/lxmem", 0755) == 0, 0);
+    CHECKV(sc5(LX_mount, "none", "/tmp/lxmem", "tmpfs", 0, "size=64k") == 0, 0);
+    fd = sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxmem/f", LX_O_RDWR | LX_O_CREAT, 0600);
+    CHECKV(fd >= 0 && sc2(LX_ftruncate, fd, 100L << 20) == 0, fd);
+    /* Reading what was never written takes nothing: forty pages of a hole, in a file system with room for sixteen. */
+    long zeros = 0;
+    for (long i = 0; i < 40; i++) {
+        b[7] = 1;
+        zeros += sc4(LX_pread64, fd, b, PAGE, i * PAGE) == PAGE && b[7] == 0;
+    }
+    CHECKV(zeros == 40, zeros);
+    long full = 0;
+    b[7] = 'x';
+    while (full < 2 * LIMIT && sc4(LX_pwrite64, fd, b, PAGE, full * PAGE) == PAGE)
+        full++;
+    CHECKV(full == LIMIT, full);
+    /* A program's own copy of a page stays when the file's goes; the page it only read is the file's. */
+    long own = sc6(LX_mmap, 0, 2 * PAGE, LX_PROT_READ | LX_PROT_WRITE, LX_MAP_PRIVATE, fd, 0);
+    volatile char *o = (volatile char *)own;
+    CHECKV(own > 0 && (o[8] = 'c') == 'c' && o[PAGE + 7] == 'x', own);
+    CHECKV(sc4(NR_fallocate, fd, HOLE, 0, 4 * PAGE) == 0 && o[7] == 'x' && o[8] == 'c', 0);
+    CHECKV(sc4(LX_pwrite64, fd, b, PAGE, 20 * PAGE) == PAGE && o[PAGE + 7] == 0, 0);
+    CHECKV(sc2(LX_munmap, own, 2 * PAGE) == 0, 0);
+    /* Parts of a page have zeros written over them, and a range of zeros is a hole that may be past the end. */
+    CHECKV(sc4(NR_fallocate, fd, HOLE, 4 * PAGE + 8, 2 * PAGE) == 0, 0);
+    CHECKV(sc4(LX_pread64, fd, b, 16, 4 * PAGE) == 16 && b[7] == 'x' && b[8] == 0, 0);
+    CHECKV(sc4(LX_pread64, fd, b, 16, 6 * PAGE) == 16 && b[7] == 0, 0);
+    CHECKV(sc4(NR_fallocate, fd, ZERO, 7 * PAGE, 100L << 20) == 0, 0);
+    CHECKV(sc4(LX_pread64, fd, b, 16, 8 * PAGE) == 16 && b[7] == 0, 0);
+    CHECKV(sc3(LX_lseek, fd, 0, 2) == (100L << 20) + 7 * PAGE && sc1(LX_close, fd) == 0, 0);
+    CHECKV(sc2(LX_umount2, "/tmp/lxmem", 0) == 0 && sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxmem", 0x200) == 0, 0);
 }
 
 #if defined(__x86_64__)
@@ -2522,6 +2692,7 @@ int main(int argc, char **argv)
         CHECKV(sc2(LX_fcntl, mfd, 1034) == 1 && sc3(LX_fcntl, mfd, 1033, 2) == -1, 0);   /* cannot be sealed */
         CHECKV(sc2(LX_fcntl, 0, 1034) == -22, 0);
         seal_tests();
+        memory_file_tests();
         char longname[300];
         for (int i = 0; i < 299; i++)
             longname[i] = 'a';
@@ -3796,6 +3967,7 @@ int main(int argc, char **argv)
     CHECKV(sc6(LX_futex, &g_futex_b, LX_FUTEX_WAKE_BITSET, 2, 0, 0, LX_FUTEX_BITSET_MATCH_ANY) == 2, 0);
     CHECKV(lx_join(&g_tidword[2]) == 0 && lx_join(&g_tidword[3]) == 0, 0);
     CHECKV(g_wait_rc[0] == 0 && g_wait_rc[1] == 0, g_wait_rc[1]);
+    wake_op_tests();
     /* An absolute deadline already past: ETIMEDOUT at once. */
     struct lx_timespec past = { 1, 0 };
     CHECKV(sc6(LX_futex, &g_futex_a, LX_FUTEX_WAIT_BITSET | LX_FUTEX_CLOCK_REALTIME, 0, &past, 0, LX_FUTEX_BITSET_MATCH_ANY) == -110, 0);

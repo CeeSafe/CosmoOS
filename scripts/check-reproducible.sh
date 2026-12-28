@@ -30,14 +30,14 @@ chmod +x "$noceesafec/ceesafec"
 # BusyBox, dropbear and OpenSSH's sftp-server too, in each tree (BB_DIR,
 # DB_DIR, OSSH_DIR, MBEDTLS_DIR: by default one per architecture, shared by both trees,
 # which would hide a build-path leak), and the ports repository's (R3: zlib,
-# ncurses, nano, curl, git, OpenSSH's packages, ceessh; the server packages: libevent,
+# ncurses, nano, curl, git, OpenSSH's packages, ceessh, the desktop; the server packages: libevent,
 # tmux, SQLite, Valkey, OpenSSL, Python, perl), which the set carries as cosmoos-ARCH-ports.tar. A port that
 # is not named here is made twice in one directory: the second build finds the first's
 # files there, and need not come out the same.
 for t in "$a" "$b"; do
     if [ "$t" = "$a" ]; then tree=$root; ceesafec=${CEESAFEC:-}; path=$PATH; else tree=$src; ceesafec=$noceesafec/ceesafec; path=$noceesafec:$PATH; fi
     PATH=$path CEESAFEC=$ceesafec ${MAKE:-make} -C "$tree" ARCH="$arch" BUILD="$build" OUT="$t" BB_DIR="$t/busybox" DB_DIR="$t/dropbear" OSSH_DIR="$t/openssh" MBEDTLS_DIR="$t/mbedtls" TCC_DIR="$t/tcc" GMAKE_DIR="$t/make" \
-        ZLIB_DIR="$t/zlib" NC_DIR="$t/ncurses" NANO_DIR="$t/nano" CURL_DIR="$t/curl" GIT_DIR_="$t/git" OSSH_PKG_DIR="$t/openssh-pkg" CEESSH_DIR="$t/ceessh" \
+        ZLIB_DIR="$t/zlib" NC_DIR="$t/ncurses" NANO_DIR="$t/nano" CURL_DIR="$t/curl" GIT_DIR_="$t/git" OSSH_PKG_DIR="$t/openssh-pkg" CEESSH_DIR="$t/ceessh" DESKTOP_DIR="$t/desktop" \
         LIBEVENT_DIR="$t/libevent" TMUX_DIR="$t/tmux" SQLITE_DIR="$t/sqlite" VALKEY_DIR="$t/valkey" \
         OPENSSL_DIR="$t/openssl" CP_DIR="$t/python" PERL5_DIR="$t/perl" \
         PORTS_CACHE="$root/.cache/ports" RELEASE_DIR="$t/release" all image release-set >/dev/null

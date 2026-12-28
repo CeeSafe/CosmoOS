@@ -1,0 +1,754 @@
+// window.cee - A window of the desktop, for a program that CeeUI draws.
+//
+// The program owns the loop: it waits (Window.wait), takes what came into the board's feed, draws a frame, and shows
+// the parts that changed (Window.show). The desktop draws the title bar. What this speaks is Wayland, so the same program
+// has its window on another desktop too, with that one's title bar or none.
+
+import cosmo_keys;
+import cosmo_look;
+import cosmo_wire;
+
+/// The numbers of our objects. Those that are made later come after them.
+const DISPLAY: u32 = 1;
+const REGISTRY: u32 = 2;
+const COMPOSITOR: u32 = 3;
+const SHM: u32 = 4;
+const SEAT: u32 = 5;
+const SHELL: u32 = 6;
+const DECORATIONS: u32 = 7;
+const PASTES: u32 = 8;
+const CURSORS: u32 = 9;
+const OUTPUT: u32 = 10;
+const SURFACE: u32 = 11;
+const XDG: u32 = 12;
+const TOP: u32 = 13;
+const DECORATION: u32 = 14;
+const POINTER: u32 = 15;
+const KEYBOARD: u32 = 16;
+const DEVICE: u32 = 17;
+const CURSOR: u32 = 18;
+const FIRST_SYNC: u32 = 19;
+const FREE: u32 = 20;
+
+const GLOBALS: [StringView; 8] = [
+    "wl_compositor", "wl_shm", "wl_seat", "xdg_wm_base", "zxdg_decoration_manager_v1", "wl_data_device_manager",
+    "wp_cursor_shape_manager_v1", "wl_output",
+];
+/// The versions this speaks.
+const NEWEST: [u32; 8] = [4, 1, 5, 2, 1, 3, 1, 2];
+
+const TEXT: StringView = "text/plain;charset=utf-8";
+/// The most that is pasted at once.
+const PASTE_MOST: usize = 4 * 1024 * 1024;
+
+/// A buffer: its picture, what the desktop still reads of it, and what it lacks of the newest frame.
+struct Buffer {
+    id: u32;
+    picture: SharedPicture;
+    busy: bool;
+    lacks: Vector<Part>;
+}
+
+public struct Window {
+    link: Link;
+    next: u32;
+    spare: Vector<u32>; // numbers that may be used again
+    names: [u32; 8];    // the globals', and their versions
+    versions: [u32; 8];
+    /// Its size, and the largest it may have: the screen's.
+    public width: i32;
+    public height: i32;
+    public mostWidth: i32;
+    public mostHeight: i32;
+    /// The desktop asked it to close, or the desktop has gone.
+    public closing: bool;
+    lost: bool; // the desktop is gone
+    public front: bool;
+    told: bool;   // a configure is to be answered
+    serial: u32;  // of the last thing the person did
+    wantWidth: i32;
+    wantHeight: i32;
+    buffers: Vector<Buffer>;
+    drawnWidth: i32; // the width of the buffers' rows
+    due: bool;    // the desktop has shown the last frame
+    calling: u32; // the callback that says so
+    keys: Layout;
+    held: u32;
+    /// The key that is down and repeats, when it does so next, and what comes first and then.
+    again: u32;
+    againAt: u64;
+    first: u64;
+    every: u64;
+    pointerIn: u32; // the serial of the pointer's coming
+    shape: u32;
+    offer: u32;     // what may be pasted, and whether it has text
+    offerText: bool;
+    source: u32;    // what we copied
+    copied: Vector<u8>;
+    /// Keys that the program takes itself, before the board: false once it wants none (Window.ownKeys).
+    raw: bool;
+    strokes: Vector<Stroke>;
+    turns: Vector<Turn>;
+    turned: f32; // of the wheel, what is less than a notch
+    inX: f32;    // where the pointer is
+    inY: f32;
+    /// Keys and moves that wait for the next frame, in their order (Feed.hasActed).
+    later: Vector<Heard>;
+}
+
+/// An event as it came.
+struct Heard {
+    object: u32;
+    number: u16;
+    body: Vector<u8>;
+}
+
+/// A key that went down, for a program that reads the keys itself.
+public struct Stroke {
+    public number: u32;
+    public character: u32; // what it types, or would without Alt and Control, or 0
+    public plain: u32;     // and without Shift
+    public held: u32;      // the modifiers (cosmo_keys)
+}
+
+/// What the pointer did, for such a program: each button, each move and each notch of the wheel, in their order.
+public struct Turn {
+    public what: Turned;
+    public x: f32;
+    public y: f32;
+    public held: u32; // the modifiers
+}
+
+public enum Turned {
+    Moves,
+    Button(u32, bool), // 0 left, 1 middle, 2 right, and whether it went down
+    Wheel(bool),       // one notch, and whether down
+}
+
+/// The most of these that are kept for a program that does not ask.
+const TURNS_MOST: usize = 1024;
+
+impl Window {
+    /// Opens a window. Null without a desktop, or with one that lacks what this needs.
+    public fn open(title: StringView, id: StringView, width: i32, height: i32) -> Window? {
+        let place = Environment.variable("XDG_RUNTIME_DIR") ?? "/tmp";
+        let name = Environment.variable("WAYLAND_DISPLAY") ?? "wayland-0";
+        var path = String.from("");
+        if (!name.startsWith("/")) {
+            path.append(place);
+            path.append("/");
+        }
+        path.append(name);
+        let file = connectTo(path.view()) ?? { return null; };
+        var w = Window {
+            link: Link.over(file),
+            next: FREE,
+            spare: Vector<u32>.create(),
+            names: [0; 8],
+            versions: [0; 8],
+            width: width,
+            height: height,
+            mostWidth: 4096,
+            mostHeight: 4096,
+            closing: false, lost: false,
+            front: false,
+            told: false,
+            serial: 0,
+            wantWidth: 0,
+            wantHeight: 0,
+            buffers: Vector<Buffer>.create(),
+            drawnWidth: 0,
+            due: true,
+            calling: 0,
+            keys: Layout.of(0),
+            held: 0,
+            again: 0,
+            againAt: 0,
+            first: 400,
+            every: 33,
+            pointerIn: 0,
+            shape: 0,
+            offer: 0,
+            offerText: false,
+            source: 0,
+            copied: Vector<u8>.create(),
+            raw: false,
+            strokes: Vector<Stroke>.create(),
+            turns: Vector<Turn>.create(),
+            turned: 0.0,
+            inX: 0.0,
+            inY: 0.0,
+            later: Vector<Heard>.create(),
+        };
+        var nobody = Feed.create();
+        w.say(DISPLAY, 1, [REGISTRY][..]);
+        // New numbers must follow each other, so this callback has the first of them and gives it back.
+        w.say(DISPLAY, 0, [COMPOSITOR][..]);
+        if (!w.until(mut nobody, COMPOSITOR) || w.names[0] == 0 || w.names[1] == 0 || w.names[2] == 0 || w.names[3] == 0) {
+            return null;
+        }
+        // The objects keep their numbers whatever the desktop has, so one that it lacks is made a callback.
+        let ids = [COMPOSITOR, SHM, SEAT, SHELL, DECORATIONS, PASTES, CURSORS, OUTPUT];
+        for (i in 0..ids.length) {
+            if (w.names[i] == 0) {
+                w.say(DISPLAY, 0, [ids[i]][..]);
+                continue;
+            }
+            w.link.begin(REGISTRY, 0);
+            w.link.uint(w.names[i]);
+            w.link.text(GLOBALS[i]);
+            w.link.uint(w.versions[i].min(NEWEST[i]));
+            w.link.uint(ids[i]);
+            w.link.end();
+        }
+        w.say(COMPOSITOR, 0, [SURFACE][..]);
+        w.say(SHELL, 2, [XDG, SURFACE][..]);
+        w.say(XDG, 1, [TOP][..]);
+        w.link.begin(TOP, 2);
+        w.link.text(title);
+        w.link.end();
+        w.link.begin(TOP, 3);
+        w.link.text(id);
+        w.link.end();
+        if (w.names[4] != 0) {
+            w.say(DECORATIONS, 1, [DECORATION, TOP][..]);
+        } else {
+            w.say(DISPLAY, 0, [DECORATION][..]);
+        }
+        w.say(SEAT, 0, [POINTER][..]);
+        w.say(SEAT, 1, [KEYBOARD][..]);
+        if (w.names[5] != 0) {
+            w.say(PASTES, 1, [DEVICE, SEAT][..]);
+        } else {
+            w.say(DISPLAY, 0, [DEVICE][..]);
+        }
+        if (w.names[6] != 0) {
+            w.say(CURSORS, 1, [CURSOR, POINTER][..]);
+        } else {
+            w.say(DISPLAY, 0, [CURSOR][..]);
+        }
+        w.say(SURFACE, 6, [][..]);
+        w.say(DISPLAY, 0, [FIRST_SYNC][..]);
+        return if (w.until(mut nobody, FIRST_SYNC)) Some(w) else null;
+    }
+
+    /// The program reads the keys itself (Window.stroke), and the board hears of none.
+    public fn ownKeys(borrow mut this) {
+        this.raw = true;
+    }
+
+    /// The modifiers that are held now (cosmo_keys).
+    public fn modifiers(borrow this) -> u32 => this.held;
+
+    public fn stroke(borrow mut this) -> Stroke? => if (this.strokes.length == 0) null else this.strokes.remove(0);
+
+    /// What the pointer did next, for a program that reads the keys itself.
+    public fn turn(borrow mut this) -> Turn? => if (this.turns.length == 0) null else this.turns.remove(0);
+
+    fn act(borrow mut this, what: Turned) {
+        if (this.raw && this.turns.length < TURNS_MOST) {
+            this.turns.push(Turn { what: what, x: this.inX, y: this.inY, held: this.held });
+        }
+    }
+
+    public fn setTitle(borrow mut this, title: StringView) {
+        this.link.begin(TOP, 2);
+        this.link.text(title);
+        this.link.end();
+    }
+
+    public fn setLeast(borrow mut this, width: i32, height: i32) {
+        this.link.begin(TOP, 8);
+        this.link.int(width);
+        this.link.int(height);
+        this.link.end();
+    }
+
+    // ---- The loop ----
+
+    /// Waits for the desktop, for one of `files` or for so many thousandths of a second, and puts what came into `feed`.
+    /// Which of the files are ready is in `ready`.
+    public fn wait(
+        borrow mut this, feed: borrow mut Feed, files: Slice<i32>, ready: borrow mut Vector<bool>, thousandths: u32,
+    ) {
+        let _ = this.link.flush();
+        var list = Vector<Waited>.create();
+        list.push(Waited.on(this.link.fd(), this.link.waits()));
+        for (f in files) {
+            list.push(Waited.on(f, false));
+        }
+        var most = thousandths as i64;
+        if (this.again != 0) {
+            let now = Timer.now();
+            most = most.min(if (this.againAt > now) truncate<i64>(this.againAt - now) else 0);
+        }
+        if (this.later.length > 0 && !feed.hasActed()) {
+            most = 0;
+        }
+        waitFor(mut list, saturatingTruncate<i32>(most));
+        ready.clear();
+        for (i in 0..files.length) {
+            ready.push(list[i + 1].ready());
+        }
+        if (list[0].ready() && !this.link.receive()) {
+            this.closing = true;
+            this.lost = true;
+        }
+        this.hear(mut feed);
+        if (this.again != 0 && Timer.now() >= this.againAt) {
+            this.againAt = Timer.now() + this.every;
+            this.press(mut feed, this.again, true);
+        }
+    }
+
+    /// The window was asked to close, and does not yet. False when the desktop is gone, and the window with it.
+    public fn stay(borrow mut this) -> bool {
+        this.closing = this.lost || this.link.broken;
+        return !this.closing;
+    }
+
+    /// Whether the desktop is ready for a frame. A frame that is drawn sooner is seen by nobody.
+    public fn ready(borrow this) -> bool => this.due;
+
+    /// Takes the size that the desktop asked for. True when it is another.
+    public fn resized(borrow mut this) -> bool {
+        if (!this.told) {
+            return false;
+        }
+        let w = (if (this.wantWidth > 0) this.wantWidth else this.width).min(this.mostWidth);
+        let h = (if (this.wantHeight > 0) this.wantHeight else this.height).min(this.mostHeight);
+        let other = w != this.width || h != this.height;
+        this.width = w;
+        this.height = h;
+        this.told = false;
+        return other;
+    }
+
+    /// Shows the parts of the program's picture that changed.
+    public fn show<P: Painted>(borrow mut this, picture: borrow P, parts: borrow Vector<Part>) {
+        for (i in 0..this.buffers.length) {
+            for (p in parts.view()) {
+                this.buffers[i].lacks.push(p);
+            }
+        }
+        if (parts.length == 0) {
+            return;
+        }
+        let dots = truncate<usize>(this.width) * truncate<usize>(this.height);
+        let whole = Part { x: 0, y: 0, w: this.width, h: this.height };
+        // A buffer that the desktop has given back, of this size; a third is never needed.
+        var at: usize = this.buffers.length;
+        var i: usize = 0;
+        while (i < this.buffers.length) {
+            if (this.buffers[i].busy) {
+                i += 1;
+                continue;
+            }
+            if (this.buffers[i].picture.length() != dots || this.drawnWidth != this.width) {
+                let old = this.buffers.remove(i);
+                this.say(old.id, 0, [][..]);
+                continue;
+            }
+            at = i;
+            break;
+        }
+        if (at >= this.buffers.length) {
+            let shared = SharedPicture.create(dots) ?? { return; };
+            let pool = this.fresh();
+            let id = this.fresh();
+            this.link.begin(SHM, 0);
+            this.link.uint(pool);
+            this.link.sendFile(shared.share());
+            this.link.int(truncate<i32>(dots) * 4);
+            this.link.end();
+            this.link.begin(pool, 0);
+            this.link.uint(id);
+            for (v in [0i32, this.width, this.height, this.width * 4, 1]) {
+                this.link.int(v);
+            }
+            this.link.end();
+            this.say(pool, 1, [][..]);
+            this.buffers.push(Buffer { id: id, picture: shared, busy: false, lacks: Vector<Part>.create() });
+            at = this.buffers.length - 1;
+            this.buffers[at].lacks.push(whole);
+        }
+        this.drawnWidth = this.width;
+        let buffer = borrow mut this.buffers[at];
+        var changed = Vector<Part>.create();
+        for (p in replace(mut buffer.lacks, Vector<Part>.create()).view()) {
+            let r = p.within(this.width, this.height);
+            if (r.w > 0 && r.h > 0) {
+                picture.copy(r, mut buffer.picture.dots(), truncate<usize>(this.width));
+                changed.push(r);
+            }
+        }
+        buffer.busy = true;
+        let id = buffer.id;
+        this.say(SURFACE, 1, [id, 0, 0][..]);
+        for (r in changed.view()) {
+            this.link.begin(SURFACE, 9);
+            for (v in [r.x, r.y, r.w, r.h]) {
+                this.link.int(v);
+            }
+            this.link.end();
+        }
+        this.calling = this.fresh();
+        this.say(SURFACE, 3, [this.calling][..]);
+        this.say(SURFACE, 6, [][..]);
+        this.due = false;
+        let _ = this.link.flush();
+    }
+
+    // ---- Copy and paste ----
+
+    /// Offers `text` to whoever pastes.
+    public fn copy(borrow mut this, text: Slice<u8>) {
+        if (this.names[5] == 0) {
+            return;
+        }
+        this.copied.clear();
+        this.copied.extend(text);
+        if (this.source != 0) {
+            this.say(this.source, 1, [][..]);
+        }
+        this.source = this.fresh();
+        this.say(PASTES, 0, [this.source][..]);
+        for (kind in [TEXT, "text/plain", "UTF8_STRING"]) {
+            this.link.begin(this.source, 0);
+            this.link.text(kind);
+            this.link.end();
+        }
+        this.say(DEVICE, 1, [this.source, this.serial][..]);
+    }
+
+    /// The text that was copied last, by whichever program; empty when there is none.
+    public fn pasted(borrow mut this) -> Vector<u8> {
+        if (this.source != 0) {
+            return this.copied.clone();
+        }
+        var text = Vector<u8>.create();
+        if (this.offer == 0 || !this.offerText) {
+            return text;
+        }
+        let pipe = makePipe() ?? { return text; };
+        let Pipe { from, to } = pipe;
+        this.link.begin(this.offer, 1);
+        this.link.text(TEXT);
+        this.link.sendFile(to);
+        this.link.end();
+        let _ = this.link.flush();
+        // The other program writes it now. One that does not is not waited for.
+        var chunk = [0u8; 4096];
+        let end = Timer.now() + 2000;
+        while (text.length < PASTE_MOST && Timer.now() < end) {
+            var list = Vector<Waited>.create();
+            list.push(Waited.on(from.fd, false));
+            waitFor(mut list, 200);
+            if (!list[0].ready()) {
+                continue;
+            }
+            let n = readBytes(from.fd, mut chunk[..]);
+            if (n == 0) {
+                break;
+            }
+            text.extend(chunk[0..n]);
+        }
+        return text;
+    }
+
+    // ---- What the desktop says ----
+
+    fn fresh(borrow mut this) -> u32 {
+        if (this.spare.pop() is Some(id)) {
+            return id;
+        }
+        this.next += 1;
+        return this.next - 1;
+    }
+
+    fn say(borrow mut this, object: u32, number: u16, arguments: Slice<u32>) {
+        this.link.begin(object, number);
+        for (a in arguments) {
+            this.link.uint(a);
+        }
+        this.link.end();
+    }
+
+    /// Goes on until the callback `id` has been called.
+    fn until(borrow mut this, feed: borrow mut Feed, id: u32) -> bool {
+        this.calling = id;
+        this.due = false;
+        while (!this.due && !this.closing) {
+            var none = Vector<bool>.create();
+            this.wait(mut feed, [], mut none, 5000);
+        }
+        return !this.closing;
+    }
+
+    fn hear(borrow mut this, feed: borrow mut Feed) {
+        var waited: usize = 0;
+        while (waited < this.later.length && !feed.hasActed()) {
+            let bytes = replace(mut this.later[waited].body, Vector<u8>.create());
+            let object = this.later[waited].object;
+            let number = this.later[waited].number;
+            var a = Arguments.over(bytes.view());
+            this.event(mut feed, object, number, mut a);
+            waited += 1;
+        }
+        let rest = this.later.length - waited;
+        for (i in 0..rest) {
+            this.later.swap(i, waited + i);
+        }
+        this.later.truncate(rest);
+        var body = [0u8; 4096];
+        loop {
+            let m = this.link.next() ?? {
+                this.closing = this.closing || this.link.broken;
+                return;
+            };
+            let from = this.link.body(m);
+            let n = from.length;
+            body[0..n].copyFrom(from);
+            // A keymap comes with a file and is taken at once.
+            if ((m.object == POINTER || (m.object == KEYBOARD && m.number != 0)) && (this.later.length > 0 || feed.hasActed())) {
+                var bytes = Vector<u8>.create();
+                bytes.extend(body[0..n]);
+                this.later.push(Heard { object: m.object, number: m.number, body: bytes });
+                continue;
+            }
+            var a = Arguments.over(body[0..n]);
+            this.event(mut feed, m.object, m.number, mut a);
+        }
+    }
+
+    fn event(borrow mut this, feed: borrow mut Feed, object: u32, number: u16, a: borrow mut Arguments) {
+        match (object) {
+            DISPLAY => {
+                if (number == 0) {
+                    this.closing = true; // a fault of ours
+                    this.lost = true;
+                } else {
+                    let id = a.uint();
+                    if (id >= FREE) {
+                        this.spare.push(id);
+                    }
+                }
+            }
+            REGISTRY => {
+                let name = a.uint();
+                let what = a.text();
+                let version = a.uint();
+                for (i in 0..GLOBALS.length) {
+                    if (number == 0 && GLOBALS[i] == what && this.names[i] == 0) {
+                        this.names[i] = name;
+                        this.versions[i] = version;
+                    }
+                }
+            }
+            SHELL => { this.say(SHELL, 3, [a.uint()][..]); }
+            XDG => {
+                let serial = a.uint();
+                this.say(XDG, 4, [serial][..]);
+                this.told = true;
+            }
+            TOP => {
+                if (number == 0) {
+                    this.wantWidth = a.int();
+                    this.wantHeight = a.int();
+                    let states = a.array();
+                    var front = false;
+                    for (i in 0..states.length / 4) {
+                        front = front || states.readLE<u32>(i * 4) == 4;
+                    }
+                    this.front = front;
+                } else if (number == 1) {
+                    this.closing = true;
+                }
+            }
+            OUTPUT => {
+                if (number == 1) {
+                    let _ = a.uint();
+                    this.mostWidth = a.int();
+                    this.mostHeight = a.int();
+                }
+            }
+            POINTER => { this.pointer(mut feed, number, mut a); }
+            KEYBOARD => { this.keyboard(mut feed, number, mut a); }
+            DEVICE => {
+                let id = a.uint();
+                if (number == 0) {
+                    if (this.offer != 0) {
+                        this.say(this.offer, 2, [][..]);
+                    }
+                    this.offer = id;
+                    this.offerText = false;
+                } else if (number == 5 && id == 0 && this.offer != 0) {
+                    this.say(this.offer, 2, [][..]);
+                    this.offer = 0;
+                }
+            }
+            _ => {
+                if (object == this.calling && object != 0) {
+                    this.calling = 0;
+                    this.due = true;
+                } else if (object == this.offer && object != 0) {
+                    let kind = a.text();
+                    this.offerText = this.offerText || kind == TEXT;
+                } else if (object == this.source && object != 0) {
+                    this.asked(number, mut a);
+                } else {
+                    for (i in 0..this.buffers.length) {
+                        if (this.buffers[i].id == object) {
+                            this.buffers[i].busy = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Another program pastes what we copied, or has copied something itself.
+    fn asked(borrow mut this, number: u16, a: borrow mut Arguments) {
+        if (number == 1) {
+            let _ = a.text();
+            if (this.link.takeFile() is Some(file)) {
+                writeAll(file, this.copied.view());
+            }
+        } else if (number == 2) {
+            this.say(this.source, 1, [][..]);
+            this.source = 0;
+        }
+    }
+
+    fn pointer(borrow mut this, feed: borrow mut Feed, number: u16, a: borrow mut Arguments) {
+        match (number) {
+            0 => {
+                this.pointerIn = a.uint();
+                let _ = a.uint();
+                this.shape = 0;
+                this.moved(mut feed, a.fixed(), a.fixed());
+            }
+            1 => { feed.moveTo(-1.0, -1.0); }
+            2 => {
+                let _ = a.uint();
+                this.moved(mut feed, a.fixed(), a.fixed());
+            }
+            3 => {
+                this.serial = a.uint();
+                let _ = a.uint();
+                let button = a.uint();
+                let down = a.uint() == 1;
+                if (button >= 0x110 && button <= 0x112) {
+                    this.act(Turned.Button(if (button == 0x110) 0 else 0x113 - button, down));
+                }
+                if (button == 0x110 || button == 0x111) {
+                    feed.button(button == 0x111, down);
+                }
+            }
+            4 => {
+                let _ = a.uint();
+                let along = a.uint() == 0;
+                let come = a.fixed();
+                let far = come * 3.0;
+                if (along) {
+                    this.turned += come / 15.0;
+                    while (this.turned.abs() >= 1.0 && this.turned.abs() < 1000.0) {
+                        this.act(Turned.Wheel(this.turned > 0.0));
+                        this.turned -= if (this.turned > 0.0) 1.0 else -1.0;
+                    }
+                }
+                feed.wheel(if (along) 0.0 else -far, if (along) -far else 0.0);
+            }
+            _ => {}
+        }
+    }
+
+    fn moved(borrow mut this, feed: borrow mut Feed, x: f32, y: f32) {
+        feed.moveTo(x, y);
+        this.inX = x;
+        this.inY = y;
+        this.act(Turned.Moves);
+    }
+
+    fn keyboard(borrow mut this, feed: borrow mut Feed, number: u16, a: borrow mut Arguments) {
+        match (number) {
+            0 => {
+                let _ = a.uint();
+                let size = a.uint();
+                if (this.link.takeFile() is Some(file)) {
+                    let text = readAt(file.fd, 0, size.min(262144) as usize);
+                    this.keys = Layout.parse(StringView.fromUtf8(text.view()) ?? "");
+                }
+            }
+            1 => { feed.wake(true); }
+            2 => {
+                feed.wake(false);
+                this.again = 0;
+            }
+            3 => {
+                this.serial = a.uint();
+                let _ = a.uint();
+                let key = a.uint();
+                let down = a.uint() == 1;
+                if (down) {
+                    this.press(mut feed, key, false);
+                    if (repeats(key) && this.every != 0) {
+                        this.again = key;
+                        this.againAt = Timer.now() + this.first;
+                    }
+                } else {
+                    if (this.again == key) {
+                        this.again = 0;
+                    }
+                    if (!this.raw) {
+                        feed.key(key, 0, false, this.held, false, false);
+                    }
+                }
+            }
+            4 => {
+                let _ = a.uint();
+                let held = a.uint();
+                let latched = a.uint();
+                this.held = held | latched | a.uint();
+            }
+            5 => {
+                let rate = a.int();
+                this.first = truncate<u64>(a.int().max(1) as i64);
+                this.every = if (rate <= 0) 0 else truncate<u64>((1000 / rate).max(1) as i64);
+            }
+            _ => {}
+        }
+    }
+
+    /// A key goes down, or repeats.
+    fn press(borrow mut this, feed: borrow mut Feed, key: u32, again: bool) {
+        let character = this.keys.typed(key, this.held);
+        let plain = this.keys.plain(key);
+        if (this.raw) {
+            let meant = this.keys.typed(key, this.held & (0xffffffff ^ (ALT | CONTROL)));
+            this.strokes.push(Stroke { number: key, character: meant, plain: plain, held: this.held });
+            return;
+        }
+        // Copy, cut, paste, everything, undo and redo, with Control and with Super.
+        let command = this.held & (CONTROL | SUPER);
+        if (command != 0 && (this.held & ALT) == 0) {
+            if (plain == 'v') {
+                feed.paste(this.pasted().view());
+                return;
+            }
+            if (plain == 'c' || plain == 'x' || plain == 'a' || plain == 'z' || plain == 'y') {
+                feed.edit(if (plain == 'z' && (this.held & SHIFT) != 0) 'y' else plain);
+                return;
+            }
+        }
+        feed.key(key, if (command != 0) plain else character, command == 0 && (this.held & ALT) == 0, this.held, true, again);
+    }
+
+    /// The pointer's shape on the window (wp_cursor_shape_device_v1's numbers).
+    public fn setCursor(borrow mut this, shape: u32) {
+        if (shape != this.shape && this.names[6] != 0 && this.pointerIn != 0) {
+            this.shape = shape;
+            this.say(CURSOR, 1, [this.pointerIn, shape][..]);
+        }
+    }
+}

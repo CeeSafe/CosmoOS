@@ -1,0 +1,1096 @@
+// protocol.cee - Wayland's requests, one by one: what a client asks, made so in the desk (desk.cee), and the events that
+// answer it.
+//
+// The numbers are those of the protocol's own descriptions (wayland.xml, xdg-shell, and the extensions named below), in
+// which a request is the nth of its interface. A request for an object that is not there, or of a kind that has no such
+// request, ends the connection with an error, as the protocol says; one for a thing that has gone meanwhile (a window
+// whose surface was destroyed) does nothing.
+
+import cosmo_wire;
+
+/// What is offered: an interface, the version of it that is spoken here, and its name's number is its place plus one.
+const OFFERED: [StringView; 10] = [
+    "wl_compositor", "wl_subcompositor", "wl_shm", "wl_output", "wl_seat", "xdg_wm_base", "zxdg_decoration_manager_v1",
+    "wl_data_device_manager", "wp_viewporter", "wp_cursor_shape_manager_v1",
+];
+const VERSIONS: [u32; 10] = [5, 1, 1, 4, 7, 5, 1, 3, 1, 1];
+
+const ARGB: u32 = 0;
+const XRGB: u32 = 1;
+/// The last of the pointer's shapes, of those that version 1 of wp_cursor_shape_manager_v1 has.
+const SHAPE_LAST: u32 = 34;
+/// How long one client's requests are done before the others have theirs, in thousandths of a second.
+const TURN: u64 = 8;
+/// How far a region reaches at most, each way.
+const PLANE: i32 = 16777216;
+
+impl Desk {
+    /// What a client has sent, for as long as its turn lasts: a program that asks for much does not hold up the others.
+    /// True when there is more of it.
+    fn listen(borrow mut this, c: Handle<Client>) -> bool {
+        let until = Timer.now() + TURN;
+        var body = [0u8; 4096]; // MESSAGE_MOST: the arguments, apart from the client that they change
+        loop {
+            var m: Message? = null;
+            var n: usize = 0;
+            {
+                let client = this.clients.getMut(c) ?? { return false; };
+                if (client.gone) {
+                    return false;
+                }
+                let one = client.link.next() ?? {
+                    if (client.link.broken) {
+                        client.gone = true;
+                    }
+                    return false;
+                };
+                m = one;
+                let from = client.link.body(one);
+                n = from.length;
+                body[0..n].copyFrom(from);
+            }
+            let said = m ?? { return false; };
+            var a = Arguments.over(body[0..n]);
+            let object = this.objectOf(c, said.object);
+            if (!this.request(c, said.object, object, said.number, mut a) || a.bad) {
+                this.refuse(c, said.object, 1, "a request that is not one, or whose arguments are not");
+            }
+            if (Timer.now() >= until) {
+                return this.clients.get(c) is Some(client) && !client.gone && client.link.holds();
+            }
+        }
+    }
+
+    fn objectOf(borrow this, c: Handle<Client>, id: u32) -> Object {
+        let none = Object { thing: Thing.None, version: 0 };
+        let client = this.clients.get(c) ?? { return none; };
+        if (id >= MADE) {
+            let at = (id - MADE) as usize;
+            return if (at < client.made.length) client.made[at] else none;
+        }
+        return if (id as usize < client.objects.length) client.objects[id as usize] else none;
+    }
+
+    /// The number that a client gives a new object, or null, and the client is let go, when it cannot be one: asked before
+    /// anything is made for it. The numbers are close to each other, as the protocol asks, and one in use is no new one.
+    fn fresh(borrow mut this, c: Handle<Client>, id: u32) -> u32? {
+        let client = this.clients.get(c) ?? { return null; };
+        let at = id as usize;
+        if (at == 0 || at > client.objects.length || at >= OBJECTS_MOST || (at < client.objects.length && !(client.objects[at].thing is Thing.None))) {
+            this.refuse(c, 1, 0, "a number that is no new object's");
+            return null;
+        }
+        return id;
+    }
+
+    /// Counts one more of what a client may have only so many of. False, and it is let go, when it has them.
+    fn count(borrow mut this, c: Handle<Client>, had: u32, most: u32) -> bool {
+        if (had >= most) {
+            this.refuse(c, 1, 2, "more than one program may have");
+        }
+        return had < most;
+    }
+
+    /// Puts a client's new object into its table, under a number from `fresh`.
+    fn put(borrow mut this, c: Handle<Client>, id: u32, thing: Thing, version: u32) {
+        let client = this.clients.getMut(c) ?? { return; };
+        let at = id as usize;
+        let one = Object { thing: thing, version: version };
+        if (at == client.objects.length) {
+            client.objects.push(one);
+        } else {
+            client.objects[at] = one;
+        }
+    }
+
+    /// An object is gone: its number may be used again.
+    fn forget(borrow mut this, c: Handle<Client>, id: u32) {
+        let client = this.clients.getMut(c) ?? { return; };
+        let none = Object { thing: Thing.None, version: 0 };
+        if (id >= MADE) {
+            let at = (id - MADE) as usize;
+            if (at < client.made.length) {
+                client.made[at] = none;
+            }
+            return;
+        }
+        if (id as usize < client.objects.length) {
+            client.objects[id as usize] = none;
+            let l = borrow mut client.link;
+            l.begin(1, 1);
+            l.uint(id);
+            l.end();
+        }
+    }
+
+    /// A fault of the client's: it is told, and let go once it has been.
+    fn refuse(borrow mut this, c: Handle<Client>, object: u32, code: u32, why: StringView) {
+        let client = this.clients.getMut(c) ?? { return; };
+        if (!client.gone) {
+            let l = borrow mut client.link;
+            l.begin(1, 0);
+            l.uint(object);
+            l.uint(code);
+            l.text(why);
+            l.end();
+            let _ = l.flush();
+            client.gone = true;
+        }
+    }
+
+    /// The first object that a client has for `kind`, or 0; `after` finds the next one.
+    fn numberOf(borrow this, c: Handle<Client>, after: u32, kind: fn(Thing) -> bool) -> u32 {
+        let client = this.clients.get(c) ?? { return 0; };
+        for (i in after as usize + 1..client.objects.length) {
+            if (kind(client.objects[i].thing)) {
+                return truncate<u32>(i);
+            }
+        }
+        return 0;
+    }
+
+    /// One request. False when there is none such.
+    fn request(borrow mut this, c: Handle<Client>, id: u32, o: Object, number: u16, a: borrow mut Arguments) -> bool {
+        let v = o.version;
+        match (o.thing) {
+            Thing.None => { return false; }
+            Thing.Display => {
+                if (number == 0) { // sync: answered at once, since every request before it has been done
+                    let callback = this.fresh(c, a.uint()) ?? { return true; };
+                    this.put(c, callback, Thing.Callback, 1);
+                    this.call(c, callback);
+                    return true;
+                }
+                if (number == 1) {
+                    let registry = this.fresh(c, a.uint()) ?? { return true; };
+                    this.put(c, registry, Thing.Registry, 1);
+                    for (i in 0..OFFERED.length) {
+                        let l = this.link(c) ?? { return true; };
+                        l.begin(registry, 0);
+                        l.uint(truncate<u32>(i) + 1);
+                        l.text(OFFERED[i]);
+                        l.uint(VERSIONS[i]);
+                        l.end();
+                    }
+                    return true;
+                }
+                return false;
+            }
+            Thing.Registry => { return number == 0 && this.bind(c, mut a); }
+            Thing.Callback => { return false; }
+            Thing.Compositor => {
+                let made = this.fresh(c, a.uint()) ?? { return true; };
+                let client = this.clients.getMut(c) ?? { return true; };
+                if (number == 0) {
+                    let had = client.surfaces;
+                    client.surfaces += 1;
+                    if (!this.count(c, had, SURFACES_MOST)) {
+                        return true;
+                    }
+                    let s = this.surfaces.insert(newSurface(c, made));
+                    this.put(c, made, Thing.Surface(s), v);
+                    return true;
+                }
+                if (number == 1) {
+                    let had = client.regions;
+                    client.regions += 1;
+                    if (!this.count(c, had, REGIONS_MOST)) {
+                        return true;
+                    }
+                    let r = this.regions.insert(Region { parts: Vector<Rect>.create() });
+                    this.put(c, made, Thing.Region(r), v);
+                    return true;
+                }
+                return false;
+            }
+            Thing.Region(r) => {
+                if (number == 0) {
+                    let _ = this.regions.remove(r);
+                    if (this.clients.getMut(c) is Some(client)) {
+                        client.regions -= 1;
+                    }
+                    this.forget(c, id);
+                    return true;
+                }
+                let part = bounded(Rect.of(a.int(), a.int(), a.int(), a.int()));
+                if (this.regions.getMut(r) is Some(region)) {
+                    if (number == 1) {
+                        region.parts.push(part);
+                    } else {
+                        cut(mut region.parts, part);
+                    }
+                    if (region.parts.length > PARTS_MOST) {
+                        region.parts.truncate(PARTS_MOST);
+                    }
+                }
+                return number <= 2;
+            }
+            Thing.Subcompositor => {
+                if (number == 0) {
+                    this.forget(c, id);
+                    return true;
+                }
+                let made = this.fresh(c, a.uint()) ?? { return true; };
+                let child = this.surfaceAt(c, a.uint());
+                let parent = this.surfaceAt(c, a.uint());
+                if (number != 1 || child == null || parent == null) {
+                    return false;
+                }
+                return this.adopt(c, made, child!, parent!);
+            }
+            Thing.Subsurface(s) => { return this.subsurface(c, id, s, number, mut a); }
+            Thing.Shm => {
+                if (number != 0) {
+                    return false;
+                }
+                let made = this.fresh(c, a.uint()) ?? { return true; };
+                let size = a.int();
+                let file = (this.link(c) ?? { return true; }).takeFile() ?? { return false; };
+                if (size <= 0) {
+                    return false;
+                }
+                let client = this.clients.getMut(c) ?? { return true; };
+                let had = client.files;
+                client.files += 1;
+                if (!this.count(c, had, FILES_OF_ONE)) {
+                    return true;
+                }
+                let p = this.pools.insert(Shared { client: c, file: file, size: truncate<usize>(size), users: 1 });
+                this.put(c, made, Thing.Pool(p), v);
+                return true;
+            }
+            Thing.Pool(p) => { return this.pool(c, id, p, number, mut a); }
+            Thing.Buffer(b) => {
+                if (number == 0) {
+                    this.dropBuffer(b);
+                    this.forget(c, id);
+                }
+                return number == 0;
+            }
+            Thing.Surface(s) => { return this.surface(c, id, s, number, mut a); }
+            Thing.Seat => {
+                if (number == 3) {
+                    this.forget(c, id);
+                    return true;
+                }
+                let made = this.fresh(c, a.uint()) ?? { return true; };
+                if (number == 0) {
+                    this.put(c, made, Thing.Pointer, v);
+                    this.pointerMade(c, made, v);
+                } else if (number == 1) {
+                    this.put(c, made, Thing.Keyboard, v);
+                    this.keyboardMade(c, made);
+                } else {
+                    this.put(c, made, Thing.Touch, v);
+                }
+                return number < 3;
+            }
+            Thing.Pointer => {
+                if (number == 1) {
+                    this.forget(c, id);
+                    return true;
+                }
+                let _ = a.uint();
+                let s = this.surfaceAt(c, a.uint());
+                let hx = a.int();
+                let hy = a.int();
+                this.clientCursor(c, s, hx, hy);
+                return number == 0;
+            }
+            Thing.Keyboard | Thing.Touch | Thing.Output => {
+                this.forget(c, id);
+                return number == 0;
+            }
+            Thing.WmBase => {
+                if (number == 0) {
+                    this.forget(c, id);
+                    return true;
+                }
+                if (number == 3) {
+                    let _ = a.uint(); // pong
+                    return true;
+                }
+                let made = this.fresh(c, a.uint()) ?? { return true; };
+                if (number == 1) {
+                    let p = this.positioners.insert(Positioner {
+                        size: Size { w: 0, h: 0 }, anchor: Rect.none(), edge: 0, gravity: 0, adjust: 0, offset: Size { w: 0, h: 0 },
+                    });
+                    this.put(c, made, Thing.Positioner(p), v);
+                    return true;
+                }
+                let s = this.surfaceAt(c, a.uint()) ?? { return false; };
+                let one = this.surfaces.getMut(s) ?? { return true; };
+                if (number != 2 || !(one.role is Role.None) || one.xdg != 0) {
+                    this.refuse(c, id, 0, "the surface has another role");
+                    return true;
+                }
+                one.role = Role.Shell;
+                one.xdg = made;
+                this.put(c, made, Thing.XdgSurface(s), v);
+                return true;
+            }
+            Thing.Positioner(p) => { return this.positioner(c, id, p, number, mut a); }
+            Thing.XdgSurface(s) => { return this.xdgSurface(c, id, s, number, v, mut a); }
+            Thing.Toplevel(w) => { return this.toplevel(c, id, w, number, mut a); }
+            Thing.Popup(p) => {
+                if (number == 0) {
+                    this.dropPopup(p);
+                    this.forget(c, id);
+                    return true;
+                }
+                if (number == 1) {
+                    let _ = a.uint();
+                    let _ = a.uint();
+                    this.grab(c, p);
+                    return true;
+                }
+                let where_ = this.positionerAt(c, a.uint());
+                let token = a.uint();
+                if (number != 2 || where_ == null) {
+                    return false;
+                }
+                this.reposition(p, where_!, token);
+                return true;
+            }
+            Thing.Decorations => {
+                if (number == 0) {
+                    this.forget(c, id);
+                    return true;
+                }
+                let made = this.fresh(c, a.uint()) ?? { return true; };
+                let t = this.objectOf(c, a.uint());
+                if (number == 1 && t.thing is Thing.Toplevel(w)) {
+                    this.put(c, made, Thing.Decoration(w), v);
+                    this.frame(w, true);
+                    this.decorate(c, made, w);
+                    return true;
+                }
+                return false;
+            }
+            Thing.Decoration(w) => {
+                if (number == 0) {
+                    this.frame(w, false);
+                    this.forget(c, id);
+                    return true;
+                }
+                if (number == 1) {
+                    let _ = a.uint();
+                }
+                this.decorate(c, id, w); // the desktop's title bar, whatever was asked for
+                return number <= 2;
+            }
+            Thing.DataManager => {
+                let made = this.fresh(c, a.uint()) ?? { return true; };
+                if (number == 0) {
+                    let client = this.clients.getMut(c) ?? { return true; };
+                    let had = client.sources;
+                    client.sources += 1;
+                    if (!this.count(c, had, SOURCES_MOST)) {
+                        return true;
+                    }
+                    let s = this.sources.insert(Source { client: c, id: made, kinds: Vector<String>.create() });
+                    this.put(c, made, Thing.Source(s), v);
+                } else {
+                    let _ = a.uint();
+                    this.put(c, made, Thing.DataDevice, v);
+                    if (this.keysClient() == c) {
+                        this.offer(c, made);
+                    }
+                }
+                return number <= 1;
+            }
+            Thing.Source(s) => { return this.source(c, id, s, number, mut a); }
+            Thing.DataDevice => {
+                if (number == 2) {
+                    this.forget(c, id);
+                    return true;
+                }
+                let from = this.objectOf(c, a.uint());
+                if (number == 0) { // start_drag: nothing is dragged between windows yet, so it ends at once
+                    let _ = a.uint();
+                    let _ = a.uint();
+                    let _ = a.uint();
+                    if (from.thing is Thing.Source(s)) {
+                        this.cancel(s);
+                    }
+                    return true;
+                }
+                let _ = a.uint();
+                if (number == 1) {
+                    if (this.keysClient() == c) {
+                        this.select(if (from.thing is Thing.Source(s)) s else null);
+                    } else if (from.thing is Thing.Source(s)) {
+                        this.cancel(s); // only the program that a person types in says what is copied
+                    }
+                }
+                return number == 1;
+            }
+            Thing.Offer(s) => { return this.taken(c, id, s, number, mut a); }
+            Thing.Viewporter => {
+                if (number == 0) {
+                    this.forget(c, id);
+                    return true;
+                }
+                let made = this.fresh(c, a.uint()) ?? { return true; };
+                let s = this.surfaceAt(c, a.uint()) ?? { return false; };
+                this.put(c, made, Thing.Viewport(s), v);
+                return number == 1;
+            }
+            Thing.Viewport(s) => {
+                if (number == 1) {
+                    let part = Rect.of(a.int(), a.int(), a.int(), a.int()); // in 256ths
+                    let all = part == Rect.of(-256, -256, -256, -256);
+                    if (!all && (part.x < 0 || part.y < 0 || part.w <= 0 || part.h <= 0)) {
+                        this.refuse(c, id, 0, "a part that is not one");
+                        return true;
+                    }
+                    if (this.surfaces.getMut(s) is Some(one)) {
+                        // Whole dots of the buffer, those that the part touches.
+                        let x = part.x / 256;
+                        let y = part.y / 256;
+                        one.nextCrop = if (all) Rect.none() else Rect.of(
+                            x, y, part.right().saturatingAdd(255) / 256 - x, part.bottom().saturatingAdd(255) / 256 - y,
+                        );
+                    }
+                    return true;
+                }
+                if (number == 2 || number == 0) {
+                    var size: Size? = null;
+                    if (number == 2) {
+                        let w = a.int();
+                        let h = a.int();
+                        if (w > 0 && h > 0 && w <= SIDE_MOST && h <= SIDE_MOST) {
+                            size = Size { w: w, h: h };
+                        }
+                    } else {
+                        this.forget(c, id);
+                    }
+                    if (this.surfaces.getMut(s) is Some(one)) {
+                        one.nextSize = size;
+                        if (number == 0) {
+                            one.nextCrop = Rect.none();
+                        }
+                    }
+                }
+                return number <= 2;
+            }
+            Thing.CursorShapes => {
+                if (number == 0) {
+                    this.forget(c, id);
+                    return true;
+                }
+                let made = this.fresh(c, a.uint()) ?? { return true; };
+                let _ = a.uint();
+                this.put(c, made, Thing.CursorShape, v);
+                return number <= 2;
+            }
+            Thing.CursorShape => {
+                if (number == 0) {
+                    this.forget(c, id);
+                    return true;
+                }
+                let _ = a.uint();
+                let shape = a.uint();
+                if (shape == 0 || shape > SHAPE_LAST) {
+                    this.refuse(c, id, 1, "a shape that is not one");
+                    return true;
+                }
+                this.shapeCursor(c, shape);
+                return number == 1;
+            }
+        }
+    }
+
+    /// The registry's one request: an object for something offered.
+    fn bind(borrow mut this, c: Handle<Client>, a: borrow mut Arguments) -> bool {
+        let name = a.uint();
+        let _ = a.text();
+        let version = a.uint();
+        let id = this.fresh(c, a.uint()) ?? { return true; };
+        if (name == 0 || name as usize > OFFERED.length || version == 0 || version > VERSIONS[name as usize - 1]) {
+            return false;
+        }
+        let thing = match (name) {
+            1 => Thing.Compositor,
+            2 => Thing.Subcompositor,
+            3 => Thing.Shm,
+            4 => Thing.Output,
+            5 => Thing.Seat,
+            6 => Thing.WmBase,
+            7 => Thing.Decorations,
+            8 => Thing.DataManager,
+            9 => Thing.Viewporter,
+            _ => Thing.CursorShapes,
+        };
+        this.put(c, id, thing, version);
+        if (name == 3) {
+            for (form in [ARGB, XRGB]) {
+                let l = this.link(c) ?? { return true; };
+                l.begin(id, 0);
+                l.uint(form);
+                l.end();
+            }
+        } else if (name == 4) {
+            this.sayOutput(c, id, version);
+        } else if (name == 5) {
+            let l = this.link(c) ?? { return true; };
+            l.begin(id, 0);
+            l.uint(3); // a pointer and a keyboard
+            l.end();
+            if (version >= 2) {
+                l.begin(id, 1);
+                l.text("seat0");
+                l.end();
+            }
+        }
+        return true;
+    }
+
+    fn surfaceAt(borrow this, c: Handle<Client>, id: u32) -> Handle<Surface>? =>
+        if (this.objectOf(c, id).thing is Thing.Surface(s)) s else null;
+
+    fn positionerAt(borrow this, c: Handle<Client>, id: u32) -> Handle<Positioner>? =>
+        if (this.objectOf(c, id).thing is Thing.Positioner(p)) p else null;
+
+    fn link(borrow mut this, c: Handle<Client>) -> borrow mut(this) Link? {
+        let client = this.clients.getMut(c) ?? { return null; };
+        return Some(borrow mut client.link);
+    }
+
+    /// Calls a callback, which is gone with it.
+    fn call(borrow mut this, c: Handle<Client>, callback: u32) {
+        let now = this.now();
+        let l = this.link(c) ?? { return; };
+        l.begin(callback, 0);
+        l.uint(now);
+        l.end();
+        this.forget(c, callback);
+    }
+
+    fn sayOutput(borrow mut this, c: Handle<Client>, id: u32, version: u32) {
+        let w = this.width;
+        let h = this.height;
+        let l = this.link(c) ?? { return; };
+        l.begin(id, 0);
+        for (v in [0i32, 0, w * 254 / 960, h * 254 / 960, 0]) { // 96 dots to an inch
+            l.int(v);
+        }
+        l.text("CosmoOS");
+        l.text("screen");
+        l.int(0);
+        l.end();
+        l.begin(id, 1);
+        l.uint(3); // the mode it has, and the best
+        l.int(w);
+        l.int(h);
+        l.int(60000);
+        l.end();
+        if (version >= 2) {
+            l.begin(id, 3);
+            l.int(1);
+            l.end();
+        }
+        if (version >= 4) {
+            l.begin(id, 4);
+            l.text("SCREEN-1");
+            l.end();
+        }
+        if (version >= 2) {
+            l.begin(id, 2);
+            l.end();
+        }
+    }
+
+    fn pool(borrow mut this, c: Handle<Client>, id: u32, p: Handle<Shared>, number: u16, a: borrow mut Arguments) -> bool {
+        if (number == 1) {
+            this.leavePool(p);
+            this.forget(c, id);
+            return true;
+        }
+        if (number == 2) {
+            let size = a.int();
+            if (this.pools.getMut(p) is Some(one)) {
+                if (size > 0 && truncate<usize>(size) >= one.size) { // it only grows
+                    one.size = truncate<usize>(size);
+                }
+            }
+            return true;
+        }
+        let made = this.fresh(c, a.uint()) ?? { return true; };
+        let offset = a.int();
+        let w = a.int();
+        let h = a.int();
+        let stride = a.int();
+        let form = a.uint();
+        let one = this.pools.getMut(p) ?? { return true; };
+        if (number != 0 || offset < 0 || w <= 0 || h <= 0 || w > SIDE_MOST || h > SIDE_MOST || stride < w * 4 || stride > SIDE_MOST * 16) {
+            return false;
+        }
+        if (offset as i64 + stride as i64 * h as i64 > truncate<i64>(one.size) || form > XRGB) {
+            this.refuse(c, id, if (form > XRGB) 0 else 1, "a buffer that is not in its pool, or of a format not offered");
+            return true;
+        }
+        one.users += 1;
+        let b = this.buffers.insert(Buffer {
+            client: c, id: made, pool: p, offset: truncate<usize>(offset), w: w, h: h, stride: truncate<usize>(stride), opaque: form == XRGB,
+        });
+        this.put(c, made, Thing.Buffer(b), 1);
+        return true;
+    }
+
+    fn leavePool(borrow mut this, p: Handle<Shared>) {
+        var last = false;
+        if (this.pools.getMut(p) is Some(one)) {
+            one.users -= 1;
+            last = one.users == 0;
+        }
+        if (last && this.pools.remove(p) is Some(one)) {
+            if (this.clients.getMut(one.client) is Some(client)) {
+                client.files -= 1;
+            }
+        }
+    }
+
+    fn dropBuffer(borrow mut this, b: Handle<Buffer>) {
+        let one = this.buffers.remove(b) ?? { return; };
+        this.leavePool(one.pool);
+    }
+
+    fn surface(borrow mut this, c: Handle<Client>, id: u32, s: Handle<Surface>, number: u16, a: borrow mut Arguments) -> bool {
+        if (number == 0) {
+            this.dropSurface(s);
+            this.forget(c, id);
+            return true;
+        }
+        if (number == 6) {
+            this.commit(s);
+            return true;
+        }
+        match (number) {
+            1 => {
+                let b = this.objectOf(c, a.uint());
+                let _ = a.int();
+                let _ = a.int();
+                let one = this.surfaces.getMut(s) ?? { return true; };
+                one.attached = if (b.thing is Thing.Buffer(h)) Attached.One(h) else Attached.Nothing;
+            }
+            2 | 9 => {
+                let r = Rect.of(a.int(), a.int(), a.int(), a.int());
+                let one = this.surfaces.getMut(s) ?? { return true; };
+                if (number == 2 && (one.nextScale != 1 || !one.nextSize.isNull())) {
+                    one.changedAll = true; // in the desktop's units, which are not the buffer's
+                }
+                one.changed = one.changed.around(Rect.of(r.x.max(0), r.y.max(0), r.w.min(SIDE_MOST), r.h.min(SIDE_MOST)));
+            }
+            3 => {
+                let callback = this.fresh(c, a.uint()) ?? { return true; };
+                this.put(c, callback, Thing.Callback, 1);
+                let one = this.surfaces.getMut(s) ?? { return true; };
+                one.asked.push(callback);
+            }
+            4 => { let _ = a.uint(); } // what is opaque: only a hint
+            5 => {
+                let r = this.objectOf(c, a.uint());
+                var parts: Vector<Rect>? = null;
+                if (r.thing is Thing.Region(h)) {
+                    if (this.regions.get(h) is Some(region)) {
+                        parts = Some(region.parts.clone());
+                    }
+                }
+                let one = this.surfaces.getMut(s) ?? { return true; };
+                one.nextInput = parts;
+            }
+            7 => { return a.int() == 0; } // a turned buffer
+            8 => {
+                let scale = a.int();
+                let one = this.surfaces.getMut(s) ?? { return true; };
+                if (scale < 1 || scale > 8) {
+                    return false;
+                }
+                one.nextScale = scale;
+            }
+            10 => {
+                let _ = a.int();
+                let _ = a.int();
+            }
+            _ => { return false; }
+        }
+        return true;
+    }
+
+    fn adopt(borrow mut this, c: Handle<Client>, made: u32, child: Handle<Surface>, parent: Handle<Surface>) -> bool {
+        // No surface is below itself: the parent's parents are not the child.
+        var up = parent;
+        loop {
+            if (up == child) {
+                return false;
+            }
+            let one = this.surfaces.get(up) ?? { return true; };
+            up = one.role.parent() ?? { break; };
+        }
+        let one = this.surfaces.getMut(child) ?? { return true; };
+        if (!(one.role is Role.None)) {
+            this.refuse(c, made, 0, "the surface has another role");
+            return true;
+        }
+        one.role = Role.Child(parent);
+        if (this.surfaces.getMut(parent) is Some(p)) {
+            p.children.push(child);
+        }
+        this.put(c, made, Thing.Subsurface(child), 1);
+        return true;
+    }
+
+    fn subsurface(
+        borrow mut this, c: Handle<Client>, id: u32, s: Handle<Surface>, number: u16, a: borrow mut Arguments,
+    ) -> bool {
+        if (number == 0) {
+            this.orphan(s);
+            this.forget(c, id);
+            return true;
+        }
+        if (number == 1) {
+            let x = a.int();
+            let y = a.int();
+            this.stain(s);
+            if (this.surfaces.getMut(s) is Some(one)) {
+                one.x = x.max(-SIDE_MOST).min(SIDE_MOST);
+                one.y = y.max(-SIDE_MOST).min(SIDE_MOST);
+            }
+            this.stain(s);
+            return true;
+        }
+        if (number == 2 || number == 3) {
+            let beside = this.surfaceAt(c, a.uint()) ?? { return false; };
+            this.restack(s, beside, number == 2);
+        }
+        return number <= 5; // 4 and 5: whether it waits for its parent's commit, which it does not here
+    }
+
+    fn positioner(
+        borrow mut this, c: Handle<Client>, id: u32, p: Handle<Positioner>, number: u16, a: borrow mut Arguments,
+    ) -> bool {
+        if (number == 0) {
+            let _ = this.positioners.remove(p);
+            this.forget(c, id);
+            return true;
+        }
+        let one = this.positioners.getMut(p) ?? { return true; };
+        match (number) {
+            1 => { one.size = Size { w: a.int().min(SIDE_MOST), h: a.int().min(SIDE_MOST) }; }
+            2 => { one.anchor = near(Rect.of(a.int(), a.int(), a.int(), a.int())); }
+            3 => { one.edge = a.uint(); }
+            4 => { one.gravity = a.uint(); }
+            5 => { one.adjust = a.uint(); }
+            6 => { one.offset = Size { w: a.int().max(-SIDE_MOST).min(SIDE_MOST), h: a.int().max(-SIDE_MOST).min(SIDE_MOST) }; }
+            7 => {}
+            8 => { let _ = a.int(); let _ = a.int(); }
+            9 => { let _ = a.uint(); }
+            _ => { return false; }
+        }
+        return one.size.w >= 0 && one.size.h >= 0;
+    }
+
+    fn xdgSurface(
+        borrow mut this, c: Handle<Client>, id: u32, s: Handle<Surface>, number: u16, version: u32, a: borrow mut Arguments,
+    ) -> bool {
+        match (number) {
+            0 => {
+                if (this.surfaces.getMut(s) is Some(one)) {
+                    one.xdg = 0;
+                    if (one.role is Role.Shell) {
+                        one.role = Role.None;
+                    }
+                }
+                this.forget(c, id);
+            }
+            1 => {
+                let made = this.fresh(c, a.uint()) ?? { return true; };
+                let one = this.surfaces.get(s) ?? { return true; };
+                if (!(one.role is Role.Shell)) {
+                    this.refuse(c, id, 2, "the surface has a role already");
+                    return true;
+                }
+                let client = this.clients.getMut(c) ?? { return true; };
+                let had = client.windows;
+                client.windows += 1;
+                if (!this.count(c, had, WINDOWS_MOST)) {
+                    return true;
+                }
+                let w = this.newWindow(c, made, s);
+                this.put(c, made, Thing.Toplevel(w), version);
+            }
+            2 => {
+                let made = this.fresh(c, a.uint()) ?? { return true; };
+                let parent = this.objectOf(c, a.uint());
+                let place = this.positionerAt(c, a.uint());
+                if (place != null && parent.thing is Thing.XdgSurface(up)) {
+                    let one = this.surfaces.get(s) ?? { return true; };
+                    if (!(this.surfaces.get(up) is Some(over) && (over.role is Role.Window(_) || over.role is Role.Popup(_)))) {
+                        this.refuse(c, id, 3, "a popup of what is no window");
+                        return true;
+                    }
+                    if (one.role is Role.Shell) {
+                        let p = this.newPopup(c, made, s, up, place!);
+                        this.put(c, made, Thing.Popup(p), version);
+                        return true;
+                    }
+                }
+                return false; // a popup without a parent is of other shells than this
+            }
+            3 => {
+                let r = near(Rect.of(a.int(), a.int(), a.int(), a.int()));
+                if (this.surfaces.getMut(s) is Some(one)) {
+                    one.nextGeometry = r;
+                }
+            }
+            4 => {
+                let _ = a.uint();
+                if (this.surfaces.getMut(s) is Some(one)) {
+                    one.acked = true;
+                }
+            }
+            _ => { return false; }
+        }
+        return true;
+    }
+
+    fn toplevel(borrow mut this, c: Handle<Client>, id: u32, w: Handle<Window>, number: u16, a: borrow mut Arguments) -> bool {
+        match (number) {
+            0 => {
+                this.dropWindow(w);
+                this.forget(c, id);
+            }
+            1 => {
+                let up = this.objectOf(c, a.uint());
+                if (this.windows.getMut(w) is Some(one)) {
+                    one.parent = if (up.thing is Thing.Toplevel(p)) p else null;
+                }
+            }
+            2 | 3 => {
+                let said = String.from(a.text());
+                if (this.windows.getMut(w) is Some(one)) {
+                    if (number == 2) {
+                        one.title = said;
+                    } else {
+                        one.app = said;
+                    }
+                }
+                this.retitled(w);
+            }
+            4 => {
+                for (_ in 0..4) {
+                    let _ = a.uint();
+                }
+            }
+            5 => {
+                let _ = a.uint();
+                let _ = a.uint();
+                if (this.holds(c)) {
+                    this.beginMove(w);
+                }
+            }
+            6 => {
+                let _ = a.uint();
+                let _ = a.uint();
+                let edges = a.uint();
+                if (this.holds(c)) {
+                    this.beginResize(
+                        w, Pull { left: (edges & 4) != 0, top: (edges & 1) != 0, right: (edges & 8) != 0, bottom: (edges & 2) != 0 },
+                    );
+                }
+            }
+            7 | 8 => {
+                let size = Size { w: a.int().max(0), h: a.int().max(0) };
+                if (this.windows.getMut(w) is Some(one)) {
+                    if (number == 7) {
+                        one.most = size;
+                    } else {
+                        one.least = size;
+                    }
+                }
+            }
+            9 => { this.maximize(w, true); }
+            10 => { this.maximize(w, false); }
+            11 => {
+                let _ = a.uint();
+                this.fill(w, true);
+            }
+            12 => { this.fill(w, false); }
+            13 => { this.minimize(w); }
+            _ => { return false; }
+        }
+        return true;
+    }
+
+    /// Tells a client that the desktop draws the window's title bar.
+    fn decorate(borrow mut this, c: Handle<Client>, id: u32, w: Handle<Window>) {
+        if (this.link(c) is Some(l)) {
+            l.begin(id, 0);
+            l.uint(2);
+            l.end();
+        }
+        this.configure(w);
+    }
+
+    // ---- What is copied, for whoever pastes ----
+
+    fn source(borrow mut this, c: Handle<Client>, id: u32, s: Handle<Source>, number: u16, a: borrow mut Arguments) -> bool {
+        match (number) {
+            0 => {
+                let kind = String.from(a.text());
+                if (this.sources.getMut(s) is Some(one)) {
+                    if (one.kinds.length < KINDS_MOST && kind.length <= KIND_LENGTH) {
+                        one.kinds.push(kind);
+                    }
+                }
+            }
+            1 => {
+                if (this.copied == s) {
+                    this.copied = null;
+                    this.offerAll();
+                }
+                let _ = this.sources.remove(s);
+                if (this.clients.getMut(c) is Some(client)) {
+                    client.sources -= 1;
+                }
+                this.forget(c, id);
+            }
+            2 => { let _ = a.uint(); }
+            _ => { return false; }
+        }
+        return true;
+    }
+
+    fn cancel(borrow mut this, s: Handle<Source>) {
+        let one = this.sources.get(s) ?? { return; };
+        let id = one.id;
+        let c = one.client;
+        if (this.link(c) is Some(l)) {
+            l.begin(id, 2);
+            l.end();
+        }
+    }
+
+    fn select(borrow mut this, s: Handle<Source>?) {
+        if (this.copied is Some(old) && s != old) {
+            this.cancel(old);
+        }
+        this.copied = s;
+        this.offerAll();
+    }
+
+    /// Offers what is copied to every data device of the client that has the keys.
+    fn offerAll(borrow mut this) {
+        let c = this.keysClient() ?? { return; };
+        var device: u32 = 0;
+        loop {
+            device = this.numberOf(c, device, (t) => t is Thing.DataDevice);
+            if (device == 0) {
+                return;
+            }
+            this.offer(c, device);
+        }
+    }
+
+    fn offer(borrow mut this, c: Handle<Client>, device: u32) {
+        var id: u32 = 0;
+        var kinds = Vector<String>.create();
+        if (this.copied is Some(s)) {
+            if (this.sources.get(s) is Some(one)) {
+                for (k in one.kinds) {
+                    kinds.push(String.from(k.view()));
+                }
+            }
+            let client = this.clients.getMut(c) ?? { return; };
+            var at: usize = 0;
+            while (at < client.made.length && !(client.made[at].thing is Thing.None)) {
+                at += 1;
+            }
+            let one = Object { thing: Thing.Offer(s), version: 3 };
+            if (at == client.made.length) {
+                if (at >= OBJECTS_MOST) {
+                    return;
+                }
+                client.made.push(one);
+            } else {
+                client.made[at] = one;
+            }
+            id = MADE + truncate<u32>(at);
+        }
+        let l = this.link(c) ?? { return; };
+        if (id != 0) {
+            l.begin(device, 0);
+            l.uint(id);
+            l.end();
+            for (k in kinds) {
+                l.begin(id, 0);
+                l.text(k.view());
+                l.end();
+            }
+        }
+        l.begin(device, 5);
+        l.uint(id);
+        l.end();
+    }
+
+    /// A request on an offer: above all, that what is copied be written into a file.
+    fn taken(borrow mut this, c: Handle<Client>, id: u32, s: Handle<Source>, number: u16, a: borrow mut Arguments) -> bool {
+        match (number) {
+            0 => { let _ = a.uint(); let _ = a.text(); }
+            1 => {
+                let kind = String.from(a.text());
+                let file = (this.link(c) ?? { return true; }).takeFile() ?? { return false; };
+                let one = this.sources.get(s) ?? { return true; }; // gone: the file closes, which says so
+                let from = one.id;
+                let owner = one.client;
+                // With many files waiting for it already the owner does not read: this one closes, and nothing is pasted.
+                if (this.link(owner) is Some(l) && l.filesWaiting() < 64) {
+                    l.begin(from, 1);
+                    l.text(kind.view());
+                    l.sendFile(file);
+                    l.end();
+                }
+            }
+            2 => { this.forget(c, id); }
+            3 => {}
+            4 => { let _ = a.uint(); let _ = a.uint(); }
+            _ => { return false; }
+        }
+        return true;
+    }
+}
+
+/// A client's rectangle as a region keeps it. Programs give the whole plane as one, so its edges are moved in, each by
+/// itself, to where no sum of two is too large.
+fn bounded(r: Rect) -> Rect {
+    let x = r.x.max(-PLANE).min(PLANE);
+    let y = r.y.max(-PLANE).min(PLANE);
+    return Rect.of(x, y, r.right().max(-PLANE).min(PLANE) - x, r.bottom().max(-PLANE).min(PLANE) - y);
+}
+
+/// A rectangle that a client gave, no farther away than anything on a screen is.
+fn near(r: Rect) -> Rect => Rect.of(
+    r.x.max(-SIDE_MOST).min(SIDE_MOST), r.y.max(-SIDE_MOST).min(SIDE_MOST), r.w.max(0).min(SIDE_MOST), r.h.max(0).min(SIDE_MOST),
+);
+
+/// Takes `hole` out of a list of rectangles.
+fn cut(parts: borrow mut Vector<Rect>, hole: Rect) {
+    var left = Vector<Rect>.create();
+    for (p in parts.view()) {
+        let both = p.with(hole);
+        if (both.isEmpty()) {
+            left.push(p);
+            continue;
+        }
+        for (r in [
+            Rect.of(p.x, p.y, p.w, both.y - p.y), Rect.of(p.x, both.bottom(), p.w, p.bottom() - both.bottom()),
+            Rect.of(p.x, both.y, both.x - p.x, both.h), Rect.of(both.right(), both.y, p.right() - both.right(), both.h),
+        ]) {
+            if (!r.isEmpty()) {
+                left.push(r);
+            }
+        }
+    }
+    *parts = left;
+}

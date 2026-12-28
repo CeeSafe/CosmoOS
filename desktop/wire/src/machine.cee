@@ -1,0 +1,57 @@
+// machine.cee - The machine's networks, for Settings.
+
+extern "C" {
+    fn getifaddrs(list: *mut *mut void) -> i32;
+    fn freeifaddrs(list: *mut void);
+    fn inet_ntop(family: i32, address: *void, text: *mut CChar, size: u32) -> *CChar;
+}
+
+/// An address of the machine.
+public struct Address {
+    public network: String; // the interface's name
+    public text: String;
+    public six: bool;       // IPv6
+}
+
+/// Every address that a network of the machine has, but the machine's own to itself.
+///
+/// Safety: the C library's list of struct ifaddrs, as it is with pointers of eight bytes: the next one at 0, the name at
+/// 8, the flags at 16 and the address at 24, whose family is its first two bytes and whose bytes begin at 4 (IPv4) or 8.
+/// It is read before it is freed.
+public fn addresses() -> Vector<Address> {
+    var found = Vector<Address>.create();
+    var list = [0 as *mut void; 1];
+    unsafe {
+        if (getifaddrs(borrow mut list[0] as *mut *mut void) != 0) {
+            return found;
+        }
+        var one = list[0] as usize;
+        while (one != 0) {
+            let name = CStr.fromPtr((*Ptr.toBorrow((one + 8) as *usize)) as *CChar);
+            let flags = *Ptr.toBorrow((one + 16) as *u32);
+            let at = *Ptr.toBorrow((one + 24) as *usize);
+            one = *Ptr.toBorrow(one as *usize);
+            if (at == 0 || (flags & 8) != 0) {
+                continue; // none, or the loopback
+            }
+            let family = *Ptr.toBorrow(at as *u16) as i32;
+            if (family != 2 && family != 10) {
+                continue;
+            }
+            var text = [0u8; 64];
+            if (inet_ntop(family, (at + (if (family == 2) 4usize else 8)) as *void, text[..].ptr as *mut CChar, 64).isNull()) {
+                continue;
+            }
+            var end: usize = 0;
+            while (end < 63 && text[end] != 0) {
+                end += 1;
+            }
+            found.push(Address {
+                network: String.from(if (name is Some(n)) n.view() else "?"),
+                text: String.from(StringView.fromUtf8(text[0..end]) ?? ""), six: family == 10,
+            });
+        }
+        freeifaddrs(list[0]);
+    }
+    return found;
+}

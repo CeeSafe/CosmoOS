@@ -545,6 +545,10 @@ no process every user address faults and is `-EFAULT`.
   copied (0 on success). x86-64: `rep movsb`, one entry; AArch64: an
   aligned 8-byte loop and a byte loop, four entries. Call inside the
   access window.
+- `size_t arch_swap_user_raw(void *word, uint32_t was, uint32_t next, uint32_t *seen)`:
+  a compare and exchange of one aligned word of the user's, in one step
+  for every CPU, with the same fixups; not 0 when the word could not be
+  reached. `swap_user_word` is its only caller.
 - `bool arch_trap_fixup(struct arch_trap_frame *)`: if the frame's PC
   has an exception-table entry, move the PC to the fixup and return
   true.

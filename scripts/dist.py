@@ -4,8 +4,9 @@ rule, point 7).
 
 The tree holds the kernel's .cee sources and not the C made from them: the build runs the pinned ceesafec
 (build/cee.mk). A self-hosted CosmoOS has no ceesafec, so it builds from this tarball, which carries the generated C
-beside each source, as the pinned ceesafec makes it now (scripts/cee-gen.py), and two files the tree does not:
+beside each source, as the pinned ceesafec makes it now (scripts/cee-gen.py), and what the tree does not:
 
+  desktop/c    the C of the desktop's programs (ports/desktop/desktop.mk), each made of whole packages;
   .cee-dist   tells the build its generated C is in the tree (build/cee.mk: no ceesafec is run);
   .build-id    the commit's `git describe --always --dirty`, which the build would otherwise ask git for.
 
@@ -51,6 +52,8 @@ def stage(into: Path, bid: str):
         shutil.copy2(ROOT / rel, target)
     subprocess.run([sys.executable, str(ROOT / "scripts" / "cee-gen.py"), "--out", str(into), "--no-negative"],
                    cwd=ROOT, check=True)
+    subprocess.run(["make", "--no-print-directory", "-C", str(ROOT), "desktop-c", f"DESKTOP_C={into / 'desktop' / 'c'}"],
+                   check=True, stdout=sys.stderr)
     (into / ".cee-dist").write_text("The generated C of every .cee source is beside it: this tree builds with no "
                                      "ceesafec (scripts/dist.py).\n")
     (into / ".build-id").write_text(bid + "\n")

@@ -346,7 +346,9 @@ write uses. What it does is what callers use it for: the file is at least
 that long afterwards (`vfs_grow`, never shorter), and a disk without the
 room says `-ENOSPC` now. `FALLOC_FL_PUNCH_HOLE` and
 `FALLOC_FL_ZERO_RANGE` write zeros: the bytes read as Linux's would, and the
-space is not given back (LX-35). Collapsing and inserting ranges are
+space is not given back (LX-35). In a file that is only in memory (a memfd,
+one on a tmpfs) the whole pages of the range are given back (`vfs_punch`),
+which a terminal does with the lines that scrolled away. Collapsing and inserting ranges are
 `-EOPNOTSUPP`, which programs take for a filesystem without them.
 
 `fadvise64`, `readahead` and `sync_file_range` check what they are given and

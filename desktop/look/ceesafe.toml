@@ -1,0 +1,9 @@
+[package]
+name = "cosmo_look"
+version = "0.1.0"
+kind = "library"
+ceesafec = ">=0.95.132"
+out-of-memory = "panic"
+
+[dependencies]
+ceeui = { path = "../../out/desktop/ceeui" }

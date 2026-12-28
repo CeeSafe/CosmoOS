@@ -1,0 +1,535 @@
+// main.cee - cosmo-terminal: a shell in a window.
+//
+//     cosmo-terminal                  a window with the user's shell
+//     cosmo-terminal --run WORD…      a window with this program, which it closes with
+//     cosmo-terminal --on TTY [LINE]  (itself, once more) becomes the shell on that terminal, for one line if given
+//     cosmo-terminal --cells C R      reads what a program writes from its input, and prints the cells: for tests
+
+import cosmo_keys;
+import cosmo_look;
+import cosmo_window;
+import cosmo_wire;
+
+/// What waits for the program, in bytes, before the terminal answers it no more, and before it takes no more keys. A
+/// program that does not read would else have the answers to all that it asks kept for it, without end.
+const ANSWERS_WAIT: usize = 4096;
+const TYPED_MOST: usize = 8 * 1024 * 1024;
+
+fn main() -> i32 {
+    let what = Process.argument(1) ?? "";
+    if (what == "--on") {
+        return become(Process.argument(2) ?? "", Process.argument(3) ?? "");
+    }
+    if (what == "--cells") {
+        return cells(Process.argument(2) ?? "", Process.argument(3) ?? "");
+    }
+    var line = String.from("");
+    if (what == "--run") {
+        line.append("exec");
+        for (i in 2..Process.argumentCount()) {
+            quoted(Process.argument(i) ?? "", mut line);
+        }
+    }
+    quietPipes();
+    return run(line.view());
+}
+
+/// A word as the shell reads it back, whatever is in it, after a space.
+fn quoted(word: StringView, line: borrow mut String) {
+    line.append(" '");
+    for (part in word.split("'")) {
+        line.append(part);
+        line.append("'\\''");
+    }
+    line.truncate(line.length - 4);
+    line.append("'");
+}
+
+fn become(tty: StringView, words: StringView) -> i32 {
+    let shell = if (words.length > 0) "/bin/sh" else Environment.variable("SHELL") ?? "/bin/sh";
+    var line = String.from(words);
+    line.append("\0");
+    var path = String.from(tty);
+    path.append("\0");
+    var program = String.from(shell);
+    program.append("\0");
+    // A shell whose name begins with a minus is a login shell: it reads the user's profile.
+    var name = String.from(if (words.length > 0) "" else "-");
+    let slash = shell.lastIndexOf("/");
+    name.append(if (slash is Some(at)) shell[at + 1..] else shell);
+    name.append("\0");
+    let a = CStr.fromBytesWithNul(path.bytes()) ?? { return 127; };
+    let b = CStr.fromBytesWithNul(program.bytes()) ?? { return 127; };
+    let c = CStr.fromBytesWithNul(name.bytes()) ?? { return 127; };
+    let d = CStr.fromBytesWithNul(line.bytes()) ?? { return 127; };
+    let _ = Environment.setVariable("TERM", "xterm-256color");
+    let _ = Environment.setVariable("COLORTERM", "truecolor");
+    becomeShell(a, b, c, if (words.length > 0) Some(d) else null);
+    return 127;
+}
+
+fn run(line: StringView) -> i32 {
+    var window = Window.open("Terminal", "terminal", 9 * 84 + 16, 20 * 24 + 16) ?? {
+        Console.writeErrorLine("cosmo-terminal: there is no desktop to have a window on");
+        return 1;
+    };
+    window.ownKeys();
+    window.setLeast(9 * 20 + 16, 20 * 4 + 16);
+    let pty = Pty.open() ?? {
+        Console.writeErrorLine("cosmo-terminal: the system has no terminal to give");
+        return 1;
+    };
+    var memory = Memory.create(64, 64, 16, 4096, 1400000);
+    let room = FixedBufferAllocator.over(mut memory.small.viewMut());
+    var board = Board.over(room, mut memory.large) ?? { return 1; };
+    if (!board.loadFonts(fontDirectory())) {
+        Console.writeErrorLine("cosmo-terminal: its fonts are missing");
+        return 1;
+    }
+    var grid = Grid.over(board);
+    var columns = columnsOf(window.width);
+    var rows = rowsOf(window.height);
+    var term = Term.create(columns, rows);
+    grid.resize(window.width, window.height, columns, rows);
+    pty.setSize(columns, rows, window.width, window.height);
+
+    var tty = String.create();
+    let number = pty.number;
+    let _ = tty.format($"/dev/pts/{number}");
+    var arguments = Vector<StringView>.create();
+    arguments.push("--on");
+    arguments.push(tty.view());
+    if (line.length > 0) {
+        arguments.push(line);
+    }
+    let Ok(started) = Process.spawn("/proc/self/exe", borrow arguments, borrow ChildOptions.inherit()) else {
+        Console.writeErrorLine("cosmo-terminal: the shell cannot be started");
+        return 1;
+    };
+    var shell = started;
+
+    var feed = Feed.create();
+    var ready = Vector<bool>.create();
+    var parts = Vector<Part>.create();
+    var typed = Vector<u8>.create(); // for the program, as far as the terminal has not taken it
+    var back: usize = 0;             // how far above the end the window looks
+    let nowhere = Place { line: -1, column: 0 };
+    var chosenFrom = nowhere;
+    var chosenTo = nowhere;
+    var choosing = false;
+    var whole = true;
+    var fresh = true;
+    var title = String.from("Terminal");
+    var ended = false; // no program has the terminal
+    var pressed: u32 = 0; // the button that is held, plus one, as the program was told, and the cell of the last move
+    var toldAt = nowhere;
+    var wasAwake = true;
+    while (!window.closing) {
+        // A terminal that no program has is always "ready", with nothing to read. One may take it again: it is looked at now
+        // and then.
+        let most: u32 = if (fresh && window.ready()) 0 else if (typed.length > 0) 20 else if (ended) 200 else 1000;
+        window.wait(mut feed, [if (ended) -1 else pty.file.fd][..], mut ready, most);
+        // The window goes with the shell, also when a program that the shell left behind still has the terminal. What the
+        // shell wrote last is shown by nobody, so it is not read.
+        if (shell.poll() is Ok(state) && state != null) {
+            break;
+        }
+
+        // What the program wrote, as much as came, but not without end: a program that never stops must not keep the
+        // window from being drawn.
+        if (ready[0] || ended) {
+            var came = [0u8; 16384];
+            for (round in 0..16) {
+                let n = readBytes(pty.file.fd, mut came[..]);
+                if (n == 0) {
+                    ended = round == 0;
+                    break;
+                }
+                let kept = term.keptCount();
+                term.write(came[0..n]);
+                if (back > 0) {
+                    back = (back + term.keptCount() - kept.min(term.keptCount())).min(term.keptCount()); // what is looked at stays
+                }
+                fresh = true;
+            }
+            if (term.answer.length > 0) {
+                if (typed.length < ANSWERS_WAIT) {
+                    typed.extend(term.answer.view());
+                }
+                term.answer.clear();
+            }
+            if (term.titled && term.title.view() != title.view()) {
+                title = term.title.clone();
+                window.setTitle(if (title.length == 0) "Terminal" else title.view());
+            }
+        }
+
+        // The keys.
+        while (window.stroke() is Some(k)) {
+            fresh = true;
+            let shift = (k.held & SHIFT) != 0;
+            let own = (k.held & SUPER) != 0 || ((k.held & CONTROL) != 0 && shift);
+            if (own && k.plain == 'c') {
+                let text = textBetween(borrow term, chosenFrom, chosenTo);
+                if (text.length > 0) {
+                    window.copy(text.bytes());
+                }
+                continue;
+            }
+            if (own && k.plain == 'v') {
+                if (typed.length < TYPED_MOST) {
+                    paste(window.pasted().view(), term.bracketed, mut typed);
+                }
+                back = 0;
+                continue;
+            }
+            if (shift && (k.number == 104 || k.number == 109) && !term.onSecond()) {
+                back = if (k.number == 104) (back + rows / 2).min(term.keptCount()) else back.saturatingSub(rows / 2);
+                continue;
+            }
+            if ((k.held & SUPER) != 0 || typed.length >= TYPED_MOST) {
+                continue;
+            }
+            let before = typed.length;
+            bytesOf(k, term.arrowsApplication, mut typed);
+            if (before >= ANSWERS_WAIT && typed.length == before + 1 && (typed[before] == 3 || typed[before] == 0x1c)) {
+                // What ends a program does not wait behind what it has not read.
+                typed.truncate(before);
+                typed.insert(0, if (k.plain == 'c') 3 else 0x1c);
+                back = 0;
+            } else if (typed.length > before) {
+                back = 0;
+                chosenFrom = nowhere;
+                chosenTo = nowhere;
+            }
+        }
+
+        // The pointer: the program's when it asks for it and Shift is not held, else it chooses text.
+        let row = cellAt(feed.pointerY(), CELL_H, rows);
+        let notches = feed.wheelY() / 45.0;
+        while (window.turn() is Some(t)) {
+            if (term.mouse == 0 || typed.length >= ANSWERS_WAIT || ((t.held & SHIFT) != 0 && pressed == 0)) {
+                pressed = 0;
+                continue;
+            }
+            let x = cellAt(t.x, CELL_W, columns);
+            let y = cellAt(t.y, CELL_H, rows);
+            let held = (if ((t.held & SHIFT) != 0) 4u32 else 0) + (if ((t.held & ALT) != 0) 8u32 else 0) +
+                (if ((t.held & CONTROL) != 0) 16u32 else 0);
+            match (t.what) {
+                Turned.Button(which, down) => {
+                    pressed = if (down) which + 1 else 0;
+                    mouse(which + held, down, x, y, term.mouseWide, mut typed);
+                }
+                Turned.Wheel(down) => { mouse((if (down) 65u32 else 64) + held, true, x, y, term.mouseWide, mut typed); }
+                Turned.Moves => {
+                    // Each cell once, with a button held or, for those that ask for all, without.
+                    let here = Place { line: truncate<i64>(y), column: x };
+                    if (here != toldAt && (term.mouse == 1003 || (term.mouse == 1002 && pressed != 0))) {
+                        mouse(32 + (if (pressed != 0) pressed - 1 else 3) + held, true, x, y, term.mouseWide, mut typed);
+                    }
+                    toldAt = here;
+                }
+            }
+        }
+        if (term.mouse == 0 || (window.modifiers() & SHIFT) != 0 || choosing) {
+            if (notches != 0.0) {
+                let lines = saturatingTruncate<usize>((notches.abs() * 3.0).ceil());
+                if (term.onSecond()) {
+                    // A program that has the whole window, but no mouse, scrolls with the arrows.
+                    for (_ in 0..lines) {
+                        typed.extend((if (notches > 0.0) "\u{1b}OA" else "\u{1b}OB").bytes());
+                    }
+                } else {
+                    back = if (notches > 0.0) (back + lines).min(term.keptCount()) else back.saturatingSub(lines);
+                }
+                fresh = true;
+            }
+            let here = Place { line: truncate<i64>(term.keptCount()) - truncate<i64>(back) + truncate<i64>(row), column: edgeAt(feed.pointerX(), CELL_W, columns) };
+            if (feed.wasPressed()) {
+                choosing = true;
+                chosenFrom = here;
+                chosenTo = here;
+                fresh = true;
+            } else if (choosing && chosenTo != here) {
+                chosenTo = here;
+                fresh = true;
+            }
+            if (feed.wasReleased()) {
+                choosing = false;
+            }
+        }
+        feed.settle();
+        if (typed.length > 0) {
+            let n = pty.send(typed.view());
+            let left = typed.length - n;
+            typed.copyWithin(n, 0, left);
+            typed.truncate(left);
+        }
+
+        if (window.resized()) {
+            columns = columnsOf(window.width);
+            rows = rowsOf(window.height);
+            term.resize(columns, rows);
+            grid.resize(window.width, window.height, columns, rows);
+            pty.setSize(columns, rows, window.width, window.height);
+            chosenFrom = nowhere;
+            chosenTo = nowhere;
+            back = 0;
+            whole = true;
+        }
+        if ((fresh || whole) && window.ready()) {
+            let a = if (chosenTo.before(chosenFrom)) chosenTo else chosenFrom;
+            let b = if (chosenTo.before(chosenFrom)) chosenFrom else chosenTo;
+            grid.draw(borrow term, back, a, b, feed.isAwake(), mut parts);
+            if (whole) {
+                parts.clear();
+                parts.push(Part { x: 0, y: 0, w: window.width, h: window.height });
+            }
+            window.show(borrow Dots { picture: grid.picture.view() }, borrow parts);
+            window.setCursor(9);
+            fresh = false;
+            whole = false;
+        }
+        if (feed.isAwake() != wasAwake) {
+            wasAwake = feed.isAwake();
+            fresh = true;
+        }
+    }
+    // The shell hears that its terminal has gone.
+    pty.close();
+    return 0;
+}
+
+fn columnsOf(width: i32) -> usize => truncate<usize>(((width - 2 * MARGIN) / CELL_W).max(2).min(1000));
+fn rowsOf(height: i32) -> usize => truncate<usize>(((height - 2 * MARGIN) / CELL_H).max(1).min(1000));
+
+fn cellAt(at: f32, side: i32, count: usize) -> usize =>
+    saturatingTruncate<usize>(((at - round<f32>(MARGIN)) / round<f32>(side)).max(0.0)).min(count - 1);
+
+/// The edge between two cells that is nearest to `at`: where chosen text begins or ends, `count` after the last cell.
+fn edgeAt(at: f32, side: i32, count: usize) -> usize =>
+    saturatingTruncate<usize>(((at - round<f32>(MARGIN)) / round<f32>(side) + 0.5).max(0.0)).min(count);
+
+/// Text that is pasted: its lines end as the Enter key ends them, and nothing in it is taken for an escape.
+fn paste(text: Slice<u8>, bracketed: bool, out: borrow mut Vector<u8>) {
+    if (bracketed) {
+        out.extend("\u{1b}[200~".bytes());
+    }
+    for (i in 0..text.length) {
+        let b = text[i];
+        if (b == '\n') {
+            if (i == 0 || text[i - 1] != '\r') {
+                out.push('\r');
+            }
+        } else if (b >= 0x20 || b == '\t' || b == '\r') {
+            out.push(b);
+        }
+    }
+    if (bracketed) {
+        out.extend("\u{1b}[201~".bytes());
+    }
+}
+
+/// What a key sends, as xterm does.
+fn bytesOf(k: Stroke, application: bool, out: borrow mut Vector<u8>) {
+    let shift = (k.held & SHIFT) != 0;
+    let control = (k.held & CONTROL) != 0;
+    let alt = (k.held & ALT) != 0;
+    // 1 and the modifiers, as escapes tell them.
+    let held = 1 + (if (shift) 1u32 else 0) + (if (alt) 2u32 else 0) + (if (control) 4u32 else 0);
+    let letter: u8 = match (k.number) {
+        103 => 'A',
+        108 => 'B',
+        106 => 'C',
+        105 => 'D',
+        102 => 'H',
+        107 => 'F',
+        59 => 'P',
+        60 => 'Q',
+        61 => 'R',
+        62 => 'S',
+        _ => 0,
+    };
+    if (letter != 0) {
+        out.push(0x1b);
+        if (held > 1) {
+            out.extend("[1;".bytes());
+            out.push('0' + truncate<u8>(held));
+        } else {
+            out.push(if (application || k.number < 100) 'O' else '[');
+        }
+        out.push(letter);
+        return;
+    }
+    let number: StringView = match (k.number) {
+        110 => "2",
+        111 => "3",
+        104 => "5",
+        109 => "6",
+        63 => "15",
+        64 => "17",
+        65 => "18",
+        66 => "19",
+        67 => "20",
+        68 => "21",
+        87 => "23",
+        88 => "24",
+        _ => "",
+    };
+    if (number.length > 0) {
+        out.extend("\u{1b}[".bytes());
+        out.extend(number.bytes());
+        if (held > 1) {
+            out.push(';');
+            out.push('0' + truncate<u8>(held));
+        }
+        out.push('~');
+        return;
+    }
+    var one = [0u8; 4];
+    var n: usize = 1;
+    match (k.number) {
+        1 => { one[0] = 0x1b; }
+        14 => { one[0] = if (control) 8 else 0x7f; }
+        15 => {
+            if (shift) {
+                out.extend("\u{1b}[Z".bytes());
+                return;
+            }
+            one[0] = '\t';
+        }
+        28 | 96 => { one[0] = '\r'; }
+        _ => {
+            if (control) {
+                // The character, with Shift or AltGr, where that is one that Control goes with; else the key's own.
+                let typed = k.character;
+                let c = if ((typed >= '[' && typed <= '_') || typed == '@' || typed == '?') typed else k.plain;
+                if (c == '?') {
+                    one[0] = 0x7f;
+                } else if (c == '@') {
+                    one[0] = 0;
+                } else if (c >= 'a' && c <= 'z') {
+                    one[0] = truncate<u8>(c - 'a' + 1);
+                } else if (c == ' ' || c == '2') {
+                    one[0] = 0;
+                } else if (c >= '[' && c <= '_') {
+                    one[0] = truncate<u8>(c & 0x1f);
+                } else if (c == '/') {
+                    one[0] = 0x1f;
+                } else if (c >= '3' && c <= '7') {
+                    one[0] = truncate<u8>(c - '3' + 0x1b);
+                } else if (c == '8') {
+                    one[0] = 0x7f;
+                } else {
+                    return;
+                }
+            } else if (k.character == 0) {
+                return;
+            } else {
+                n = utf8Of(k.character, mut one[..]);
+            }
+        }
+    }
+    if (alt) {
+        out.push(0x1b);
+    }
+    out.extend(one[0..n]);
+}
+
+/// Tells the program of the mouse.
+fn mouse(button: u32, down: bool, column: usize, row: usize, wide: bool, out: borrow mut Vector<u8>) {
+    let x = column + 1;
+    let y = row + 1;
+    if (wide) {
+        var text = String.create();
+        let end = if (down) "M" else "m";
+        let _ = text.format($"\u{1b}[<{button};{x};{y}{end}");
+        out.extend(text.bytes());
+    } else if (x < 223 && y < 223) {
+        out.extend("\u{1b}[M".bytes());
+        out.push(truncate<u8>(32 + (if (down) button else button | 3)));
+        out.push(truncate<u8>(32 + x));
+        out.push(truncate<u8>(32 + y));
+    }
+}
+
+/// The text from one place up to another. A line that only the edge broke is one line.
+fn textBetween(term: borrow Term, a: Place, b: Place) -> String {
+    let from = if (b.before(a)) b else a;
+    let to = if (b.before(a)) a else b;
+    var text = String.from("");
+    let kept = truncate<i64>(term.keptCount());
+    var n = from.line.max(0);
+    while (n <= to.line && n < kept + truncate<i64>(term.rows)) {
+        let line = if (n < kept) term.line(0, truncate<usize>(kept - n)) else term.line(truncate<usize>(n - kept), 0);
+        let start = if (n == from.line) from.column else 0;
+        let end = if (n == to.line) to.column.min(line.cells.length) else line.cells.length;
+        appendCells(borrow line.cells, start, end, line.flows, mut text);
+        if (n < to.line && !line.flows) {
+            text.append("\n");
+        }
+        n += 1;
+    }
+    return text;
+}
+
+/// The characters of a line's cells. What was never written is a space between others, and nothing at the end.
+fn appendCells(cells: borrow Vector<Cell>, start: usize, end: usize, flows: bool, text: borrow mut String) {
+    var last = end;
+    while (!flows && last > start && (cells[last - 1].character == 0 || cells[last - 1].character == ' ')) {
+        last -= 1;
+    }
+    for (x in start..last) {
+        let c = cells[x];
+        if ((c.look & SECOND) != 0) {
+            continue;
+        }
+        for (one in [if (c.character == 0) ' ' else c.character, c.mark]) {
+            if (one != 0) {
+                var bytes = [0u8; 4];
+                let n = utf8Of(one, mut bytes[..]);
+                text.append(StringView.fromUtf8(bytes[0..n]) ?? "?");
+            }
+        }
+    }
+}
+
+/// --cells: the screen after all of the input, a line of text for each of its lines, then the cursor, and each cell's look
+/// where it has one.
+fn cells(columns: StringView, rows: StringView) -> i32 {
+    let w = columns.parseInt<usize>() ?? 0;
+    let h = rows.parseInt<usize>() ?? 0;
+    if (w == 0 || h == 0 || w > 1000 || h > 1000) {
+        return 2;
+    }
+    var term = Term.create(w, h);
+    var chunk = [0u8; 4096];
+    loop {
+        let n = readBytes(0, mut chunk[..]);
+        if (n == 0) {
+            break;
+        }
+        term.write(chunk[0..n]);
+    }
+    for (y in 0..h) {
+        var text = String.from("");
+        appendCells(borrow term.line(y, 0).cells, 0, w, false, mut text);
+        Console.writeLine(text.view());
+    }
+    let x = term.cursorX();
+    let y = term.cursorY();
+    Console.writeLine($"cursor {x} {y}");
+    for (row in 0..h) {
+        for (column in 0..w) {
+            let c = term.line(row, 0).cells[column];
+            if (c.ink != PLAIN || c.paper != PLAIN || c.look != 0) {
+                let ink = colorOf(c.ink, 0xffffffff);
+                let paper = colorOf(c.paper, 0xffffffff);
+                let look = c.look;
+                Console.writeLine($"{column} {row} {ink:x} {paper:x} {look}");
+            }
+        }
+    }
+    return 0;
+}

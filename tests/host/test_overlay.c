@@ -269,6 +269,7 @@ unsigned pagecache_drop(struct vnode *vn, bool isnamed)
     return 0;
 }
 void pagecache_truncate(struct vnode *vn, uint64_t size) { sized(vn, size); }
+void pagecache_punch(struct vnode *vn, uint64_t first, uint64_t stop) { (void)vn, (void)first, (void)stop; }
 int64_t pagecache_read(struct vnode *vn, uint64_t off, void *buf, size_t len)
 {
     struct kept *k = *kept(vn);

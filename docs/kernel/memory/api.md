@@ -454,11 +454,12 @@ range is skipped; the first write-back error is returned. Two passes
 and the order is vnode → pagecache → vm_space. `MS_ASYNC` and
 `MS_INVALIDATE` are the doors' business and do not reach here.
 
-### `void vm_file_map_truncate(struct vm_file_map *m, uint64_t keep)`, `void vm_file_map_writeprotect(struct vm_file_map *m, uint64_t index, unsigned n)`
+### `void vm_file_map_truncate(struct vm_file_map *m, uint64_t keep, uint64_t stop)`, `void vm_file_map_writeprotect(struct vm_file_map *m, uint64_t index, unsigned n)`
 
 The page cache's two ways of reaching every mapping of a file, called
 with the cache mutex held: unmap a record's pages from file index `keep`
-on (truncate, before the cache frees them; copy-on-write frames go too),
+on (truncate, with `stop` `UINT64_MAX`, before the cache frees them;
+copy-on-write frames go too) or up to `stop` (a hole; they stay),
 and lower to read-only the present PTEs of `n` pages from `index`
 (write-back, before the bytes are read for the disk; shared records
 only). Each takes the record's space lock per page, shoots down with it

@@ -1,0 +1,136 @@
+// facts.cee - What Settings tells of the machine and the system, from the files where the kernel says it.
+
+import cosmo_look;
+import cosmo_wire;
+
+/// The value of the first line "name: value" or "name=value" of a file; empty without one.
+fn factIn(path: StringView, name: StringView) -> String {
+    let bytes = fileBytes(path);
+    let text = StringView.fromUtf8(bytes.view()) ?? "";
+    for (line in text.split("\n")) {
+        if (!line.startsWith(name)) {
+            continue;
+        }
+        let rest = line[name.length..].trim();
+        if (rest.startsWith(":") || rest.startsWith("=")) {
+            return String.from(unquoted(rest[1..].trim()));
+        }
+    }
+    return String.from("");
+}
+
+fn unquoted(s: StringView) -> StringView => if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) s[1..s.length - 1] else s;
+
+fn wholeOf(path: StringView) -> String {
+    let bytes = fileBytes(path);
+    return String.from((StringView.fromUtf8(bytes.view()) ?? "").trim());
+}
+
+fn processors() -> usize {
+    let bytes = fileBytes("/proc/cpuinfo");
+    var n: usize = 0;
+    for (line in (StringView.fromUtf8(bytes.view()) ?? "").split("\n")) {
+        n += if (line.startsWith("processor")) 1usize else 0;
+    }
+    return n.max(1);
+}
+
+/// Bytes, from a line of /proc/meminfo.
+fn memory(name: StringView) -> u64 {
+    let value = factIn("/proc/meminfo", name);
+    var number: StringView = "";
+    for (word in value.view().split(" ")) {
+        if (number.length == 0) {
+            number = word;
+        }
+    }
+    return (number.parseInt<u64>() ?? 0) * 1024;
+}
+
+/// "3 days, 4 hours", of the two largest that are not 0.
+fn spanText(seconds: u64) -> String {
+    var s = String.from("");
+    let sizes = [86400u64, 3600, 60];
+    let names: [StringView; 3] = ["day", "hour", "minute"];
+    var rest = seconds;
+    var said = 0;
+    for (i in 0..3usize) {
+        let n = rest / sizes[i];
+        rest %= sizes[i];
+        if (n == 0 || said == 2) {
+            continue;
+        }
+        if (said > 0) {
+            s.append(", ");
+        }
+        let name = names[i];
+        let end: StringView = if (n == 1) "" else "s";
+        let _ = s.format($"{n} {name}{end}");
+        said += 1;
+    }
+    return if (said == 0) String.from("less than a minute") else s;
+}
+
+/// "7.6 GB" of memory (of 1024) or "512 MB".
+fn memoryText(bytes: u64) -> String {
+    var s = String.create();
+    let mb = bytes / 1048576;
+    if (mb < 1024) {
+        let _ = s.format($"{mb} MB");
+    } else {
+        let gb = round<f64>(bytes) / 1073741824.0;
+        let _ = s.format($"{gb:.1} GB");
+    }
+    return s;
+}
+
+/// "42 GB", as disks are sold.
+fn diskText(bytes: u64) -> String {
+    var s = String.create();
+    let gb = round<f64>(bytes) / 1.0e9;
+    if (gb < 9.95) {
+        let _ = s.format($"{gb:.1} GB");
+    } else {
+        let _ = s.format($"{gb:.0} GB");
+    }
+    return s;
+}
+
+struct Facts {
+    system: String;
+    kernel: String;
+    machine: String;
+    processor: String;
+    count: usize;
+    ram: String;
+    ramUsed: String;
+    up: String;
+    disk: String;
+    diskFree: String;
+    diskPart: f32; // how much of it is used
+    networks: Vector<Address>;
+
+    fn read() -> Facts {
+        let bytes = Directory.space("/");
+        let total = if (borrow bytes is Ok(s)) s.total else 0;
+        let free = if (borrow bytes is Ok(s)) s.available else 0;
+        let ram = memory("MemTotal");
+        let ramFree = memory("MemAvailable");
+        let up = wholeOf("/proc/uptime");
+        let dot = up.view().indexOf(".") ?? 0;
+        var processor = factIn("/proc/cpuinfo", "model name");
+        if (processor.length == 0) {
+            processor = String.from(if (wholeOf("/proc/version").view().contains("aarch64")) "ARM64" else "64-bit");
+        }
+        var system = factIn("/etc/os-release", "PRETTY_NAME");
+        if (system.length == 0) {
+            system = String.from("CosmoOS");
+        }
+        return Facts {
+            system: system, kernel: wholeOf("/proc/sys/kernel/osrelease"), machine: wholeOf("/proc/sys/kernel/hostname"),
+            processor: processor, count: processors(), ram: memoryText(ram), ramUsed: memoryText(ram.saturatingSub(ramFree)),
+            up: spanText(up.view()[..dot].parseInt<u64>() ?? 0), disk: diskText(total), diskFree: diskText(free),
+            diskPart: if (total == 0) 0.0 else round<f32>(total - free.min(total)) / round<f32>(total), networks: addresses(),
+        };
+    }
+}

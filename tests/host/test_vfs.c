@@ -500,6 +500,16 @@ int64_t pagecache_write(struct vnode *vn, uint64_t off, const void *buf, size_t 
 
 void pagecache_throttle(struct vnode *vn) { note(31, vn->ino); }
 
+static uint64_t g_hole[2];
+static unsigned g_holes;
+
+void pagecache_punch(struct vnode *vn, uint64_t first, uint64_t stop)
+{
+    EXPECT(held(&vn->lock));
+    g_hole[0] = first, g_hole[1] = stop;
+    g_holes++;
+}
+
 void pagecache_lock(struct vnode *vn)
 {
     EXPECT(held(&vn->lock));
@@ -3477,6 +3487,37 @@ static void test_device_seeks(void)
     teardown();
 }
 
+/* A hole in a file: only where the cache is all there is of it, and of no virtual machine's, and by no promise broken. */
+static void test_hole(void)
+{
+    as_kernel();
+    g_faults = false;
+    g_holes = 0;
+    EXPECT(vfs_mount_root("tfs", NULL, 0) == 0);
+    make_file("/f", 5000);
+    struct vnode *vn = NULL;
+    EXPECT(vfs_lookup(NULL, "/f", &vn) == 0);
+    EXPECT(vfs_punch(vn, 0, 1) == -EOPNOTSUPP && g_holes == 0);   /* it would come back from the disk */
+    unsigned was = vn->mnt->flags;
+    vn->mnt->flags |= MOUNT_CACHE_IS_STORE;
+    vn->guest_maps = 1;
+    EXPECT(vfs_punch(vn, 0, 1) == -EOPNOTSUPP && g_holes == 0);
+    vn->guest_maps = 0;
+    vn->mtime_ns = 0;
+    EXPECT(vfs_punch(vn, 3, 9) == 0 && g_holes == 1 && g_hole[0] == 3 && g_hole[1] == 9 && vn->mtime_ns != 0);
+    unsigned plain = vn->flags;
+    for (unsigned seal = 1; seal <= 32; seal *= 2) {
+        bool no = seal == 8 || seal == 16;   /* F_SEAL_WRITE, F_SEAL_FUTURE_WRITE */
+        vn->flags = plain | VNODE_SEALED | seal << VNODE_SEALS;
+        EXPECT(vfs_punch(vn, 0, 1) == (no ? -EPERM : 0));
+    }
+    EXPECT(g_holes == 5 && vn->size == 5000);
+    vn->flags = plain;
+    vn->mnt->flags = was;
+    vnode_put(vn);
+    teardown();
+}
+
 static void test_followed(void)
 {
     as_kernel();
@@ -3668,6 +3709,7 @@ static void test_vfs_sessions(void)
     test_moved_away();
     check_clean();
     test_followed();
+    test_hole();
     check_clean();
     test_device_seeks();
     check_clean();

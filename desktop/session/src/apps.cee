@@ -1,0 +1,116 @@
+// apps.cee - The programs that the dock and the launcher offer: the .desktop files of /usr/share/applications, as other
+// desktops keep them, with three keys of our own: X-Cosmo-Symbol, a picture's name, X-Cosmo-Colors, its two colours, and
+// X-Cosmo-Dock, whether the dock always has it.
+
+import cosmo_look;
+
+const APPLICATIONS: StringView = "/usr/share/applications";
+
+/// Reads them, in the order of their names in the directory, those for the dock first.
+fn findApps(directory: StringView) -> Vector<App> {
+    var names = Vector<String>.create();
+    if (Directory.list(directory) is Ok(entries)) {
+        for (e in entries.view()) {
+            let name = e.view();
+            if (name.endsWith(".desktop")) {
+                names.push(String.from(name));
+            }
+        }
+    }
+    names.viewMut().sortBy((a, b) => a.view().compare(b.view()));
+    var apps = Vector<App>.create();
+    for (dock in [true, false]) {
+        for (name in names.view()) {
+            var path = String.from(directory);
+            path.append("/");
+            path.append(name.view());
+            let bytes = fileBytes(path.view());
+            let id = name.view()[0..name.length - 8];
+            if (readApp(id, StringView.fromUtf8(bytes.view()) ?? "") is Some(app)) {
+                if (app.dock == dock) {
+                    apps.push(app);
+                }
+            }
+        }
+    }
+    return apps;
+}
+
+/// One file. Null for one that is not a program with a window.
+fn readApp(id: StringView, text: StringView) -> App? {
+    var app = App {
+        id: String.from(id), name: String.from(""), run: String.from(""), symbol: String.from(""), top: 0x7FA6C9FF, bottom: 0x4A6F95FF,
+        dock: false,
+    };
+    var inside = false;
+    for (line in text.split("\n")) {
+        if (line.startsWith("[")) {
+            inside = line == "[Desktop Entry]";
+            continue;
+        }
+        let at = line.indexOf("=") ?? { continue; };
+        if (!inside) {
+            continue;
+        }
+        let key = line[0..at];
+        let value = line[at + 1..];
+        if (key == "Name") {
+            app.name = String.from(value);
+        } else if (key == "Exec") {
+            app.run = commandOf(value);
+        } else if (key == "X-Cosmo-Symbol") {
+            app.symbol = String.from(value);
+        } else if (key == "X-Cosmo-Dock") {
+            app.dock = value == "true";
+        } else if (key == "X-Cosmo-Colors" && value.length == 13) {
+            app.top = colorOf(value[0..6]) ?? app.top;
+            app.bottom = colorOf(value[7..13]) ?? app.bottom;
+        } else if (key == "StartupWMClass") {
+            app.id = String.from(value);
+        } else if ((key == "NoDisplay" || key == "Hidden" || key == "Terminal") && value == "true") {
+            return null;
+        }
+    }
+    return if (app.name.length == 0 || app.run.length == 0) null else Some(app);
+}
+
+/// Exec without its codes (%f, %U), which name the files to open: the dock opens none.
+fn commandOf(exec: StringView) -> String {
+    var out = String.from("");
+    var rest = exec;
+    while (rest.indexOf("%") is Some(at)) {
+        out.append(rest[0..at]);
+        if (rest[at..].startsWith("%%")) {
+            out.append("%");
+        }
+        // The code is one letter; a text that ends in the sign has none.
+        let after = (at + 2).min(rest.length);
+        rest = rest.range(after, rest.length) ?? "";
+    }
+    out.append(rest);
+    return out;
+}
+
+/// RRGGBB, as 0xRRGGBBff.
+fn colorOf(text: StringView) -> u32? {
+    var v: u32 = 0;
+    for (b in text.bytes()) {
+        let digit = if (b >= '0' && b <= '9') b - '0' else if (b >= 'a' && b <= 'f') b - 'a' + 10 else if (b >= 'A' && b <= 'F') b - 'A' + 10 else 16;
+        if (digit == 16) {
+            return null;
+        }
+        v = v << 4 | digit as u32;
+    }
+    return v << 8 | 0xff;
+}
+
+/// Starts a program and does not wait for it: the shell that starts it ends at once.
+fn launch(command: StringView) {
+    var line = String.from("(exec ");
+    line.append(command);
+    line.append(") </dev/null >/dev/null 2>&1 &");
+    var arguments = Vector<StringView>.create();
+    arguments.push("-c");
+    arguments.push(line.view());
+    let _ = Process.run("/bin/sh", borrow arguments);
+}

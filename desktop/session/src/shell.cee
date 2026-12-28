@@ -1,0 +1,444 @@
+// shell.cee - The menu bar, the dock, the menus and the launcher: a sheet of glass over the windows, drawn by CeeUI.
+//
+// The views here only show what ShellState says and send what was asked for (Ask), which main.cee does. Where the glass
+// is, paint.cee is told by the names of the elements: "bar", "dock" and "menu".
+
+import ceeui;
+import cosmo_keys;
+import cosmo_look;
+
+/// A program that the dock and the launcher offer: one of /usr/share/applications (apps.cee).
+struct App {
+    id: String;
+    name: String;
+    run: String;
+    symbol: String;
+    top: u32; // its picture's colours
+    bottom: u32;
+    dock: bool;
+}
+
+/// A window, as the bar and the dock show it.
+struct Shown {
+    window: Handle<Window>;
+    title: String;
+    app: String;
+    hidden: bool;
+    front: bool;
+}
+
+@derive(Equal)
+enum Menu {
+    None,
+    System,
+    Program,
+    Windows,
+    Layouts,
+    Launcher,
+    About,
+}
+
+/// What the person chose.
+enum Ask {
+    Open(Menu),
+    Run(usize),
+    Pick(usize), // an app of the dock: its window, or else itself
+    Bring(usize), // a window, by its place in ShellState.windows
+    Hide,
+    Zoom,
+    Fill,
+    Close,
+    Quit,
+    Layout(usize),
+    Leave,
+    Restart,
+    PowerOff,
+}
+
+struct ShellState {
+    apps: Vector<App>;
+    strays: Vector<App>; // programs with a window that no file of `apps` speaks of: the dock has them while they run
+    windows: Vector<Shown>;
+    ending: Ask?; // leaving, a restart or the machine's end, which waits for the windows to close
+    endingBy: u64; // when that is given up: a window stayed
+    menu: Menu;
+    query: FieldText;
+    clock: String;
+    system: String; // what "About" says of the machine
+    layout: usize;
+    dark: bool;
+    accent: u32;
+    icon: f32;    // the side of a picture in the dock
+    quiet: bool;  // a window fills the screen: no bars
+
+    fn create() -> ShellState => ShellState {
+        apps: Vector<App>.create(),
+        strays: Vector<App>.create(),
+        windows: Vector<Shown>.create(),
+        ending: null,
+        endingBy: 0,
+        menu: Menu.None,
+        query: FieldText.empty(),
+        clock: String.from(""),
+        system: String.from(""),
+        layout: 0,
+        dark: false,
+        accent: ACCENTS[0],
+        icon: 48.0,
+        quiet: false,
+    };
+
+    fn front(borrow this) -> usize? {
+        for (i in 0..this.windows.length) {
+            if (this.windows[i].front) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// The app that a window is of, by the name its client gave.
+    fn appOf(borrow this, id: StringView) -> usize? {
+        for (i in 0..this.apps.length) {
+            if (this.apps[i].id.view() == id) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// A program of the dock: one of `apps`, and after them one of `strays`.
+    fn docked(borrow this, i: usize) -> borrow App =>
+        if (i < this.apps.length) borrow this.apps[i] else borrow this.strays[i - this.apps.length];
+
+    /// The name of a window's program, for the bar: its title where its client gave no name.
+    fn nameOfWindow(borrow this, i: usize) -> StringView {
+        let id = this.windows[i].app.view();
+        for (k in 0..this.apps.length + this.strays.length) {
+            if (id.length > 0 && this.docked(k).id.view() == id) {
+                return this.docked(k).name.view();
+            }
+        }
+        return this.windows[i].title.view();
+    }
+
+    /// Finds the strays anew.
+    fn findStrays(borrow mut this) {
+        var found = Vector<App>.create();
+        for (w in this.windows.view()) {
+            var known = w.app.length == 0 || this.appOf(w.app.view()) is Some(_);
+            for (s in found.view()) {
+                known = known || s.id.view() == w.app.view();
+            }
+            if (!known) {
+                found.push(App {
+                    id: w.app.clone(), name: nameOf(w.app.view()), run: String.from(""), symbol: String.from(""), top: 0x7FA6C9FF,
+                    bottom: 0x4A6F95FF, dock: false,
+                });
+            }
+        }
+        this.strays = found;
+    }
+
+    fn runs(borrow this, app: usize) -> bool {
+        for (w in this.windows.view()) {
+            if (w.app.view() == this.docked(app).id.view()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether the launcher shows an app: all without a word, else those whose name has it.
+    fn found(borrow this, app: usize) -> bool => holds(this.apps[app].name.view(), this.query.view());
+}
+
+/// A program's name from the one that its windows give, `org.example.paint`: what follows the last dot, with a capital.
+fn nameOf(id: StringView) -> String {
+    let b = id.bytes();
+    var from: usize = 0;
+    for (i in 0..b.length) {
+        if (b[i] == '.' && i + 1 < b.length) {
+            from = i + 1;
+        }
+    }
+    var name = String.from("");
+    if (from < b.length && b[from] >= 'a' && b[from] <= 'z') {
+        let capital = [b[from] - 32];
+        name.append(StringView.fromUtf8(capital[..]) ?? "");
+        from += 1;
+    }
+    name.append(StringView.fromUtf8(b[from..]) ?? "?");
+    return name;
+}
+
+/// Whether `text` has `part` in it, without regard to the case of the letters of ASCII.
+fn holds(text: StringView, part: StringView) -> bool {
+    let t = text.bytes();
+    let p = part.bytes();
+    if (p.length > t.length) {
+        return false;
+    }
+    for (i in 0..t.length - p.length + 1) {
+        var same = true;
+        for (k in 0..p.length) {
+            same = same && small(t[i + k]) == small(p[k]);
+        }
+        if (same) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn small(b: u8) -> u8 => if (b >= 'A' && b <= 'Z') b + 32 else b;
+
+@builder fn word(ui: borrow mut Ui, t: Theme, id: StringView, name: StringView, strong: bool, on: bool) {
+    HStack {
+        if (strong) {
+            Text(name).size(13.0).bold().foregroundColor(if (on) t.onAccent else t.ink);
+        } else {
+            Text(name).size(13.0).foregroundColor(if (on) t.onAccent else t.ink);
+        }
+    }.paddingX(9.0).height(22.0).cornerRadius(6.0).background(if (on) t.accent else 0x00000000).id(id);
+}
+
+@builder fn sign(ui: borrow mut Ui, t: Theme, id: StringView, symbol: StringView, name: StringView, on: bool) {
+    HStack {
+        SystemImage(symbol).symbolSize(15.0).foregroundColor(if (on) t.onAccent else t.ink);
+    }.paddingX(8.0).height(22.0).cornerRadius(6.0).background(if (on) t.accent else 0x00000000).id(id).accessibilityLabel(name);
+}
+
+@builder fn topBar(ui: borrow mut Ui, s: borrow ShellState, t: Theme, out: borrow Outbox<Ask>) {
+    let wide = ui.screenSize().w;
+    let menu = s.menu;
+    let front = s.front();
+    HStack {
+        sign(mut ui, t, "m-system", "globe", "CosmoOS", menu == Menu.System);
+        if (front is Some(i)) {
+            let name = s.nameOfWindow(i);
+            word(mut ui, t, "m-program", if (name.length == 0) "Window" else name, true, menu == Menu.Program);
+        } else {
+            word(mut ui, t, "m-program", "Desktop", true, false);
+        }
+        word(mut ui, t, "m-windows", "Windows", false, menu == Menu.Windows);
+        Spacer();
+        word(mut ui, t, "m-layouts", layoutCode(s.layout), false, menu == Menu.Layouts);
+        sign(mut ui, t, "m-launcher", "magnifyingglass", "Find", menu == Menu.Launcher);
+        HStack { Text(s.clock.view()).size(13.0).foregroundColor(t.ink); }.paddingX(8.0);
+    }.spacing(2.0).paddingX(8.0).frame(wide, round<f32>(MENU)).background(t.glass).id("bar").absolute(Alignment.TopLeading, 0.0, 0.0);
+    // Menus open as the button goes down, not as it comes up.
+    if (ui.pointer().pressed) {
+        let ids: [StringView; 5] = ["m-system", "m-program", "m-windows", "m-layouts", "m-launcher"];
+        let menus = [Menu.System, Menu.Program, Menu.Windows, Menu.Layouts, Menu.Launcher];
+        for (i in 0..ids.length) {
+            if (ui.hovered(ids[i]) && (menus[i] != Menu.Program || front != null)) {
+                out.send(Ask.Open(if (menu == menus[i]) Menu.None else menus[i]));
+            }
+        }
+    }
+}
+
+/// One line of a menu.
+@builder fn choice(
+    ui: borrow mut Ui, t: Theme, out: borrow Outbox<Ask>, key: u32, name: StringView, keys: StringView, ticked: bool, ask: Ask,
+) {
+    let on = ui.overHash(key);
+    HStack {
+        if (ticked) {
+            SystemImage("checkmark").symbolSize(11.0).foregroundColor(if (on) t.onAccent else t.ink);
+        }
+        Text(name).size(13.0).foregroundColor(if (on) t.onAccent else t.ink);
+        Spacer();
+        if (keys.length > 0) {
+            Text(keys).size(12.0).foregroundColor(if (on) t.onAccent else t.soft);
+        }
+    }.spacing(7.0).paddingX(10.0).height(25.0).width(236.0).cornerRadius(6.0).background(if (on) t.accent else 0x00000000)
+     .idHash(key).onTapGesture { out.send(ask); out.send(Ask.Open(Menu.None)); };
+}
+
+@builder fn rule(ui: borrow mut Ui, t: Theme) {
+    HStack { Rectangle().fill(t.line).frame(224.0, 1.0); }.paddingX(6.0).paddingY(4.0);
+}
+
+@builder fn menuBox(ui: borrow mut Ui, s: borrow ShellState, t: Theme, out: borrow Outbox<Ask>) {
+    let under = ui.boxOf(match (s.menu) {
+        Menu.System => "m-system",
+        Menu.Program => "m-program",
+        Menu.Windows => "m-windows",
+        _ => "m-layouts",
+    });
+    let x = (if (under is Some(b)) b.x else 8.0).min(ui.screenSize().w - 258.0).max(4.0);
+    VStack {
+        match (s.menu) {
+            Menu.System => {
+                choice(mut ui, t, out, 7001, "About CosmoOS", "", false, Ask.Open(Menu.About));
+                rule(mut ui, t);
+                choice(mut ui, t, out, 7004, "Leave the desktop", "Super Shift Q", false, Ask.Leave);
+                choice(mut ui, t, out, 7002, "Restart", "", false, Ask.Restart);
+                choice(mut ui, t, out, 7003, "Shut down", "", false, Ask.PowerOff);
+            }
+            Menu.Program => {
+                choice(mut ui, t, out, 7011, "Hide the window", "Super H", false, Ask.Hide);
+                choice(mut ui, t, out, 7012, "Zoom", "Super M", false, Ask.Zoom);
+                choice(mut ui, t, out, 7013, "Fill the screen", "Super F", false, Ask.Fill);
+                rule(mut ui, t);
+                choice(mut ui, t, out, 7014, "Close the window", "Super W", false, Ask.Close);
+                choice(mut ui, t, out, 7015, "Quit", "Super Q", false, Ask.Quit);
+            }
+            Menu.Windows => {
+                if (s.windows.length == 0) {
+                    HStack { Text("No windows are open").size(13.0).foregroundColor(t.soft); }.paddingX(10.0).height(25.0).width(236.0);
+                }
+                for (i in 0..s.windows.length.min(20)) {
+                    let title = s.windows[i].title.view();
+                    choice(
+                        mut ui, t, out, 7100 + truncate<u32>(i), if (title.length == 0) "Window" else title,
+                        if (s.windows[i].hidden) "hidden" else "", s.windows[i].front, Ask.Bring(i),
+                    );
+                }
+            }
+            _ => {
+                for (i in 0..layoutCount()) {
+                    choice(mut ui, t, out, 7200 + truncate<u32>(i), layoutName(i), layoutCode(i), i == s.layout, Ask.Layout(i));
+                }
+            }
+        }
+    }.spacing(1.0).padding(6.0).background(t.panel).border(t.rim, 1.0).cornerRadius(11.0).shadow(ShadowSize.Lg).id("menu")
+     .absolute(Alignment.TopLeading, x, round<f32>(MENU) + 3.0);
+}
+
+@builder fn picture(ui: borrow mut Ui, app: borrow App, side: f32) {
+    ZStack {
+        RoundedRectangle(side * 0.25).fillGradient(app.top, app.bottom, GradientDir.ToBottom).frame(side, side);
+        if (systemIcon(app.symbol.view()) != 0) {
+            SystemImage(app.symbol.view()).symbolSize(side * 0.54).foregroundColor(0xFFFFFFFF);
+        } else {
+            Text(firstOf(app.name.view())).size(side * 0.5).bold().foregroundColor(0xFFFFFFFF);
+        }
+    }.frame(side, side);
+}
+
+/// A name's first letter.
+fn firstOf(name: StringView) -> StringView {
+    let b = name.bytes();
+    var n: usize = 1;
+    while (n < b.length && (b[n] & 0xc0) == 0x80) {
+        n += 1;
+    }
+    return if (b.length == 0) "?" else StringView.fromUtf8(b[0..n]) ?? "?";
+}
+
+@builder fn dock(ui: borrow mut Ui, s: borrow ShellState, t: Theme, out: borrow Outbox<Ask>) {
+    HStack {
+        for (i in 0..s.apps.length + s.strays.length) {
+            let app = s.docked(i);
+            let runs = s.runs(i);
+            if (!app.dock && !runs) {
+                continue;
+            }
+            let key = 7300 + truncate<u32>(i);
+            let on = ui.overHash(key);
+            VStack {
+                picture(mut ui, app, s.icon);
+                Circle().fill(if (runs) t.ink else 0x00000000).frame(4.0, 4.0);
+                if (on && s.menu == Menu.None) {
+                    HStack { Text(app.name.view()).size(12.0).foregroundColor(t.ink); }
+                        .paddingX(9.0).paddingY(4.0).background(t.panel).border(t.rim, 1.0).cornerRadius(7.0)
+                        .absolute(Alignment.Top, 0.0, -36.0);
+                }
+            }.spacing(4.0).center().idHash(key).opacity(if (ui.pressedOn(key)) 0.7 else 1.0).onTapGesture { out.send(Ask.Pick(i)); }
+             .accessibilityLabel(app.name.view());
+        }
+        Rectangle().fill(t.soft).opacity(0.35).frame(1.0, s.icon - 6.0);
+        VStack {
+            ZStack {
+                RoundedRectangle(s.icon * 0.25).fillGradient(0xB08CE8FF, 0x7650C4FF, GradientDir.ToBottom).frame(s.icon, s.icon);
+                SystemImage("square.grid.2x2").symbolSize(s.icon * 0.54).foregroundColor(0xFFFFFFFF);
+            }.frame(s.icon, s.icon);
+            Circle().fill(0x00000000).frame(4.0, 4.0);
+        }.spacing(4.0).center().id("d-launcher").accessibilityLabel("All programs").onTapGesture { out.send(Ask.Open(Menu.Launcher)); };
+    }.spacing(11.0).paddingX(12.0).paddingTop(9.0).paddingBottom(5.0).background(t.glass).border(t.rim, 1.0).cornerRadius(20.0)
+     .id("dock").absolute(Alignment.Bottom, 0.0, 10.0);
+}
+
+@builder fn launcher(ui: borrow mut Ui, s: borrow mut ShellState, t: Theme, out: borrow Outbox<Ask>) {
+    let screen = ui.screenSize();
+    VStack {
+        HStack {
+            SystemImage("magnifyingglass").symbolSize(16.0).foregroundColor(t.soft);
+            TextField("Find a program", mut s.query).id("query").maxWidth();
+        }.spacing(10.0).paddingX(14.0).frame(500.0, 46.0);
+        Rectangle().fill(t.line).frame(500.0, 1.0);
+        HStack {
+            for (i in 0..s.apps.length) {
+                if (s.found(i)) {
+                    let key = 7400 + truncate<u32>(i);
+                    VStack {
+                        picture(mut ui, borrow s.apps[i], 52.0);
+                        Text(s.apps[i].name.view()).size(12.0).foregroundColor(t.ink);
+                    }.spacing(7.0).center().frame(96.0, 96.0).cornerRadius(10.0).background(if (ui.overHash(key)) t.line else 0x00000000)
+                     .idHash(key).onTapGesture { out.send(Ask.Run(i)); out.send(Ask.Open(Menu.None)); };
+                }
+            }
+        }.spacing(4.0).wrap().width(500.0).padding(8.0).alignTop();
+    }.leading().width(500.0).background(t.panel).border(t.rim, 1.0).cornerRadius(16.0).shadow(ShadowSize.Xl).id("menu")
+     .absolute(Alignment.Top, 0.0, (screen.h * 0.18).max(44.0));
+}
+
+@builder fn about(ui: borrow mut Ui, s: borrow ShellState, t: Theme, out: borrow Outbox<Ask>) {
+    VStack {
+        ZStack {
+            RoundedRectangle(20.0).fillGradient(0x1F6F8BFF, 0x0B2A4AFF, GradientDir.ToBottom).frame(76.0, 76.0);
+            SystemImage("globe").symbolSize(44.0).foregroundColor(0xFFFFFFFF);
+        }.frame(76.0, 76.0);
+        Text("CosmoOS").size(22.0).bold().foregroundColor(t.ink);
+        Text(s.system.view()).size(13.0).foregroundColor(t.soft).multilineTextAlignment(TextAlign.Center);
+        HStack { Text("Close").size(13.0).foregroundColor(t.onAccent); }.paddingX(22.0).height(28.0).cornerRadius(8.0).background(t.accent)
+            .id("a-close").onTapGesture { out.send(Ask.Open(Menu.None)); };
+    }.spacing(11.0).center().padding(26.0).width(330.0).background(t.panel).border(t.rim, 1.0).cornerRadius(16.0).shadow(ShadowSize.Xl)
+     .id("menu").absolute(Alignment.Top, 0.0, (ui.screenSize().h * 0.2).max(44.0));
+}
+
+/// The whole sheet.
+@builder fn shellView(ui: borrow mut Ui, s: borrow mut ShellState, out: borrow Outbox<Ask>) {
+    let screen = ui.screenSize();
+    let t = Theme.of(s.dark, s.accent);
+    ZStack {
+        if (!s.quiet) {
+            topBar(mut ui, s, t, out);
+            dock(mut ui, s, t, out);
+        }
+        match (s.menu) {
+            Menu.None => {}
+            Menu.Launcher => { launcher(mut ui, mut s, t, out); }
+            Menu.About => { about(mut ui, s, t, out); }
+            _ => { menuBox(mut ui, s, t, out); }
+        }
+    }.frame(screen.w, screen.h);
+}
+
+@builder fn knob(ui: borrow mut Ui, x: f32, color: u32, symbol: StringView, lit: bool) {
+    ZStack {
+        Circle().fill(color).frame(12.0, 12.0);
+        if (lit) {
+            SystemImage(symbol).symbolSize(8.0).foregroundColor(0xFFFFFFFF);
+        }
+    }.frame(12.0, 12.0).absolute(Alignment.Leading, x, 0.0);
+}
+
+/// A window's title bar. The three buttons are drawn where desk.cee's knobAt takes them.
+@builder fn titleBar(ui: borrow mut Ui, t: Theme, title: StringView, width: f32, front: bool, lit: bool) {
+    let rest = if (front) t.knob else t.line;
+    ZStack {
+        HStack {
+            Spacer();
+            Text(title).size(13.0).bold().foregroundColor(if (front) t.ink else t.soft);
+            Spacer();
+        }.frame(width, round<f32>(BAR)).paddingX(84.0).clipped();
+        knob(mut ui, 14.0, if (front) 0xF0607AFF else t.line, "xmark", lit);
+        knob(mut ui, 34.0, rest, "minus", lit);
+        knob(mut ui, 54.0, rest, "plus", lit);
+        Rectangle().fill(t.line).frame(width, 1.0).absolute(Alignment.Bottom, 0.0, 0.0);
+    }.frame(width, round<f32>(BAR)).background(if (front) t.bar else t.barBack);
+}

@@ -35,8 +35,9 @@ extern struct fs_type ramfs_fs_type;
 
 /* Recorded again when an entry got a place of its own in a listing (VFS-20). With a listing's position counted along
  * the list again, a renamed entry last in it, and the two sizes that grew (296 for 288, 72 for 64) told as they were,
- * it is still the digest of the C (ramfs.c, 2026-11-07): 0x34bf9feeddcfa426. */
-#define RAMFS_DIGEST 0xa591e71d2302b058ull
+ * it is still the digest of the C (ramfs.c, 2026-11-07): 0x34bf9feeddcfa426. And again when a file could be 2^47 bytes
+ * long (VFS-24): with that length told as the 64 MiB that were the most, it is the one before, 0xa591e71d2302b058. */
+#define RAMFS_DIGEST 0xb08554fa058c9d08ull
 #define ROUNDS 24000u
 #define EPOCH 3000u
 #define SEED 0x4A3F5C0DE2026110ull
@@ -802,7 +803,7 @@ static void op_file(void)
     case VNODE_REG: {
         unsigned k = pick(3);
         if (k == 0) {
-            uint64_t size = pick(4) == 0 ? (64ull << 20) + pick(2) : pick(1u << 20);
+            uint64_t size = pick(4) == 0 ? (1ull << 47) + pick(2) : pick(1u << 20);
             note_rc(131, ops->truncate(vn, size));
             note(132, vn->size);
         } else {

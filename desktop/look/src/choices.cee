@@ -1,0 +1,267 @@
+// choices.cee - What the person chose for the desktop, and the colours that follow from it.
+//
+// It is a file of lines, "name=value", in the person's own directory: Settings writes it, and the desktop and its
+// programs read it again when it has changed.
+
+import ceeui;
+
+public struct Theme {
+    public dark: bool;
+    public ink: u32;
+    public soft: u32;
+    public line: u32;
+    public accent: u32;
+    public onAccent: u32;
+    public glass: u32;
+    public panel: u32;
+    public rim: u32;
+    public bar: u32;     // a title bar
+    public knob: u32;    // its two quiet buttons
+    public barBack: u32; // and one of a window that is not in front
+    public page: u32;    // what a program's text stands on
+    public side: u32;    // the column beside it
+    public field: u32;   // where text is typed
+    public card: u32;
+
+    public fn of(dark: bool, accent: u32) -> Theme => if (dark) Theme {
+        dark: true, ink: 0xEAF0F6FF, soft: 0x9DAAB8FF, line: 0xFFFFFF1C, accent: accent, onAccent: 0xFFFFFFFF, glass: 0x1A2430B8,
+        panel: 0x202B37F0, rim: 0xFFFFFF26, bar: 0x2A3745FF, knob: 0x66788AFF, barBack: 0x222D39FF, page: 0x18222CFF,
+        side: 0x202C38FF, field: 0x2B3947FF, card: 0x22303CFF,
+    } else Theme {
+        dark: false, ink: 0x1B2430FF, soft: 0x5D6B7CFF, line: 0x00000016, accent: accent, onAccent: 0xFFFFFFFF, glass: 0xEEF4F7B8,
+        panel: 0xF6F9FBF0, rim: 0xFFFFFF99, bar: 0xE9EFF3FF, knob: 0xB4C0CBFF, barBack: 0xF3F6F8FF, page: 0xFFFFFFFF,
+        side: 0xEEF3F6FF, field: 0xE7EDF2FF, card: 0xFFFFFFFF,
+    };
+}
+
+/// The colours that Settings offers for what is chosen; the first is the desktop's own.
+public const ACCENTS: [u32; 6] = [0x0E9FA8FF, 0x4B74E0FF, 0x8E5BD0FF, 0xD9577FFF, 0xD97B2FFF, 0x3C9A5FFF];
+/// The layouts of keys by the names that the file has, in the order of cosmo_keys.
+public const LAYOUT_CODES: [StringView; 4] = ["us", "gb", "de", "fr"];
+
+@derive(Equal)
+public struct Choices {
+    /// 0 light, 1 dark, 2 dark in the evening and at night.
+    public look: u32;
+    public accent: u32;
+    /// The side of a picture in the dock.
+    public icon: u32;
+    public layout: u32;
+    /// How long a key is held until it repeats, and how often it does so then, in thousandths of a second.
+    public first: u32;
+    public every: u32;
+    /// How far the pointer goes for the hand's way, of 100.
+    public speed: u32;
+    /// The page follows the fingers, not the wheel.
+    public natural: bool;
+
+    public fn usual() -> Choices => Choices {
+        look: 0, accent: ACCENTS[0], icon: 48, layout: 0, first: 400, every: 33, speed: 100, natural: false,
+    };
+
+    /// What the file's text says; a line that says nothing usable leaves what is usual.
+    public fn parse(text: StringView) -> Choices {
+        var c = Choices.usual();
+        for (line in text.split("\n")) {
+            let at = line.indexOf("=") ?? { continue; };
+            let name = line[..at].trim();
+            let value = line[at + 1..].trim();
+            let number = value.parseInt<u32>();
+            if (name == "look") {
+                c.look = if (value == "dark") 1 else if (value == "evening") 2 else 0;
+            } else if (name == "accent") {
+                if (value.parseIntRadix<u32>(16) is Some(v) && value.length == 6) {
+                    c.accent = v << 8 | 0xff;
+                }
+            } else if (name == "dock") {
+                c.icon = (number ?? 48).max(28).min(80);
+            } else if (name == "keys") {
+                for (i in 0..LAYOUT_CODES.length) {
+                    if (LAYOUT_CODES[i] == value) {
+                        c.layout = truncate<u32>(i);
+                    }
+                }
+            } else if (name == "repeat-after") {
+                c.first = (number ?? 400).max(150).min(2000);
+            } else if (name == "repeat-every") {
+                c.every = (number ?? 33).max(10).min(500);
+            } else if (name == "pointer-speed") {
+                c.speed = (number ?? 100).max(20).min(400);
+            } else if (name == "natural-scrolling") {
+                c.natural = value == "yes";
+            }
+        }
+        return c;
+    }
+
+    public fn text(borrow this) -> String {
+        var s = String.from("# What Settings keeps for the desktop.\n");
+        let look: StringView = if (this.look == 1) "dark" else if (this.look == 2) "evening" else "light";
+        let accent = this.accent >> 8;
+        let keys = LAYOUT_CODES[(this.layout as usize).min(LAYOUT_CODES.length - 1)];
+        let icon = this.icon;
+        let first = this.first;
+        let every = this.every;
+        let speed = this.speed;
+        let natural: StringView = if (this.natural) "yes" else "no";
+        let _ = s.format($"look={look}\naccent={accent:06x}\ndock={icon}\nkeys={keys}\nrepeat-after={first}\nrepeat-every={every}\npointer-speed={speed}\nnatural-scrolling={natural}\n");
+        return s;
+    }
+
+    /// The same in the place of what `old` says of it: other lines of the file, and notes in it, stay.
+    public fn textIn(borrow this, old: StringView) -> String {
+        let own = this.text();
+        if (old.trim().length == 0) {
+            return own;
+        }
+        var text = String.from("");
+        var said = Vector<StringView>.create();
+        for (line in old.trimEnd().split("\n")) {
+            let mine = lineOf(own.view(), line) ?? {
+                text.append(line);
+                text.append("\n");
+                continue;
+            };
+            var twice = false;
+            for (s in said.view()) {
+                twice = twice || s == mine;
+            }
+            if (!twice) {
+                said.push(mine);
+                text.append(mine);
+                text.append("\n");
+            }
+        }
+        for (mine in own.view().trimEnd().split("\n")) {
+            var there = mine.startsWith("#");
+            for (s in said.view()) {
+                there = there || s == mine;
+            }
+            if (!there) {
+                text.append(mine);
+                text.append("\n");
+            }
+        }
+        return text;
+    }
+
+    /// Whether the desktop is dark now.
+    public fn dark(borrow this, hour: u32) -> bool => this.look == 1 || (this.look == 2 && (hour >= 19 || hour < 7));
+
+    public fn theme(borrow this) -> Theme => Theme.of(this.dark(Clock.localNow().time().hour()), this.accent);
+}
+
+/// The line of `own` that says the same as `line` does. Null for a note, and for what we don't know.
+fn lineOf<region r>(own: StringView<r>, line: StringView) -> StringView<r>? {
+    let at = line.indexOf("=") ?? { return null; };
+    let name = line[..at].trim();
+    for (mine in own.split("\n")) {
+        if (!mine.startsWith("#") && mine.indexOf("=") is Some(end) && mine[..end] == name) {
+            return Some(mine);
+        }
+    }
+    return null;
+}
+
+/// What a link names in the end, so that the file is replaced and not the link.
+fn behindLinks(path: StringView) -> String {
+    var at = String.from(path);
+    for (_ in 0..8) {
+        let Ok(to) = File.readSymbolicLink(at.view()) else { break; };
+        let name = to.view().toUtf8() ?? { break; };
+        var next = String.from("");
+        if (!name.startsWith("/") && at.view().lastIndexOf("/") is Some(end)) {
+            next.append(at.view()[..end + 1]);
+        }
+        next.append(name);
+        at = next;
+    }
+    return at;
+}
+
+/// Where the file is: the person's own, or COSMO_DESKTOP_CHOICES.
+public fn choicesPath() -> String {
+    if (Environment.variable("COSMO_DESKTOP_CHOICES") is Some(path)) {
+        return String.from(path);
+    }
+    var path = String.from("");
+    if (Environment.variable("XDG_CONFIG_HOME") is Some(place) && place.startsWith("/")) {
+        path.append(place);
+    } else {
+        path.append(Environment.variable("HOME") ?? "/root");
+        path.append("/.config");
+    }
+    path.append("/cosmo/desktop.conf");
+    return path;
+}
+
+/// The choices, read again when their file has changed.
+public struct ChoiceFile {
+    path: String;
+    at: UnixTime?;
+    next: u64;
+    public now: Choices;
+
+    public fn create() -> ChoiceFile {
+        var k = ChoiceFile { path: choicesPath(), at: null, next: 0, now: Choices.usual() };
+        let _ = k.look();
+        return k;
+    }
+
+    /// What the file says now, for who is about to change it.
+    public fn latest(borrow mut this) -> Choices {
+        this.next = 0;
+        let _ = this.look();
+        return this.now;
+    }
+
+    /// True when they are others than before. It looks at the file once a second at most.
+    public fn look(borrow mut this) -> bool {
+        let time = Timer.now();
+        if (time < this.next) {
+            return false;
+        }
+        this.next = time + 1000;
+        let at = match (File.modified(this.path.view())) {
+            Ok(t) => Some(t),
+            Err(_) => null,
+        };
+        if (at == this.at) {
+            return false;
+        }
+        this.at = at;
+        let bytes = fileBytes(this.path.view());
+        let c = Choices.parse(StringView.fromUtf8(bytes.view()) ?? "");
+        let other = c != this.now;
+        this.now = c;
+        return other;
+    }
+
+    /// Keeps other choices, in the file too. False when that cannot be written.
+    public fn keep(borrow mut this, c: Choices) -> bool {
+        this.now = c;
+        let real = behindLinks(this.path.view());
+        let path = real.view();
+        let old = fileBytes(path);
+        if (path.lastIndexOf("/") is Some(end)) {
+            var place = path[..end];
+            if (place.lastIndexOf("/") is Some(above)) {
+                let _ = Directory.create(place[..above]);
+            }
+            let _ = Directory.create(place);
+        }
+        let replaced = match (FileReplacement.create(path)) {
+            Ok(r) => {
+                var file = r;
+                if (file.write(c.textIn(StringView.fromUtf8(old.view()) ?? "").bytes()) is Err(_)) {
+                    file.discard();
+                    false
+                } else {
+                    file.commit() is Ok(_)
+                }
+            }
+            Err(_) => false,
+        };
+        return replaced;
+    }
+}

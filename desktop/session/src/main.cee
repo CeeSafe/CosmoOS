@@ -1,0 +1,548 @@
+// main.cee - cosmo-desktop: the desktop of CosmoOS.
+//
+// One loop serves everything: it waits for a program, the keyboard or the pointer, does what they ask, and draws what
+// changed, at most once in FRAME thousandths of a second. When nothing changes it sleeps.
+
+import cosmo_keys;
+import cosmo_look;
+import cosmo_wire;
+
+const FRAME: u64 = 16;
+/// How long leaving waits for windows to close, in thousandths of a second. Whoever kept a window open wants to stay.
+const PATIENCE: u64 = 30000;
+/// The room under a maximized window, for the dock.
+const FOOT: i32 = 84;
+
+struct Desktop<region r> {
+    desk: Desk;
+    paint: Paint;
+    screen: Screen;
+    shell: Shell<r>;
+    pointerAt: Rect;
+    pointerKey: u64;
+    minute: i64;
+    last: u64;   // when the last picture was shown
+    moved: bool; // something happened since
+    larger: bool; // the screen is larger than the memory that the pictures lie in
+    quit: bool;
+    choices: ChoiceFile;
+    partX: i64; // hundredths of a dot of the pointer's way
+    partY: i64;
+
+    /// The pictures take the screen's size.
+    fn fit(borrow mut this) {
+        this.paint.resize(this.desk.width, this.desk.height);
+        this.shell.wall(mut this.paint.wall);
+        this.desk.damage.add(this.desk.screen());
+    }
+
+    fn redraw(borrow mut this) {
+        this.desk.damage.add(this.desk.screen());
+        this.shell.sheet.redraw();
+        this.shell.stale = true;
+        for (i in 0..this.paint.glass.length) {
+            this.paint.glass[i].fresh = false;
+        }
+    }
+
+    // ---- What the hands do ----
+
+    fn take(borrow mut this, e: Event) {
+        match (e) {
+            Event.Moves(dx, dy) => {
+                // Hundredths of a dot that the speed leaves are kept for the next move.
+                let speed = this.choices.now.speed as i64;
+                this.partX += dx as i64 * speed;
+                this.partY += dy as i64 * speed;
+                let x = this.partX / 100;
+                let y = this.partY / 100;
+                this.partX -= x * 100;
+                this.partY -= y * 100;
+                this.pointTo(this.desk.x.saturatingAdd(saturatingTruncate<i32>(x)), this.desk.y.saturatingAdd(saturatingTruncate<i32>(y)));
+            }
+            Event.Place(x, y) => { this.pointTo(x, y); }
+            Event.Button(number, down) => {
+                if (this.desk.held == 0 && this.shell.covers(this.desk.x, this.desk.y)) {
+                    this.shell.button(number, down);
+                } else {
+                    this.desk.button(number, down);
+                }
+            }
+            Event.Wheel(turned) => {
+                let notches = if (this.choices.now.natural) 0i32.saturatingSub(turned) else turned;
+                if (this.desk.covered) {
+                    this.shell.wheel(notches);
+                } else {
+                    this.desk.wheel(0, notches);
+                }
+            }
+            Event.Key(number, down) => { this.key(number, down); }
+            Event.Size(w, h) => {
+                if (w >= 320 && h >= 200 && w <= SIDE_MOST && h <= SIDE_MOST && (w != this.desk.width || h != this.desk.height)) {
+                    this.larger = !this.shell.resize(w, h);
+                    this.desk.resized(w, h);
+                    if (!this.larger) {
+                        this.fit();
+                    }
+                } else {
+                    this.desk.damage.add(this.desk.screen()); // the same, but black
+                }
+            }
+            Event.Shot(path) => { writeShot(path.view(), borrow this.paint.frame, this.paint.width, this.paint.height); }
+            Event.Redraw => { this.redraw(); }
+            Event.Quit => { this.quit = true; }
+        }
+    }
+
+    fn pointTo(borrow mut this, x: i32, y: i32) {
+        let nx = x.max(0).min(this.desk.width - 1);
+        let ny = y.max(0).min(this.desk.height - 1);
+        this.desk.covered = this.desk.held == 0 && this.shell.covers(nx, ny);
+        this.shell.point(nx, ny, this.desk.covered);
+        this.desk.moveTo(nx, ny);
+    }
+
+    /// A key: the desktop's own with Super, or for the launcher while it is open, and else the front window's.
+    fn key(borrow mut this, number: u32, down: bool) {
+        let changed = this.desk.track(number, down);
+        let held = this.desk.modifiers;
+        for (i in 0..this.desk.eaten.length) {
+            if (this.desk.eaten[i] == number) {
+                if (!down) {
+                    let _ = this.desk.eaten.swapRemove(i);
+                }
+                return;
+            }
+        }
+        if (down) {
+            this.desk.eaten.push(number); // before it is done, which may give the keys to another window
+            if (this.shortcut(number, held) || this.shell.key(number, held | this.desk.locks, this.desk.layout)) {
+                return;
+            }
+            let _ = this.desk.eaten.pop();
+        }
+        this.desk.key(number, down, changed);
+    }
+
+    /// The desktop's own keys. True when it was one.
+    fn shortcut(borrow mut this, number: u32, held: u32) -> bool {
+        if ((held & SUPER) == 0) {
+            return false;
+        }
+        match (number) {
+            57 => { this.ask(Ask.Open(if (this.shell.state.menu == Menu.Launcher) Menu.None else Menu.Launcher)); }
+            15 => { this.nextWindow(); }
+            16 => { this.ask(if ((held & SHIFT) != 0) Ask.Leave else Ask.Quit); }
+            17 => { this.ask(Ask.Close); }
+            33 => { this.ask(Ask.Fill); }
+            35 => { this.ask(Ask.Hide); }
+            50 => { this.ask(Ask.Zoom); }
+            _ => { return false; }
+        }
+        return true;
+    }
+
+    /// Does what the person chose (Settings).
+    fn follow(borrow mut this) {
+        let c = this.choices.now;
+        let dark = c.dark(Clock.localNow().time().hour());
+        this.desk.setLayout(c.layout as usize);
+        this.desk.setRepeat(c.first, c.every);
+        let icon = round<f32>(c.icon);
+        if (dark != this.shell.state.dark || c.accent != this.shell.state.accent || icon != this.shell.state.icon) {
+            this.shell.state.dark = dark;
+            this.shell.state.accent = c.accent;
+            this.shell.state.icon = icon;
+            this.redraw();
+        }
+    }
+
+    fn nextWindow(borrow mut this) {
+        // The lowest window that is shown comes up, so that pressing it again goes round them all.
+        for (w in this.desk.order.view()) {
+            if (this.desk.windows.get(w) is Some(one) && one.shown && !one.minimized) {
+                this.desk.bring(w);
+                return;
+            }
+        }
+    }
+
+    fn ask(borrow mut this, a: Ask) {
+        let front = this.desk.focus;
+        match (a) {
+            Ask.Open(menu) => { this.shell.open(menu); }
+            Ask.Run(i) => {
+                if (i < this.shell.state.apps.length) {
+                    launch(this.shell.state.apps[i].run.view());
+                }
+            }
+            Ask.Pick(i) => { this.pick(i); }
+            Ask.Bring(i) => {
+                if (i < this.shell.state.windows.length) {
+                    this.desk.bring(this.shell.state.windows[i].window);
+                }
+            }
+            Ask.Hide => {
+                if (front is Some(w)) {
+                    this.desk.minimize(w);
+                }
+            }
+            Ask.Zoom => {
+                if (front is Some(w)) {
+                    let on = if (this.desk.windows.get(w) is Some(one)) !one.maximized else false;
+                    this.desk.maximize(w, on);
+                }
+            }
+            Ask.Fill => {
+                if (front is Some(w)) {
+                    let on = if (this.desk.windows.get(w) is Some(one)) !one.full else false;
+                    this.desk.fill(w, on);
+                }
+            }
+            Ask.Close => {
+                if (front is Some(w)) {
+                    this.desk.closeWindow(w);
+                }
+            }
+            Ask.Quit => {
+                if (front is Some(w) && this.desk.windows.get(w) is Some(one)) {
+                    let c = one.client;
+                    for (v in this.desk.order.clone().view()) {
+                        if (this.desk.windows.get(v) is Some(other) && other.client == c) {
+                            this.desk.closeWindow(v);
+                        }
+                    }
+                }
+            }
+            Ask.Layout(i) => {
+                var c = this.choices.latest();
+                c.layout = truncate<u32>(i);
+                let _ = this.choices.keep(c);
+                this.follow();
+            }
+            Ask.Leave | Ask.Restart | Ask.PowerOff => {
+                // The windows are asked to close, as their programs may have something to keep, and it is done when the
+                // last has gone. Asked for a second time it waits no longer.
+                if (this.shell.state.ending is Some(_) || this.desk.order.length == 0) {
+                    this.end(a);
+                } else {
+                    this.shell.state.ending = Some(a);
+                    this.shell.state.endingBy = Timer.now() + PATIENCE;
+                    for (w in this.desk.order.clone().view()) {
+                        this.desk.closeWindow(w);
+                    }
+                }
+            }
+        }
+    }
+
+    fn end(borrow mut this, a: Ask) {
+        this.shell.state.ending = null;
+        match (a) {
+            Ask.Restart => { launch("reboot"); }
+            Ask.PowerOff => { launch("poweroff"); }
+            _ => { this.quit = true; }
+        }
+    }
+
+    /// A press on the dock: the program's window comes up, or goes when it is in front, and with none it is started.
+    fn pick(borrow mut this, i: usize) {
+        let known = this.shell.state.apps.length;
+        if (i >= known + this.shell.state.strays.length) {
+            return;
+        }
+        let id = this.shell.state.docked(i).id.view();
+        for (k in 0..this.shell.state.windows.length) {
+            let one = borrow this.shell.state.windows[k];
+            if (one.app.view() == id) {
+                if (one.front && !one.hidden) {
+                    this.desk.minimize(one.window);
+                } else {
+                    this.desk.bring(one.window);
+                }
+                return;
+            }
+        }
+        if (i < known) {
+            launch(this.shell.state.apps[i].run.view());
+        }
+    }
+
+    // ---- The picture ----
+
+    /// What the shell shows of the windows and the time. The shell is drawn again only when it differs.
+    fn tell(borrow mut this) {
+        if (this.choices.look()) {
+            this.follow();
+        }
+        var windows = Vector<Shown>.create();
+        var quiet = false;
+        for (w in this.desk.order.view()) {
+            let one = this.desk.windows.get(w) ?? { continue; };
+            if (one.shown) {
+                quiet = one.full && !one.minimized;
+                windows.push(Shown {
+                    window: w, title: one.title.clone(), app: one.app.clone(), hidden: one.minimized, front: this.desk.focus == w,
+                });
+            }
+        }
+        this.shell.told(windows, quiet, this.desk.layout);
+        let now = Clock.localNow();
+        let minute = now.unixSeconds() / 60;
+        if (minute != this.minute) {
+            this.minute = minute;
+            this.shell.state.clock = clockText(now);
+            this.follow(); // the evening may have come
+            this.shell.stale = true;
+        }
+    }
+
+    /// Draws a title bar anew where it says something else.
+    fn bars(borrow mut this) {
+        for (w in this.desk.order.view()) {
+            let frame = this.desk.frameOf(w);
+            let front = this.desk.focus == w;
+            let lit = this.desk.lit == w;
+            let one = this.desk.windows.getMut(w) ?? { continue; };
+            if (!one.shown || !one.framed || one.full || frame.w <= 0) {
+                continue;
+            }
+            var key: u64 = 14695981039346656037;
+            for (b in one.title.bytes()) {
+                key = (key ^ b as u64).wrappingMul(1099511628211);
+            }
+            for (v in [truncate<u64>(frame.w as i64), front as u64, lit as u64, this.shell.state.dark as u64]) {
+                key = (key ^ v).wrappingMul(1099511628211);
+            }
+            if (one.barFor != key || one.bar.length == 0) {
+                one.barFor = key;
+                this.shell.bar(one.title.view(), frame.w, front, lit, mut one.bar);
+                this.desk.damage.add(Rect.of(frame.x, frame.y, frame.w, BAR).with(this.desk.screen()));
+            }
+        }
+    }
+
+    /// Draws all that is new and shows it.
+    fn draw(borrow mut this) {
+        if (this.larger) {
+            return; // the pictures are smaller than the screen: the next Desktop draws it
+        }
+        this.tell();
+        this.bars();
+        this.shell.draw(mut this.paint);
+        for (a in replace(mut this.shell.asks, Vector<Ask>.create()).view()) {
+            this.ask(a);
+        }
+        // The pointer: its picture, where it was and where it is.
+        var own = Vector<u32>.create();
+        var at = Rect.none();
+        var shape: usize = 0;
+        match (this.desk.cursor) {
+            Cursor.Hidden => {}
+            Cursor.Shape(which) => {
+                shape = this.shell.arrow(if (this.desk.covered) 1 else which);
+                let arrow = borrow this.shell.arrows[shape];
+                at = Rect.of(this.desk.x - arrow.hx, this.desk.y - arrow.hy, arrow.w, arrow.h);
+            }
+            Cursor.Picture(s, hx, hy) => {
+                if (this.desk.surfaces.get(s) is Some(one) && one.w == one.bw && one.h == one.bh && one.w > 0) {
+                    own = one.pixels.clone();
+                    at = Rect.of(this.desk.x - hx, this.desk.y - hy, one.w, one.h);
+                }
+            }
+        }
+        let key = if (own.length > 0) dotsKey(own.view()) else shape as u64;
+        if (at != this.pointerAt || key != this.pointerKey) {
+            this.paint.news.add(this.pointerAt);
+            this.paint.news.add(at);
+            this.pointerAt = at;
+            this.pointerKey = key;
+        }
+        let changed = replace(mut this.desk.damage.parts, Vector<Rect>.create());
+        var out = Vector<Rect>.create();
+        let dots = if (own.length > 0) own.view() else this.shell.arrows[shape].dots.view();
+        this.paint.draw(borrow this.desk, borrow changed, borrow Pointing { at: at, dots: dots }, mut out);
+        for (part in out.view()) {
+            this.screen.show(borrow this.paint.frame, part);
+        }
+        this.desk.shown();
+        this.last = Timer.now();
+        this.moved = false;
+    }
+}
+
+fn dotsKey(dots: Slice<u32>) -> u64 {
+    var key: u64 = 14695981039346656037;
+    for (d in dots) {
+        key = (key ^ d as u64).wrappingMul(1099511628211);
+    }
+    return key;
+}
+
+/// What stays when the pictures need more memory than they were given.
+struct Kept {
+    desk: Desk;
+    screen: Screen;
+    state: ShellState;
+    listener: OwnedFile;
+    control: OwnedFile?;
+    tester: OwnedFile?;
+}
+
+/// Runs the desktop until it is told to end (null), or the screen grows over the memory that this one was given. `failed`
+/// when it could not start.
+fn serve(kept: Kept, failed: borrow mut bool) -> Kept? {
+    let Kept { desk, screen, state, listener, control, tester } = kept;
+    var guide = tester;
+    let width = desk.width;
+    let height = desk.height;
+    let fonts = fontDirectory();
+    var memory = Memory.create(truncate<usize>(width), truncate<usize>(height), 2048, 262144, 1400000);
+    let room = FixedBufferAllocator.over(mut memory.small.viewMut());
+    var narrow = Memory.create(truncate<usize>(width), truncate<usize>(BAR), 256, 65536, 1400000);
+    let nook = FixedBufferAllocator.over(mut narrow.small.viewMut());
+    var sheet = Board.over(room, mut memory.large) ?? { return null; };
+    var strip = Board.over(nook, mut narrow.large) ?? { return null; };
+    if (!sheet.loadFonts(fonts) || !strip.loadFonts(fonts)) {
+        Console.writeErrorLine("cosmo-desktop: its fonts are missing");
+        failed = true;
+        return null;
+    }
+    var d = Desktop {
+        desk: desk, paint: Paint.create(width, height), screen: screen, shell: Shell.over(state, sheet, strip, width, height),
+        pointerAt: Rect.none(), pointerKey: 0, minute: 0, last: 0, moved: true, larger: false, quit: false,
+        choices: ChoiceFile.create(), partX: 0, partY: 0,
+    };
+    d.follow();
+    d.fit();
+    var waits = Vector<Waited>.create();
+    var events = Vector<Event>.create();
+    var answer = false;
+    var more = false;   // a client has not had all of its requests done
+    var deaf: u64 = 0;  // until when nobody new is let in, since there was no file for the last
+    while (!d.quit && !d.larger) {
+        waits.clear();
+        waits.push(Waited.on(if (Timer.now() < deaf) -1 else listener.fd, false));
+        waits.push(Waited.on(d.screen.inputFd(), false));
+        waits.push(Waited.on(match (borrow control) { Some(f) => f.fd, null => -1, }, false));
+        waits.push(Waited.on(match (borrow guide) { Some(f) => f.fd, null => -1, }, false));
+        for (c in d.desk.everyone.view()) {
+            let client = d.desk.clients.get(c) ?? { continue; };
+            waits.push(Waited.on(client.link.fd(), client.link.waits()));
+        }
+        let now = Timer.now();
+        let busy = d.desk.damage.parts.length > 0 || d.desk.drawn.length > 0 || d.shell.stale || d.moved;
+        // The next picture: soon when something is new, and else when the shell or the clock wants one.
+        let next = if (busy) d.last + FRAME else d.shell.due.min(now + 1000);
+        waitFor(mut waits, truncate<i32>(truncate<i64>(if (next > now && !more) (next - now).min(1000) else 0)));
+
+        events.clear();
+        if (waits[1].ready()) {
+            d.screen.hear(mut events);
+        }
+        if (waits[2].ready()) {
+            guide = match (borrow control) { Some(f) => acceptOne(f), null => null, };
+        }
+        if (waits[3].ready()) {
+            var line = [0u8; 1024];
+            let n = readBytes(waits[3].fd, mut line[..]);
+            if (n == 0) {
+                guide = null;
+            } else {
+                d.screen.told(line[0..n], mut events);
+                answer = true;
+            }
+        }
+        let everyone = d.desk.everyone.clone();
+        for (i in 0..everyone.length) {
+            if (!waits[i + 4].ready()) {
+                continue;
+            }
+            if (d.desk.clients.getMut(everyone[i]) is Some(client)) {
+                if (!client.link.holds() && !client.link.receive()) {
+                    client.gone = true;
+                }
+            }
+            d.moved = true;
+        }
+        more = false;
+        for (c in everyone.view()) {
+            more = d.desk.listen(c) || more;
+        }
+        if (waits[0].ready()) {
+            var some = false;
+            while (acceptOne(borrow listener) is Some(file)) {
+                d.desk.welcome(file);
+                some = true;
+            }
+            if (!some) {
+                deaf = Timer.now() + 1000;
+            }
+        }
+        while (events.length > 0) {
+            if (answer) {
+                d.draw(); // a test sees the effect of each line in the next
+            }
+            d.take(events.remove(0));
+            d.moved = true;
+        }
+        d.desk.sweep();
+        if (d.shell.state.ending is Some(a)) {
+            if (d.desk.order.length == 0) {
+                d.end(a);
+            } else if (Timer.now() > d.shell.state.endingBy) {
+                d.shell.state.ending = null;
+            }
+        }
+        if (answer || Timer.now() >= d.last + FRAME) {
+            d.draw();
+        }
+        for (c in d.desk.everyone.view()) {
+            if (d.desk.clients.getMut(c) is Some(client)) {
+                if (!client.link.flush() || client.link.broken) {
+                    client.gone = true; // it does not read what it asked for, or has left
+                    d.moved = true;
+                }
+            }
+        }
+        if (answer) {
+            answer = false;
+            if (borrow guide is Some(f)) {
+                writeText(f.fd, "ok\n");
+            }
+        }
+    }
+    if (d.quit) {
+        return null;
+    }
+    return Some(Kept { desk: d.desk, screen: d.screen, state: d.shell.state, listener: listener, control: control, tester: guide });
+}
+
+fn main() -> i32 {
+    let screen = Screen.take() ?? {
+        Console.writeErrorLine("cosmo-desktop: there is no screen, or another program has it");
+        return 1;
+    };
+    let place = Environment.variable("XDG_RUNTIME_DIR") ?? "/tmp";
+    var path = String.from(place);
+    path.append("/wayland-0");
+    let listener = listenAt(path.view()) ?? {
+        Console.writeErrorLine("cosmo-desktop: no socket for programs in XDG_RUNTIME_DIR");
+        return 1;
+    };
+    // The programs that the dock starts find the desktop so.
+    let _ = Environment.setVariable("XDG_RUNTIME_DIR", place);
+    let _ = Environment.setVariable("WAYLAND_DISPLAY", "wayland-0");
+    let _ = Environment.setVariable("XDG_SESSION_TYPE", "wayland");
+    let control = match (Environment.variable("COSMO_DESKTOP_CONTROL")) { Some(at) => listenAt(at), null => null, };
+    var state = ShellState.create();
+    state.apps = findApps(Environment.variable("COSMO_DESKTOP_APPLICATIONS") ?? APPLICATIONS);
+    var desk = Desk.create(screen.width, screen.height);
+    desk.foot = FOOT;
+    var kept: Kept? = Some(Kept { desk: desk, screen: screen, state: state, listener: listener, control: control, tester: null });
+    var failed = false;
+    while (replace(mut kept, null) is Some(k)) {
+        kept = serve(k, mut failed);
+    }
+    return if (failed) 1 else 0;
+}

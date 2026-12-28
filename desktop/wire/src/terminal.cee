@@ -1,0 +1,120 @@
+// terminal.cee - What the desktop's programs ask of the system beside the wire: a pseudo-terminal, and what a directory allows.
+
+@header("sys/syscall.h", "unistd.h")
+extern "C" {
+    fn setsid() -> i32;
+    fn dup2(from: i32, to: i32) -> i32;
+    fn execl(path: *CChar, name: *CChar, ...) -> i32;
+    @cvalue("SYS_ioctl")
+    const SYS_IOCTL: i64;
+    @cvalue("SYS_renameat2")
+    const SYS_RENAMEAT2: i64;
+    @cvalue("SYS_faccessat")
+    const SYS_FACCESSAT: i64;
+    @cvalue("SYS_openat")
+    const SYS_OPENAT: i64;
+}
+
+// Linux's numbers.
+const AT_FDCWD: i64 = -100;
+const TIOCSPTLCK: i64 = 0x40045431;
+const TIOCGPTN: i64 = 0x80045430;
+const TIOCSWINSZ: i64 = 0x5414;
+const TIOCSCTTY: i64 = 0x540e;
+const MASTER_FLAGS: i64 = 0o2004402; // O_RDWR, O_NOCTTY, O_NONBLOCK, O_CLOEXEC
+
+/// The terminal's own end, and the number N of the program's, /dev/pts/N.
+public struct Pty {
+    public file: OwnedFile;
+    public number: u32;
+
+    /// Safety: a path that ends in a zero byte; two numbers of this frame's.
+    public fn open() -> Pty? {
+        let fd = truncate<i32>(unsafe { syscall(SYS_OPENAT, AT_FDCWD, c"/dev/ptmx".ptr(), MASTER_FLAGS, 0i64) });
+        if (fd < 0) {
+            return null;
+        }
+        let file = OwnedFile.of(fd);
+        let unlocked = [0i32; 1];
+        var number = [0u32; 1];
+        var failed = true;
+        unsafe {
+            failed = syscall(SYS_IOCTL, fd as i64, TIOCSPTLCK, unlocked[..].ptr) != 0 ||
+                syscall(SYS_IOCTL, fd as i64, TIOCGPTN, number[..].ptr) != 0;
+        }
+        return if (failed) null else Some(Pty { file: file, number: number[0] });
+    }
+
+    /// The terminal ends, and the system hangs up on the programs that it has.
+    public fn close(this) {}
+
+    /// How large the terminal is, in characters and in dots; its programs are told.
+    ///
+    /// Safety: a struct winsize, four u16.
+    public fn setSize(borrow this, columns: usize, rows: usize, width: i32, height: i32) {
+        let size = [truncate<u16>(rows), truncate<u16>(columns), truncate<u16>(truncate<u32>(width)), truncate<u16>(truncate<u32>(height))];
+        let _ = unsafe { syscall(SYS_IOCTL, this.file.fd as i64, TIOCSWINSZ, size[..].ptr) };
+    }
+
+    /// Writes to the program as much as the terminal takes now, and says how much that was.
+    ///
+    /// Safety: the slice's own memory.
+    public fn send(borrow this, bytes: Slice<u8>) -> usize {
+        let n = unsafe { write(this.file.fd, bytes.ptr as *void, bytes.length) };
+        return if (n < 0) 0 else truncate<usize>(n);
+    }
+}
+
+/// Makes the terminal at `path` this process's own, and this process the program at `shell`, which is told that its name
+/// is `name`, and to do `line` when there is one. Comes back only when that fails.
+///
+/// Safety: texts that end in a zero byte.
+public fn becomeShell(path: CStr, shell: CStr, name: CStr, line: CStr?) {
+    // Every signal does what is usual. A desktop that a script started beside itself was started with Control C ignored,
+    // which stays so in all that it starts.
+    for (s in 1i64..32) {
+        signalDo(s, 0);
+    }
+    unsafe {
+        let _ = setsid();
+        let fd = truncate<i32>(syscall(SYS_OPENAT, AT_FDCWD, path.ptr(), 2i64, 0i64));
+        if (fd < 0 || syscall(SYS_IOCTL, fd as i64, TIOCSCTTY, 0i64) != 0) {
+            return;
+        }
+        for (i in 0i32..3) {
+            let _ = dup2(fd, i);
+        }
+        if (fd > 2) {
+            let _ = closeFile(fd);
+        }
+        if (line is Some(words)) {
+            let _ = execl(shell.ptr(), name.ptr(), c"-c".ptr(), words.ptr(), 0 as *CChar);
+        } else {
+            let _ = execl(shell.ptr(), name.ptr(), 0 as *CChar);
+        }
+    }
+}
+
+/// Whether this process may make and remove names in the directory `place`: false too where the disk can only be read.
+///
+/// Safety: a path that ends in a zero byte.
+public fn mayChange(place: StringView) -> bool {
+    var path = String.from(place);
+    path.append("\0");
+    let name = CStr.fromBytesWithNul(path.bytes()) ?? { return false; };
+    return unsafe { syscall(SYS_FACCESSAT, AT_FDCWD, name.ptr(), 2i64) } == 0;
+}
+
+/// Gives a file another name, where nothing has that one yet: false when something has, and where the disk cannot say.
+///
+/// Safety: two paths that end in a zero byte each.
+public fn renamedToNew(from: StringView, to: StringView) -> bool {
+    var old = String.from(from);
+    old.append("\0");
+    var new = String.from(to);
+    new.append("\0");
+    let a = CStr.fromBytesWithNul(old.bytes()) ?? { return false; };
+    let b = CStr.fromBytesWithNul(new.bytes()) ?? { return false; };
+    let noReplace: i64 = 1;
+    return unsafe { syscall(SYS_RENAMEAT2, AT_FDCWD, a.ptr(), AT_FDCWD, b.ptr(), noReplace) } == 0;
+}

@@ -1,0 +1,11 @@
+[package]
+name = "cosmo_window"
+version = "0.1.0"
+kind = "library"
+ceesafec = ">=0.95.132"
+out-of-memory = "panic"
+
+[dependencies]
+cosmo_wire = { path = "../wire" }
+cosmo_keys = { path = "../keyboard" }
+cosmo_look = { path = "../look" }

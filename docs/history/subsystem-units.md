@@ -5647,6 +5647,16 @@ See the [history index](README.md).
   - `make test-display`, check h; `tests/host/test_screen.c`; `screentest`.
   - Backlog DRV-16, its first part, and DRV-37 narrowed. Report:
     `docs/audit/2026-12-28-screen-any-report.md`.
+- **Files and Settings** (2026-12-28, `desktop-apps`):
+  - `desktop/files` and `desktop/settings`, in the package `desktop`: folders, copies and a trash; the desktop's
+    look, the keyboard, the pointer, and what the machine is.
+  - `make test-desktop`, steps c and d; `make test-desktop-host`.
+  - Backlog DRV-16 narrowed. Report: `docs/audit/2026-12-28-desktop-apps-report.md`.
+- **A desktop** (2026-12-28, `desktop`):
+  - `desktop/`, the package `desktop`: `cosmo-desktop`, a Wayland server in CeeSafe that draws
+    a menu bar, a dock and windows with CeeUI, by the processor; a Terminal.
+  - `make test-desktop` (in CosmoOS, by what the screen shows), `make test-desktop-host`.
+  - Backlog DRV-16 narrowed. Report: `docs/audit/2026-12-28-desktop-report.md`.
 - **A seek in `/dev/null`** (2026-12-26, `null-seek`):
   - `lseek` on `/dev/null`, `/dev/zero`, `/dev/full` and the random devices answers 0, as on
     Linux, where it refused: `chrdev_ops.rewinds`.
@@ -5679,12 +5689,22 @@ See the [history index](README.md).
     in, its scripts and its library.
   - `make test-ports`, step l (`tests/perlport/check.pl`).
   - Report: `docs/audit/2026-12-24-perl-package-report.md`.
+- **Waking on two words** (2026-12-28, `futex-wake-op`):
+  - LX-51: `FUTEX_WAKE_OP` was missing, and programs made with Qt stopped before their first window.
+  - `swap_user_word`: a compare and exchange of a word of the user's.
+  - `lxtest`'s `wake_op_tests`, `tools/futex-wake-op-probe.py`.
+  - docs/audit/2026-12-28-futex-wake-op-report.md
 - **MSR values that the CPU refuses** (2026-12-28, `guest-msr-check`):
   - A guest's bad value for LSTAR, CSTAR, SFMASK, KERNEL_GS_BASE, TSC_AUX or XCR0 is its
     own #GP; under VT-x it stopped the host.
   - Self-test `hv-guest-msr` (`guest_msr.S`); `tools/guest-msr-probe.py`.
   - Backlog VIRT-16 closed; VIRT-17 and VIRT-18 opened. Report:
     `docs/audit/2026-12-28-guest-msr-report.md`.
+- **Long files in memory** (2026-12-28, `memory-files`):
+  - VFS-24: a Wayland terminal's 512 MiB file, of which it writes a small part, was refused at 64 MiB.
+  - Shared memory may take half of the computer's; holes of a file in memory take none, and one can be punched.
+  - `lxtest`'s `memory_file_tests`, `test_pagecache`'s `holes`, `tools/memory-files-probe.py`.
+  - docs/audit/2026-12-28-memory-files-report.md
 - **STAR too** (2026-12-28, `guest-star`):
   - A guest's STAR that an Intel CPU refuses is the guest's #GP; it stopped the host, which
     `guest-msr-check` had missed. A guest's MSR that the rules miss now fails the vCPU's
