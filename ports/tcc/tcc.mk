@@ -27,7 +27,7 @@ TCC_CPU    := $(if $(filter aarch64,$(ARCH)),arm64,x86_64)
 # wchar_t is unsigned int, as musl has it, not tcc's int. And a device named
 # as the output is written to, not replaced; and kbuild's -Wp,-MD,FILE is taken
 # as gcc takes it (README.md).
-TCC_PATCHES := $(addprefix $(ROOT)/ports/tcc/,armflush-clang.patch wchar-arm64.patch devnull.patch wp-md.patch paren-string.patch link-group.patch atomic-n.patch write-errors.patch)
+TCC_PATCHES := $(addprefix $(ROOT)/ports/tcc/,armflush-clang.patch wchar-arm64.patch devnull.patch wp-md.patch paren-string.patch link-group.patch gc-sections.patch atomic-n.patch write-errors.patch)
 
 $(TCC_TAR):
 	$(Q)$(PYTHON) $(ROOT)/scripts/fetch-pinned.py $@ $(TCC_SHA256) $(TCC_URL) \
