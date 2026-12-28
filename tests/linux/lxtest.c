@@ -660,6 +660,68 @@ static void seal_tests(void)
 }
 
 #if defined(__x86_64__)
+enum { NR_fallocate = 285 };
+#else
+enum { NR_fallocate = 47 };
+#endif
+
+/* What is only in memory takes as much of it as was written, however long the file is, and a hole gives it back: a
+ * terminal's 512 MiB of windows, and a file system of 16 pages, where each page counts. */
+static void memory_file_tests(void)
+{
+    enum { PAGE = 4096, HOLE = 3, ZERO = 16, LIMIT = 16 };
+    const long size = 512L << 20;
+    static char b[PAGE];
+    long fd = sc2(LX_memfd_create, "windows", 0);
+    CHECKV(fd >= 3 && sc2(LX_ftruncate, fd, size) == 0, fd);
+    long at = sc6(LX_mmap, 0, size, LX_PROT_READ | LX_PROT_WRITE, LX_MAP_SHARED, fd, 0);
+    CHECKV(at > 0, at);
+    if (at > 0) {
+        volatile char *m = (volatile char *)at;
+        m[0] = 'a', m[size - 1] = 'z';
+        for (long i = 0; i < 80; i++) /* a page in every 4 MiB */
+            m[i << 22 | 5] = (char)(i + 1);
+        CHECKV(sc4(LX_pread64, fd, b, 1, size - 1) == 1 && b[0] == 'z' && m[79L << 22 | 5] == 80, b[0]);
+        /* A hole below a mapping: both see zeros, and what is on either side stays. */
+        CHECKV(sc4(NR_fallocate, fd, HOLE, 100, 8L << 20) == 0 && m[0] == 'a' && m[5] == 1 && m[1L << 22 | 5] == 0, 0);
+        CHECKV(m[2L << 22 | 5] == 0 && m[3L << 22 | 5] == 4 && sc2(LX_munmap, at, size) == 0, 0);
+    }
+    CHECKV(sc2(LX_ftruncate, fd, 1L << 48) == -27 && sc1(LX_close, fd) == 0, 0); /* EFBIG: more than can be mapped */
+
+    CHECKV(sc3(LX_mkdirat, LX_AT_FDCWD, "/tmp/lxmem", 0755) == 0, 0);
+    CHECKV(sc5(LX_mount, "none", "/tmp/lxmem", "tmpfs", 0, "size=64k") == 0, 0);
+    fd = sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxmem/f", LX_O_RDWR | LX_O_CREAT, 0600);
+    CHECKV(fd >= 0 && sc2(LX_ftruncate, fd, 100L << 20) == 0, fd);
+    /* Reading what was never written takes nothing: forty pages of a hole, in a file system with room for sixteen. */
+    long zeros = 0;
+    for (long i = 0; i < 40; i++) {
+        b[7] = 1;
+        zeros += sc4(LX_pread64, fd, b, PAGE, i * PAGE) == PAGE && b[7] == 0;
+    }
+    CHECKV(zeros == 40, zeros);
+    long full = 0;
+    b[7] = 'x';
+    while (full < 2 * LIMIT && sc4(LX_pwrite64, fd, b, PAGE, full * PAGE) == PAGE)
+        full++;
+    CHECKV(full == LIMIT, full);
+    /* A program's own copy of a page stays when the file's goes; the page it only read is the file's. */
+    long own = sc6(LX_mmap, 0, 2 * PAGE, LX_PROT_READ | LX_PROT_WRITE, LX_MAP_PRIVATE, fd, 0);
+    volatile char *o = (volatile char *)own;
+    CHECKV(own > 0 && (o[8] = 'c') == 'c' && o[PAGE + 7] == 'x', own);
+    CHECKV(sc4(NR_fallocate, fd, HOLE, 0, 4 * PAGE) == 0 && o[7] == 'x' && o[8] == 'c', 0);
+    CHECKV(sc4(LX_pwrite64, fd, b, PAGE, 20 * PAGE) == PAGE && o[PAGE + 7] == 0, 0);
+    CHECKV(sc2(LX_munmap, own, 2 * PAGE) == 0, 0);
+    /* Parts of a page have zeros written over them, and a range of zeros is a hole that may be past the end. */
+    CHECKV(sc4(NR_fallocate, fd, HOLE, 4 * PAGE + 8, 2 * PAGE) == 0, 0);
+    CHECKV(sc4(LX_pread64, fd, b, 16, 4 * PAGE) == 16 && b[7] == 'x' && b[8] == 0, 0);
+    CHECKV(sc4(LX_pread64, fd, b, 16, 6 * PAGE) == 16 && b[7] == 0, 0);
+    CHECKV(sc4(NR_fallocate, fd, ZERO, 7 * PAGE, 100L << 20) == 0, 0);
+    CHECKV(sc4(LX_pread64, fd, b, 16, 8 * PAGE) == 16 && b[7] == 0, 0);
+    CHECKV(sc3(LX_lseek, fd, 0, 2) == (100L << 20) + 7 * PAGE && sc1(LX_close, fd) == 0, 0);
+    CHECKV(sc2(LX_umount2, "/tmp/lxmem", 0) == 0 && sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxmem", 0x200) == 0, 0);
+}
+
+#if defined(__x86_64__)
 enum { NR_setxattr = 188, NR_getxattr = 191, NR_listxattr = 194, NR_removexattr = 197 };
 #else
 enum { NR_setxattr = 5, NR_getxattr = 8, NR_listxattr = 11, NR_removexattr = 14 };
@@ -2522,6 +2584,7 @@ int main(int argc, char **argv)
         CHECKV(sc2(LX_fcntl, mfd, 1034) == 1 && sc3(LX_fcntl, mfd, 1033, 2) == -1, 0);   /* cannot be sealed */
         CHECKV(sc2(LX_fcntl, 0, 1034) == -22, 0);
         seal_tests();
+        memory_file_tests();
         char longname[300];
         for (int i = 0; i < 299; i++)
             longname[i] = 'a';

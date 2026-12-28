@@ -287,7 +287,7 @@ sizes" and "Smaller calls", has the rules.
 | 326 / 285 | `copy_file_range` | the same between two regular files | overlapping ranges of one file and any flag `-EINVAL`; a target opened `O_APPEND` `-EBADF` |
 | 295, 296 / 69, 70 | `preadv`, `pwritev` | each range as `pread64` and `pwrite64`, one after the other | not one atomic transfer |
 | 327, 328 / 286, 287 | `preadv2`, `pwritev2` | the same; an offset of -1 is the position; `RWF_DSYNC` and `RWF_SYNC` sync after a write | `RWF_NOWAIT`, `RWF_APPEND` and later flags `-EOPNOTSUPP` |
-| 285 / 47 | `fallocate` | mode 0 and `KEEP_SIZE`, `PUNCH_HOLE`, `ZERO_RANGE` | no space is set aside or given back (LX-35); other modes `-EOPNOTSUPP` |
+| 285 / 47 | `fallocate` | mode 0 and `KEEP_SIZE`, `PUNCH_HOLE`, `ZERO_RANGE` | no space is set aside, and a hole gives back memory but no disk space (LX-35); other modes `-EOPNOTSUPP` |
 | 76 / 45 | `truncate` | `vfs_truncate` | |
 | 221 / 223, 187 / 213 | `fadvise64`, `readahead` | the arguments checked | no effect |
 | 277 / 84, 306 / 267 | `sync_file_range`, `syncfs` | an `fsync`; `vfs_sync` | every filesystem is synced, not the descriptor's alone |

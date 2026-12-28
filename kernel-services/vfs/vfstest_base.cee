@@ -289,8 +289,8 @@ unsafe fn selftestPagecache(reason: *mut *CChar) -> bool {
         );
     }
     let pc = borrow Ptr.toBorrow(vn as *vnode).pc;
-    if (!(pc.nr_pages == 3 && pc.nr_dirty == 1)) { // holes read in clean
-        return failed(reason, "check failed: vn->pc.nr_pages == 3 && vn->pc.nr_dirty == 1 at line 251\0");
+    if (!(pc.nr_pages == 1 && pc.nr_dirty == 1)) { // reading a hole makes no page
+        return failed(reason, "check failed: vn->pc.nr_pages == 1 && vn->pc.nr_dirty == 1 at line 251\0");
     }
 
     // A write crossing a page boundary.

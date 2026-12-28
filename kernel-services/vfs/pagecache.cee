@@ -93,7 +93,7 @@ extern "C" {
     fn pmm_alloc_pages(order: u32, flags: u32) -> *mut page;
     fn pmm_free_pages(p: *mut page, order: u32);
     fn pmm_page_get(p: *mut page);
-    fn vm_file_map_truncate(m: *mut vm_file_map, keep: u64);
+    fn vm_file_map_truncate(m: *mut vm_file_map, keep: u64, stop: u64);
     fn vm_file_map_writeprotect(m: *mut vm_file_map, index: u64, n: u32);
     fn vm_file_map_exec_at(m: *mut vm_file_map, index: u64) -> bool;
     fn arch_mmu_sync_icache_kernel(va: usize, len: usize);
@@ -801,12 +801,19 @@ unsafe fn read(vn: *mut vnode, off: u64, buf: *mut void, len: usize) -> i64 {
     let want = if (len as u64 > size - off) truncate<usize>(size - off) else len;
     let out = buf as *mut u8;
     var done: usize = 0;
+    // A hole of a file that is only in memory is read without a page made for it, which nothing would let go again.
+    let store = (Ptr.toBorrow(Ptr.toBorrow(vn as *vnode).mnt as *mount).flags & MOUNT_CACHE_IS_STORE) != 0;
     reclaimIfNeeded();
     let lock = lockOf(pcOf(vn));
     mutex_lock(lock);
     while (done < want) {
         let pos = off + done as u64;
         let n = pieceOf(pos, want - done);
+        if (store && find(pcOf(vn), pos / PAGE_SIZE).isNull()) {
+            let _ = memset(out.add(done) as *mut void, 0, n);
+            done += n;
+            continue;
+        }
         var err = 0;
         let e = get(vn, pos / PAGE_SIZE, mut err);
         if (e.isNull()) {
@@ -1120,7 +1127,7 @@ unsafe fn truncateTo(vn: *mut vnode, size: u64) {
     let maps = mappingsOf(pc);
     var node = List.first(maps as *list_node);
     while (!node.isNull()) {
-        vm_file_map_truncate(mapOfLink(node), keep);
+        vm_file_map_truncate(mapOfLink(node), keep, U64_MAX);
         node = List.next(maps as *list_node, node);
     }
     for (b in 0..width(pc)) {
@@ -1138,6 +1145,46 @@ unsafe fn truncateTo(vn: *mut vnode, size: u64) {
         let e = find(pc, size / PAGE_SIZE);
         if (!e.isNull()) {
             let _ = memset(frameOf(e).add(truncate<usize>(tail)) as *mut void, 0, PAGE_BYTES - truncate<usize>(tail));
+        }
+    }
+    mutex_unlock(lockOf(pc));
+}
+
+/// Makes the pages `first` up to `stop` of a file that is only in memory a hole: their frames go back, and who reads or
+/// maps them finds zeros. A program's own copies of them, made by its writes through a private mapping, stay.
+/// Safety: `vn` is live on a mount whose store the cache is, and its lock held; no cache lock held.
+@export("pagecache_punch")
+unsafe fn punch(vn: *mut vnode, first: u64, stop: u64) {
+    if (first >= stop) {
+        return;
+    }
+    let pc = pcOf(vn);
+    mutex_lock(lockOf(pc));
+    // As truncateTo: the mappings, then the frames, and the mutex keeps a fault out from the one to the other.
+    let maps = mappingsOf(pc);
+    var node = List.first(maps as *list_node);
+    while (!node.isNull()) {
+        vm_file_map_truncate(mapOfLink(node), first, stop);
+        node = List.next(maps as *list_node, node);
+    }
+    if (stop - first <= width(pc)) {
+        for (index in first..stop) {
+            let e = find(pc, index);
+            if (!e.isNull()) {
+                removeEntry(pc, e);
+            }
+        }
+    } else {
+        for (b in 0..width(pc)) {
+            var e = headOf(pc, truncate<usize>(b));
+            while (!e.isNull()) {
+                let after = Ptr.toBorrow(e as *pc_entry).next;
+                let at = Ptr.toBorrow(e as *pc_entry).index;
+                if (at >= first && at < stop) {
+                    removeEntry(pc, e);
+                }
+                e = after;
+            }
         }
     }
     mutex_unlock(lockOf(pc));

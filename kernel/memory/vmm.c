@@ -2811,24 +2811,19 @@ int vm_user_msync(struct vm_space *space, uint64_t base, size_t size)
     return rc;
 }
 
-/*
- * The teardown of one record's pages from file index `keep` on, under the
- * cache mutex (pagecache_truncate). Regions are not unlinked -- the
- * mapping stays, and a touch past the end is SIGBUS from now on -- so
- * this cannot reuse the "no region can repopulate" argument of
- * user_range_teardown; what keeps a fault out is the mutex the caller
- * holds, which every install needs. Copy-on-write frames in the range go
- * too: the file no longer has those bytes.
+/* The teardown of one record's pages from file index `keep` on, up to `stop`, under the cache mutex. Regions are not
+ * unlinked -- the mapping stays -- so what keeps a fault out is that mutex, which every install needs. A file made
+ * shorter (`stop` UINT64_MAX) takes copy-on-write frames too: it has those bytes no longer. A hole leaves them.
  */
-void vm_file_map_truncate(struct vm_file_map *m, uint64_t keep)
+void vm_file_map_truncate(struct vm_file_map *m, uint64_t keep, uint64_t stop)
 {
+    bool hole = stop != UINT64_MAX;
     uint64_t keep_off = keep * PAGE_SIZE;
     if (keep_off >= m->off + m->size)
         return;
     vaddr_t lo = keep_off > m->off ? m->base + (keep_off - m->off) : m->base;
-    vaddr_t hi = m->base + m->size;
+    vaddr_t hi = m->base + (stop < (m->off + m->size) / PAGE_SIZE ? MAX(stop * PAGE_SIZE, m->off) - m->off : m->size);
     struct vm_space *space = m->space;
-
     for (vaddr_t va = lo; va < hi; va += TEARDOWN_CHUNK_PAGES * PAGE_SIZE) {
         size_t chunk = MIN((size_t)(TEARDOWN_CHUNK_PAGES * PAGE_SIZE), (size_t)(hi - va));
         struct page *frames[TEARDOWN_CHUNK_PAGES];
@@ -2841,10 +2836,13 @@ void vm_file_map_truncate(struct vm_file_map *m, uint64_t keep)
                 continue;   /* a piece since unmapped or remapped to something else */
             paddr_t pa;
             if (!arch_mmu_query(&space->mmu, p, &pa, NULL, NULL, NULL)) {
-                vm_swap_drop(space, p, PAGE_SIZE);
+                if (!hole)
+                    vm_swap_drop(space, p, PAGE_SIZE);
                 continue;
             }
             struct page *page = phys_to_page(pa);
+            if (hole && !(page->flags & PG_PAGECACHE))
+                continue;
             frames[n++] = page;
             frame_uncount(space, page);
             int rc = arch_mmu_unmap(&space->mmu, p, PAGE_SIZE);

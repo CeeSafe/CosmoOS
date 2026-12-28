@@ -35,8 +35,9 @@ void *calloc(size_t n, size_t size);
 void free(void *p);
 int printf(const char *fmt, ...);
 
-/* The digest of the C (pagecache.c, 2026-11-07), which the CeeSafe port gives. */
-#define PAGECACHE_DIGEST 0x1c24149eb69a9ee7ull
+/* The digest of the C (pagecache.c, 2026-11-07), which the CeeSafe port gave, was 0x1c24149eb69a9ee7; this is the port's
+ * since a file that is only in memory is read without a page made for each of its holes (2026-12-28). */
+#define PAGECACHE_DIGEST 0x77232d75b945a208ull
 #define ROUNDS 30000u
 #define SEED 0x9A6EC0DE20261107ull
 #define NV 6u              /* files */
@@ -336,13 +337,13 @@ void vm_file_map_writeprotect(struct vm_file_map *m, uint64_t index, unsigned n)
     note(52, n);
 }
 
-void vm_file_map_truncate(struct vm_file_map *m, uint64_t keep)
+void vm_file_map_truncate(struct vm_file_map *m, uint64_t keep, uint64_t stop)
 {
     struct fmap *f = (struct fmap *)m;
     note(53, keep);
     unsigned w = 0;
     for (unsigned i = 0; i < f->n; i++) {
-        if (f->idx[i] >= keep) {
+        if (f->idx[i] >= keep && f->idx[i] < stop) {
             unref(f->ref[i]);
         } else {
             f->ref[w] = f->ref[i];
@@ -775,6 +776,69 @@ static void test_busy_victim(void)
     host_arena_destroy();
 }
 
+/* ---- holes of a file that is only in memory ---- */
+
+static struct fmap *mapped(unsigned v, unsigned k)
+{
+    struct fmap *f = calloc(1, sizeof(*f));
+    EXPECT(f != NULL);
+    f->m.vn = &g_vn[v];
+    g_maps[v][k] = f;
+    pagecache_lock(&g_vn[v]);
+    list_push_back(&g_vn[v].pc.mappings, &f->m.link);
+    pagecache_unlock(&g_vn[v]);
+    return f;
+}
+
+static void test_holes(void)
+{
+    static uint8_t b[PAGE_SIZE];
+    g_faults = false;
+    host_arena_init((size_t)ARENA_PAGES * PAGE_SIZE);
+    uint64_t free0 = host_arena_free_pages();
+    pagecache_set_limit(0);
+    setup();
+    struct vnode *vn = &g_vn[0];   /* on the mount that is a store, with room for 20 pages */
+    vn->size = 1ull << 40;
+    for (uint64_t i = 0; i < 100; i++) {
+        memset(b, 1, sizeof(b));
+        EXPECT(pagecache_read(vn, i << 27, b, PAGE_SIZE) == PAGE_SIZE && b[0] == 0 && b[PAGE_SIZE - 1] == 0);
+    }
+    EXPECT(vn->pc.nr_pages == 0 && host_arena_free_pages() == free0);
+    memset(b, 7, sizeof(b));
+    mutex_lock(&vn->lock);
+    for (uint64_t i = 0; i < 20; i++)
+        EXPECT(pagecache_write(vn, i * PAGE_SIZE, b, PAGE_SIZE) == PAGE_SIZE);
+    EXPECT(pagecache_write(vn, 20 * PAGE_SIZE, b, PAGE_SIZE) == -ENOSPC);
+    mutex_unlock(&vn->lock);
+    /* A mapping of pages 3, 4 and 5: the hole takes the middle one away from it, and leaves the others. */
+    struct fmap *f = mapped(0, 0);
+    pagecache_lock(vn);
+    for (; f->n < 3; f->n++) {
+        f->idx[f->n] = 3 + f->n;
+        EXPECT(pagecache_fault_page(vn, 3 + f->n, true, &f->ref[f->n]) == 0);
+    }
+    pagecache_unlock(vn);
+    mutex_lock(&vn->lock);
+    pagecache_punch(vn, 4, 4);
+    EXPECT(vn->pc.nr_pages == 20 && f->n == 3);
+    pagecache_punch(vn, 4, 5);
+    EXPECT(vn->pc.nr_pages == 19 && vn->pc.nr_dirty == 19 && f->n == 2 && f->idx[0] == 3 && f->idx[1] == 5);
+    EXPECT(pagecache_write(vn, 20 * PAGE_SIZE, b, PAGE_SIZE) == PAGE_SIZE);
+    pagecache_punch(vn, 6, 1ull << 28);   /* more pages than there are chains: each entry is looked at */
+    mutex_unlock(&vn->lock);
+    EXPECT(vn->pc.nr_pages == 5 && g_mnt[0].cache_pages == 5 && f->n == 2);
+    EXPECT(pagecache_read(vn, 3 * PAGE_SIZE + 1, b, 1) == 1 && b[0] == 7);
+    EXPECT(pagecache_read(vn, 4 * PAGE_SIZE + 1, b, 1) == 1 && b[0] == 0);
+    EXPECT(pagecache_read(vn, 5 * PAGE_SIZE + 1, b, 1) == 1 && b[0] == 7);
+    EXPECT(pagecache_read(vn, 6 * PAGE_SIZE + 1, b, 1) == 1 && b[0] == 0);
+    EXPECT(vn->size == 1ull << 40);
+    for (unsigned v = 0; v < NV; v++)
+        op_drop(v);
+    EXPECT(host_arena_free_pages() == free0 && g_live == 0);
+    host_arena_destroy();
+}
+
 static double evict_us(unsigned pages)
 {
     struct vnode *vn = &g_vn[1];
@@ -875,6 +939,7 @@ int main(void)
         { "busy_victim", test_busy_victim },
         { "evict_cost", test_evict_cost },
         { "sparse_sync", test_sparse_sync },
+        { "holes", test_holes },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

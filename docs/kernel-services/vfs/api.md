@@ -599,8 +599,9 @@ functions take `pc.lock` beneath it.
   caller puts after its PTE is gone or if it installs nothing.
 - **`int64_t pagecache_read(vn, off, buf, len)`** Bounded by `vn->size`;
   misses allocate a frame (`pmm_alloc_page`, zeroed) and call
-  `ops->readpage` for pages inside the file. Returns bytes or, if
-  nothing was read, the error.
+  `ops->readpage` for pages inside the file. On a mount whose store is
+  the cache (ramfs) a page that is not there is a hole: zeros, and no
+  frame. Returns bytes or, if nothing was read, the error.
 - **`int64_t pagecache_write(vn, off, buf, len)`** Dirties pages and
   grows `vn->size` (lifting `trim_bound`); `-EFBIG` on offset overflow.
   A page some mapping executes from has its instruction stream
@@ -621,6 +622,10 @@ functions take `pc.lock` beneath it.
   dropped pages from every mapping (`vm_file_map_truncate`), then drops
   pages entirely past `size` and zeroes the tail of the last page. Does
   not change `vn->size`.
+- **`void pagecache_punch(vn, first, stop)`** Pages `first` up to `stop`
+  of a file that is only in memory become a hole: out of every mapping,
+  then freed. A private mapping's own copies stay. Under `vn->lock`;
+  `vfs_punch` is its caller, for `fallocate`.
 - **`unsigned pagecache_drop(vn, bool lost)`** Frees every page; returns
   how many were dirty, counted in `dropped_dirty` when `lost` (a named
   file's), not when the file was unlinked. Asserts `mappings` is empty:

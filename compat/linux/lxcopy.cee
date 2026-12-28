@@ -87,6 +87,7 @@ extern "C" {
 // vfs_dir.cee's own.
 extern "C" {
     fn vfs_grow(vn: *mut vnode, size: u64) -> i32;
+    fn vfs_punch(vn: *mut vnode, first: u64, stop: u64) -> i32;
 }
 
 const IOV_MAX: i64 = 1024;
@@ -94,6 +95,8 @@ const RW_MAX: u64 = 0x7FFFF000; // Linux's MAX_RW_COUNT: the most one call moves
 const OFF_MAX: u64 = 0x7FFFFFFFFFFFFFFF;
 const SEEK_SET: i32 = 0;
 const SEEK_CUR: i32 = 1;
+
+const PAGE_SIZE: u64 = 4096;
 
 // fallocate's modes (linux/falloc.h).
 const KEEP_SIZE: u32 = 0x01;
@@ -477,10 +480,26 @@ unsafe fn zeros(f: *mut file, off: u64, len: u64) -> i64 {
     return if (done == len) 0 else if (rc < 0) rc else -ENOSPC as i64;
 }
 
+/// Zeros from `off` up to `end` in `f`: the whole pages of a file that is only in memory go back to the system, and all
+/// else has zeros written over it.
+/// Safety: `f` is a regular file, referenced; off < end.
+unsafe fn hollow(f: *mut file, off: u64, end: u64) -> i64 {
+    let first = (off + PAGE_SIZE - 1) / PAGE_SIZE;
+    let stop = end / PAGE_SIZE;
+    let rc = if (first < stop) vfs_punch(file_named(f), first, stop) else -EOPNOTSUPP;
+    if (rc != 0) {
+        return if (rc == -EOPNOTSUPP) zeros(f, off, end - off) else rc as i64;
+    }
+    let head = first * PAGE_SIZE;
+    let before = if (head > off) zeros(f, off, head - off) else 0;
+    let tail = stop * PAGE_SIZE;
+    return if (before != 0 || tail >= end) before else zeros(f, tail, end - tail);
+}
+
 /// fallocate: with no mode the file is at least offset + length long after it, its new bytes a hole, and refused when
 /// the filesystem has not that much free now. The space is not set aside: on cosmofs a write goes to fresh blocks
-/// whatever was there. FALLOC_FL_KEEP_SIZE alone checks the space only; a punched hole and a zeroed range are zeros
-/// written, the hole's inside the file. The other modes are -EOPNOTSUPP.
+/// whatever was there. FALLOC_FL_KEEP_SIZE alone checks the space only; a punched hole and a zeroed range are zeros,
+/// the hole's inside the file (hollow). The other modes are -EOPNOTSUPP.
 ///
 /// Safety: the dispatcher's.
 @export("lx_fallocate")
@@ -526,7 +545,7 @@ unsafe fn fallocate(a: *mut syscall_args) -> i64 {
         } else {
             let stop = if ((mode & KEEP_SIZE) != 0 && end > size) size else end;
             if (stop > off) {
-                rc = zeros(f, off, stop - off);
+                rc = hollow(f, off, stop);
             }
         }
         if (rc == 0 && (mode & KEEP_SIZE) == 0) {
