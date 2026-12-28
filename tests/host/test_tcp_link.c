@@ -70,6 +70,10 @@ static uint64_t g_detour_at, g_detour_ns;   /* from this data segment on (0: nev
 
 static struct fz_netif g_if;
 
+static uint32_t g_mtu_step;           /* once at the link's MTU: so much less at every segment as long as it allows */
+static unsigned g_falls;              /* the times it was made less */
+static uintptr_t g_fall_top, g_fall_low;   /* the stack at the highest and the lowest of them */
+
 static uint64_t next(void)
 {
     g_rng ^= g_rng << 13;
@@ -105,6 +109,14 @@ static void on_frame(struct fz_netif *f, const uint8_t *frame, uint32_t len)
         return;
     EXPECT(np_check_checksums(frame, len) == 0);
     EXPECT(len <= NP_ETH + g_if.nif.mtu);
+    if (g_mtu_step != 0 && g_if.nif.mtu <= g_link->mtu && len == NP_ETH + g_if.nif.mtu &&
+        g_if.nif.mtu >= 576 + g_mtu_step) {
+        uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+        EXPECT(netif_set_mtu(&g_if.nif, g_if.nif.mtu - g_mtu_step) == 0);   /* the rest of its batch is too long */
+        g_fall_top = g_falls == 0 || here > g_fall_top ? here : g_fall_top;
+        g_fall_low = g_falls == 0 || here < g_fall_low ? here : g_fall_low;
+        g_falls++;
+    }
     const uint8_t *ip = frame + NP_ETH;
     uint32_t iplen = np_get16(ip + 2);
     const uint8_t *t = frame + TCP_AT;
@@ -242,7 +254,7 @@ static void run(const struct link *l)
     uint64_t t0 = fz_now(), sent = 0, taken = 0, wrong = 0, largest = 0;
     bool closed = false;
     while (!closed) {
-        if (l->mtu != 0 && taken >= l->mtu_at && g_if.nif.mtu != l->mtu)
+        if (l->mtu != 0 && taken >= l->mtu_at && g_if.nif.mtu > l->mtu)
             EXPECT(netif_set_mtu(&g_if.nif, l->mtu) == 0);
         while (sent < l->bytes) {
             size_t n = sizeof(buf) - sent % sizeof(buf);
@@ -391,6 +403,21 @@ static void test_mtu(void)
         run(&narrow[i]);
 }
 
+/* An MTU that falls again at the first segment of each new size, from the first flight on, whose segments all go in one
+ * batch: the connection cuts what is left of it anew every time, and the stack it takes does not grow with the times. */
+static void test_mtu_falls(void)
+{
+    static const struct link falling = { "1400, and 20 less at each", MBIT(100), 20 * MS, 4000, 0, 0, 0, 0, false, 10 * MB,
+                                         0, 2 * MB, 0, 1400, 0 };
+    g_falls = 0;
+    g_mtu_step = 20;
+    run(&falling);
+    g_mtu_step = 0;
+    printf("  %u falls, %zu bytes of stack between them\n", g_falls, (size_t)(g_fall_top - g_fall_low));
+    EXPECT(g_falls == (1400 - 576) / 20);
+    EXPECT(g_fall_top - g_fall_low < 1024);   /* a send, an acknowledgement or a timer started them */
+}
+
 /* A set of sequence numbers against one flag a byte, around the wrap; and what a sender would do with it. */
 static void test_ranges(void)
 {
@@ -512,6 +539,7 @@ static const struct host_test tests[] = {
     { "tcp-link-detour", test_detour },
     { "tcp-link-slow-reader", test_slow_reader },
     { "tcp-link-mtu", test_mtu },
+    { "tcp-link-mtu-falls", test_mtu_falls },
 };
 
 int main(void)
