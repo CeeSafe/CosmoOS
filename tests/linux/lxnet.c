@@ -647,15 +647,38 @@ static int led(int type, int port, uint32_t from)
     return ok;
 }
 
+/* In the network of `fd`: every connection there has ended for this side. One that waits for its last acknowledgement holds
+ * the network, and has none to come once the way to it is gone (TEST-50). A line of /proc/net/tcp is 150 bytes, with the
+ * state at the 34th: 06 is TIME_WAIT, which ends by itself, and 0A a listener. */
+static int settled(long fd)
+{
+    static char b[4096];
+    CHECK(sc2(LX_setns, fd, NEWNET) == 0);
+    for (int i = 0; i < 100; i++) {
+        long f = sc4(LX_openat, AT, "/proc/net/tcp", 0, 0), n = sc3(LX_read, f, b, sizeof(b)), open = n < 150;
+        sc1(LX_close, f);
+        for (long at = 150; at + 36 <= n; at += 150)
+            open += b[at + 34] != '0' || (b[at + 35] != '6' && b[at + 35] != 'A');
+        if (open == 0)
+            return 0;
+        nap(50);
+    }
+    return 1;
+}
+
 static void out(void)
 {
+    char path[64];
+    long theirs = sc4(LX_openat, AT, join3(path, "/proc/", g_pair[0].pid, "/ns/net"), 0, 0);
     next(&g_pair[1]);
     long s = bound(DGRAM, 0, 7078), t = bound(STREAM, 0, 7078), pid = start(0, echoer, s);
     CHECK(sc2(LX_listen, t, 1) == 0 && put("/proc/sys/net/ipv4/ip_forward", "1\n") == 2);
     CHECK(echoes(IP(10, 77, 1, 2), 7074, 4) && pings(IP(10, 77, 1, 2), 4) && mirrors(IP(10, 77, 1, 2), 7074));
     CHECK(over(&g_pair[1]));
     CHECK(publish(17, 7079, 1) && led(DGRAM, 7079, 0) && led(DGRAM, 7079, LOOPBACK) && publish(17, 7079, 0));
-    CHECK(publish(6, 7079, 1) && led(STREAM, 7079, 0) && led(STREAM, 7079, LOOPBACK) && publish(6, 7079, 0));
+    CHECK(publish(6, 7079, 1) && led(STREAM, 7079, 0) && led(STREAM, 7079, LOOPBACK));
+    CHECK(ended(start(0, settled, theirs)) && publish(6, 7079, 0));
+    sc1(LX_close, theirs);
     end(pid);
     sc1(LX_close, s);
     sc1(LX_close, t);
