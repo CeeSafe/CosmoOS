@@ -93,13 +93,11 @@ int futex_wait(struct vm_space *space, uint64_t uaddr, uint32_t val, uint64_t ti
     list_init(&w.link);
 
     /*
-     * The compare and the enqueue must be atomic with respect to a waker,
-     * or a wake between them is lost. The user copy may fault (a demand
-     * fault allocates, a fatal one kills the process), so it cannot run
-     * under the bucket spinlock (docs/kernel/lockdep/design.md, "futex").
-     * Instead: read the bucket's wake sequence, drop the lock, copy and
-     * compare, re-take the lock and enqueue only if no wake happened in
-     * between. A wake that did happen may have been ours: return 0, a
+     * No wake may come between the compare and the enqueue, or it is lost.
+     * The user copy may fault, so it cannot run under the bucket spinlock
+     * (docs/kernel/lockdep/design.md, "futex"). Instead: read the bucket's
+     * wake sequence, copy and compare unlocked, and enqueue only if no wake
+     * happened in between. One that did may have been ours: return 0, a
      * spurious wake the futex contract permits and every user retries.
      */
     arch_irq_state_t s = spin_lock_irqsave(&b->lock);
@@ -117,15 +115,11 @@ int futex_wait(struct vm_space *space, uint64_t uaddr, uint32_t val, uint64_t ti
     }
 
     /*
-     * The key was taken before the word was read, with the space lock
-     * released in between: a thread that unmapped this address and
-     * mapped something else at it (MAP_FIXED) in that window would have
-     * had the word read from the new mapping and the waiter enqueued
-     * under the old key, where a wake through the new mapping never
-     * looks. A caller racing its own munmap against its own wait has a
-     * bug, but the waiter is the one that would hang for it, so the
-     * word is classified again and a changed key returns 0 -- the
-     * spurious wake the contract permits (review found the window).
+     * The key was taken before the word was read: had another thread mapped
+     * something else at this address in between, the waiter would sleep under
+     * the old key, where a wake through the new mapping never looks. So the
+     * word is classified again, and a changed key returns 0, the spurious
+     * wake the contract permits.
      */
     struct futex_key again;
     krc = vm_user_futex_key(space, uaddr, private, &again);
@@ -191,23 +185,32 @@ int futex_wait(struct vm_space *space, uint64_t uaddr, uint32_t val, uint64_t ti
     return -ETIMEDOUT;
 }
 
-int futex_wake(struct vm_space *space, uint64_t uaddr, unsigned n, bool private)
+/* Lower address first, the second annotated as nested for lockdep (docs/kernel/lockdep/invariants.md, "futex"). */
+static arch_irq_state_t lock_two(struct bucket *a, struct bucket *b)
 {
-    if (uaddr & 3)
-        return -EINVAL;
-    struct futex_key key;
-    int krc = vm_user_futex_key(space, uaddr, private, &key);
-    if (krc)
-        return krc;
-    struct bucket *b = bucket_of(&key);
-    int woken = 0;
-    arch_irq_state_t s = spin_lock_irqsave(&b->lock);
+    arch_irq_state_t s = spin_lock_irqsave(a < b ? &a->lock : &b->lock);
+    if (a != b)
+        spin_lock_nested(a < b ? &b->lock : &a->lock, 1);
+    return s;
+}
+
+static void unlock_two(struct bucket *a, struct bucket *b, arch_irq_state_t s)
+{
+    if (a != b)
+        spin_unlock(a < b ? &b->lock : &a->lock);
+    spin_unlock_irqrestore(a < b ? &a->lock : &b->lock, s);
+}
+
+/* Under the bucket's lock. */
+static unsigned wake_on(struct bucket *b, const struct futex_key *key, unsigned n)
+{
+    unsigned woken = 0;
     b->wake_seq++;   /* a waiter between its compare and its enqueue sees this and retries */
     struct futex_waiter *w, *tmp;
     list_for_each_entry_safe(w, tmp, &b->waiters, link) {
-        if ((unsigned)woken >= n)
+        if (woken >= n)
             break;
-        if (!key_eq(&w->key, &key))
+        if (!key_eq(&w->key, key))
             continue;
         list_remove(&w->link);
         list_init(&w->link);
@@ -215,11 +218,37 @@ int futex_wake(struct vm_space *space, uint64_t uaddr, unsigned n, bool private)
         sched_wake(w->thread);
         woken++;
     }
-    if (woken)
-        b->queue_seq++;
-    spin_unlock_irqrestore(&b->lock, s);
-    key_put(&key);   /* the call's own reference; a waiter's is its own */
+    b->queue_seq += woken != 0;
     return woken;
+}
+
+/* uaddr2 0: only the first word. Under both locks, or a requeue in between hides a waiter from both wakes. */
+int futex_wake_two(struct vm_space *space, uint64_t uaddr1, unsigned n1, uint64_t uaddr2, unsigned n2, bool private)
+{
+    if ((uaddr1 | uaddr2) & 3)
+        return -EINVAL;
+    struct futex_key k1, k2 = { 0 };
+    int rc = vm_user_futex_key(space, uaddr1, private, &k1);
+    if (rc)
+        return rc;
+    if (uaddr2 != 0 && (rc = vm_user_futex_key(space, uaddr2, private, &k2)) != 0) {
+        key_put(&k1);
+        return rc;
+    }
+    struct bucket *b1 = bucket_of(&k1), *b2 = uaddr2 != 0 ? bucket_of(&k2) : b1;
+    arch_irq_state_t s = lock_two(b1, b2);
+    unsigned woken = wake_on(b1, &k1, n1);
+    if (uaddr2 != 0)
+        woken += wake_on(b2, &k2, n2);
+    unlock_two(b1, b2, s);
+    key_put(&k1);   /* the call's own references; a waiter's is its own */
+    key_put(&k2);
+    return (int)woken;
+}
+
+int futex_wake(struct vm_space *space, uint64_t uaddr, unsigned n, bool private)
+{
+    return futex_wake_two(space, uaddr, n, 0, 0, private);
 }
 
 int futex_requeue(struct vm_space *space, uint64_t uaddr1, uint64_t uaddr2, unsigned nr_wake, unsigned nr_requeue,
@@ -238,21 +267,13 @@ int futex_requeue(struct vm_space *space, uint64_t uaddr1, uint64_t uaddr2, unsi
     }
     struct bucket *b1 = bucket_of(&k1), *b2 = bucket_of(&k2);
     bool same_key = key_eq(&k1, &k2);
-    /* Two buckets of one class: lower address first, always (no other path
-     * takes two), the second annotated as nested for lockdep
-     * (docs/kernel/lockdep/invariants.md, "futex"). */
-    struct bucket *lo = b1 < b2 ? b1 : b2, *hi = b1 < b2 ? b2 : b1;
     arch_irq_state_t s;
     for (;;) {
         /*
          * CMP_REQUEUE's compare must be atomic with respect to the other
-         * futex operations on uaddr1's bucket, as on Linux, where the word
-         * is read under the bucket lock. The user copy cannot run under the
-         * spinlock here (it may fault), so: note the bucket's queue
-         * sequence, compare unlocked, then take the locks and act only if
-         * no enqueue, wake or requeue touched the bucket in between;
-         * otherwise compare again. The same shape as futex_wait's
-         * compare-then-enqueue.
+         * futex operations on uaddr1's bucket, as on Linux. In the shape of
+         * futex_wait's: note the bucket's queue sequence, compare unlocked,
+         * and act only if no enqueue, wake or requeue touched it since.
          */
         uint64_t seq = 0;
         if (cmp) {
@@ -271,14 +292,10 @@ int futex_requeue(struct vm_space *space, uint64_t uaddr1, uint64_t uaddr2, unsi
                 return -EAGAIN;
             }
         }
-        s = spin_lock_irqsave(&lo->lock);
-        if (hi != lo)
-            spin_lock_nested(&hi->lock, 1);
+        s = lock_two(b1, b2);
         if (!cmp || b1->queue_seq == seq)
             break;
-        if (hi != lo)
-            spin_unlock(&hi->lock);
-        spin_unlock_irqrestore(&lo->lock, s);
+        unlock_two(b1, b2, s);
     }
     /*
      * A wake or a move counts as a wake for a waiter caught between its
@@ -308,23 +325,15 @@ int futex_requeue(struct vm_space *space, uint64_t uaddr1, uint64_t uaddr2, unsi
         } else if ((unsigned)requeued < nr_requeue) {
             /*
              * A word requeued onto itself is counted and left where it is,
-             * as on Linux. Moving it would push it to the tail of the list
-             * this loop is walking, where it matches uaddr1 again and is
-             * moved again: an unbounded walk with interrupts off that any
-             * program could ask for. Left in place it is the one thing
-             * userland cannot otherwise learn -- how many are asleep on a
-             * word -- which the native thread door's tests use.
+             * as on Linux: moved to the tail of the list this loop walks, it
+             * would match again, without end. So a program can learn how many
+             * are asleep on a word, which the native thread door's tests use.
              */
             if (!same_key) {
                 list_remove(&w->link);
-                /*
-                 * The key changes, so the reference is exchanged: the
-                 * waiter now holds one to the destination's vnode --
-                 * taken below, one add for all of them, before the locks
-                 * drop -- and gives up the one it held, which is put
-                 * after the locks are released: every waiter on uaddr1
-                 * held k1's vnode, so one vnode, `moved` times.
-                 */
+                /* The key changes, so the reference is exchanged: the new
+                 * one is taken below, for all of them at once, and the old one,
+                 * k1's vnode for every waiter here, put after the locks. */
                 w->key.obj = k2.obj;
                 w->key.off = k2.off;
                 w->key.held = k2.held;
@@ -337,21 +346,11 @@ int futex_requeue(struct vm_space *space, uint64_t uaddr1, uint64_t uaddr2, unsi
             break;
         }
     }
-    /*
-     * The moved waiters' new references, in one add: `moved` holders of
-     * one vnode were created above, and the count must say so before
-     * the locks drop, because a moved waiter that wakes and dequeues
-     * after the unlock puts a reference it must already hold. One
-     * atomic add under the locks rather than one per waiter (review of
-     * the build): the walk is bounded by the waiters present on the
-     * word, and the reference traffic on the vnode's line need not
-     * scale with it at all.
-     */
+    /* The moved waiters' new references, in one add and before the locks
+     * drop: a moved waiter that wakes after them puts one that it must hold. */
     if (moved > 0 && k2.held != NULL)
         vnode_get_n(k2.held, (unsigned)moved);
-    if (hi != lo)
-        spin_unlock(&hi->lock);
-    spin_unlock_irqrestore(&lo->lock, s);
+    unlock_two(b1, b2, s);
     /* The moved waiters' old references, and the call's own two. */
     for (int i = 0; i < moved && k1.held != NULL; i++)
         vnode_put(k1.held);
