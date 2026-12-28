@@ -1352,14 +1352,17 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
                                 &v->st.tsc_aux };
     uint64_t host_msrs[6];
     int swaps = (g_cpu_ctls2 & CPU2_ENABLE_RDTSCP) ? 6 : 5;   /* TSC_AUX exists where RDTSCP does */
+    uint32_t refused = 0;   /* the MSR; msrValid says what a CPU takes; one that refuses more fails the entry, not the host */
     for (int i = 0; i < swaps; i++) {
         host_msrs[i] = rdmsr(swapped[i]);
-        wrmsr(swapped[i], *slots[i]);
+        if (!x86_wrmsr_try(swapped[i], *slots[i]))
+            refused = swapped[i];
     }
-    x86_spec_guest(this_cpu()->cpu_id, v->vmcs_pa); uint32_t failed = vmx_run(&v->gprs, v->launched ? 1u : 0u);
+    x86_spec_guest(this_cpu()->cpu_id, v->vmcs_pa); uint32_t failed = refused ? 1u : vmx_run(&v->gprs, v->launched ? 1u : 0u);
     v->pending_event = 0;   /* delivered, or cut short and read back below */
     for (int i = 0; i < swaps; i++) {
-        *slots[i] = rdmsr(swapped[i]);
+        if (!refused)   /* else the CPU has the host's in the one it refused */
+            *slots[i] = rdmsr(swapped[i]);
         wrmsr(swapped[i], host_msrs[i]);
     }
     if (fi->xsave)
@@ -1372,13 +1375,13 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
         hv_kick_left(v->kick);
 
     if (failed) {
-        uint64_t err = vmread(VMCS_INSTRUCTION_ERROR);
+        uint64_t err = refused ? 0 : vmread(VMCS_INSTRUCTION_ERROR);
         arch_irq_restore(s);
         out->kind = HV_EXIT_FAIL;
         out->fail.code = 0;
         out->fail.info1 = err;
-        out->fail.info2 = 0;
-        kerror("vmx: entry failed, VM-instruction error %llu", (unsigned long long)err);
+        out->fail.info2 = refused;
+        kerror("vmx: entry failed, VM-instruction error %llu, refused MSR 0x%x", (unsigned long long)err, refused);
         return 0;
     }
     v->launched = true;

@@ -10,6 +10,7 @@
  *   'L' 'C' 'K'  LSTAR, CSTAR, KERNEL_GS_BASE: not canonical
  *   'F' 'G'      FS_BASE, GS_BASE: not canonical
  *   'S' 'I'      SYSENTER_ESP, SYSENTER_EIP: not canonical
+ *   'T'          STAR: a bit of the low half, on an Intel CPU (AMD's takes it)
  *   'M' 'A'      SFMASK, TSC_AUX: bits above 31 (TSC_AUX: only the bad one)
  *   'P'          PAT: a type that does not exist
  *   'X'          XCR0: x87 and SSE are taken; without x87, and the opmasks
@@ -62,6 +63,16 @@ _start:
     refuses 0x175, 0, 0x6000, 0x80000000, 0, 'S'
     refuses 0x176, 0, 0x6800, 0x80000000, 0, 'I'
     refuses 0xC0000084, 0, 0x47700, 1, 0, 'M'
+    xorl %eax, %eax
+    cpuid
+    cmpl $0x756E6547, %ebx              /* "Genu" */
+    je 5f
+    cmpw %ax, %ax
+    movb $'T', %al
+    call report
+    jmp 6f
+5:  refuses 0xC0000081, 0x00230010, 0, 0x00230010, 1, 'T'
+6:
     bad 0xC0000103, 1, 0
     movb $'A', %al
     call report

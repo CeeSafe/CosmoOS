@@ -71,4 +71,39 @@ hv_wrmsr:
     ret
     .size hv_wrmsr, . - hv_wrmsr
 
+/*
+ * bool x86_wrmsr_try(uint32_t msr, uint64_t value)
+ *     WRMSR; false, and nothing written, when the CPU refuses the value.
+ * bool x86_wrmsr_refused(uint64_t *rip)
+ *     Whether a #GP at *rip is that WRMSR's, and then *rip is where it goes
+ *     on (x86_trap_dispatch). Not the exception table's: that is for user
+ *     copies, a #GP in which is a kernel bug.
+ */
+    .globl x86_wrmsr_try
+    .type x86_wrmsr_try, @function
+x86_wrmsr_try:
+    mov %edi, %ecx
+    mov %rsi, %rax
+    mov %rsi, %rdx
+    shr $32, %rdx
+1:  wrmsr
+    mov $1, %eax
+    ret
+2:  xor %eax, %eax
+    ret
+    .size x86_wrmsr_try, . - x86_wrmsr_try
+
+    .globl x86_wrmsr_refused
+    .type x86_wrmsr_refused, @function
+x86_wrmsr_refused:
+    lea 1b(%rip), %rdx
+    xor %eax, %eax
+    cmp %rdx, (%rdi)
+    jne 3f
+    lea 2b(%rip), %rdx
+    mov %rdx, (%rdi)
+    mov $1, %eax
+3:  ret
+    .size x86_wrmsr_refused, . - x86_wrmsr_refused
+
     .section .note.GNU-stack, "", @progbits

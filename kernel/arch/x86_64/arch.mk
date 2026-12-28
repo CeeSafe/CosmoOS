@@ -36,6 +36,7 @@ KERNEL_ARCH_SRCS := \
 	kernel/arch/x86_64/smp.c \
 	kernel/arch/x86_64/user.c \
 	kernel/arch/x86_64/modreloc.c \
+	kernel/arch/x86_64/trapframe.c \
 	kernel/arch/x86_64/pci_legacy.c \
 	kernel/arch/x86_64/fwcfg.c \
 	kernel/arch/x86_64/syscall_entry.S \
