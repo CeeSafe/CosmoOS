@@ -7,7 +7,7 @@ CosmoOS itself.
 
 | Source | Version | SHA-256 |
 |---|---|---|
-| CeeSafe | 0.95.132 (`ceesafec-0.95.132-seed.tar.gz`, of the release `v0.95.132`) | `915ee1af4033103c1ea3696da86d109d75d252da1feb1ad2cfe56604b917e8a3` |
+| CeeSafe | 0.95.134 (`ceesafec-0.95.134-seed.tar.gz`, of the release `v0.95.134`) | `4960d43e712b8daffbe952bf55ee0ae740bc7374079759663e2a26a276869615` |
 
 The archive is the C that ceesafec makes of itself, with its runtime: a C
 compiler builds the compiler from it, with no ceesafec. CeeSafe's release
