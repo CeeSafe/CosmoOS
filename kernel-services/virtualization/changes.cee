@@ -136,7 +136,7 @@ unsafe fn wrote(vm: *mut vm, gpa: u64, len: u64) {
 /// Safety: `vm` is a live VM, its lock not held; thread context.
 @export("vm_changes_fault")
 unsafe fn fault(vm: *mut vm, gpa: u64) -> bool {
-    if (state(vm) == 0) {
+    if (gpa >= GPA_LIMIT || state(vm) == 0) { // the tables' walk looks at 48 bits only
         return false;
     }
     mutex_lock(lockOf(vm));

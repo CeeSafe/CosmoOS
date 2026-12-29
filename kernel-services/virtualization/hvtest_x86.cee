@@ -134,6 +134,7 @@ extern "C" {
     fn vm_changes_start(vm: *mut vm) -> i32;
     fn vm_changes_take(vm: *mut vm, gpa: u64, len: u64, out: *mut u64) -> i64;
     fn vm_changes_stop(vm: *mut vm) -> i32;
+    fn vm_changes_fault(vm: *mut vm, gpa: u64) -> bool;
     fn vcpu_stop(v: *mut vcpu) -> i32;
     fn thread_sleep_ns(ns: u64);
     fn memcmp(a: *void, b: *void, n: usize) -> i32;
@@ -1890,13 +1891,17 @@ unsafe fn changesOf(g: borrow Guest) -> StringView? {
     if (vm_mem_read(g.vm, 0x24FFE, borrow mut wrote as *mut u32 as *mut void, 4) != 0 || wrote != 0x33333333) {
         return Some("a write that was let through did not land\0");
     }
-    if (!partEnds(g.v, 3) || !changedAre(g.vm, "part 3", page(0x22))) {
+    if (!partEnds(g.v, 3) || !changedAre(g.vm, "part 3", page(0x7) | page(0x22))) {
         return Some("a page written again is not in the next set, or another is\0");
+    }
+    // The push of a software interrupt was the write that exited: the interrupt still comes once.
+    if (vm_mem_read(g.vm, 0x22004, borrow mut wrote as *mut u32 as *mut void, 4) != 0 || wrote != 1) {
+        return Some("an INT whose push was logged did not run its handler once\0");
     }
     // The owner's own protection stays, and its write is no change until the owner lets it be one.
     var e = Exit.create();
     if (vm_mem_protect(g.vm, 0x2A000, 0x1000, PROT_RX) != 0 || !run(g.v, mut e) || e.kind() != EXIT_MMIO ||
-        e.gpa() != 0x2A000 || !e.mmioWrite() || !changedAre(g.vm, "the owner's page", 0)) {
+        e.gpa() != 0x2A000 || !e.mmioWrite() || !changedAre(g.vm, "the owner's page", page(0x7))) {
         endedAt("hv-mem-changes: the owner's page", e);
         return Some("the write to the owner's read-only page did not come to the owner alone\0");
     }
@@ -1906,6 +1911,13 @@ unsafe fn changesOf(g: borrow Guest) -> StringView? {
     let answered = run(g.v, mut e) && e.kind() == EXIT_IO && truncate<u8>(e.w[3]) == 4;
     if (!answered || !changedAre(g.vm, "part 4", page(0x2A))) {
         return Some("a page that became writable is not in the set\0");
+    }
+    if (vm_mem_read(g.vm, 0x2A008, borrow mut wrote as *mut u32 as *mut void, 4) != 0 || wrote != 1) {
+        return Some("an INT3 whose push was logged did not run its handler once\0");
+    }
+    // Beyond the VM's addresses, which a table's walk would take for page 0x22.
+    if (vm_changes_fault(g.vm, 1 << 48 | 0x22000) || !changedAre(g.vm, "beyond the memory", 0)) {
+        return Some("a write beyond every address was taken for a page's\0");
     }
     if (vm_changes_stop(g.vm) != 0 || !partEnds(g.v, 5) ||
         vm_mem_read(g.vm, 0x22000, borrow mut wrote as *mut u32 as *mut void, 4) != 0 || wrote != 0x99999999) {

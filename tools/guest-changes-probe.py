@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Prove that hv-mem-changes finds a page that changed and is in no set (backlog VIRT-4).
 
-SYS_vm_mem_changes is new, so there is no old kernel to fail. Each --old mode takes away one of the two things that a
-whole set rests on, in a throwaway worktree of --tree, and passes when hv-mem-changes fails there and no other self-test:
+SYS_vm_mem_changes is new, so there is no old kernel to fail. Each --old mode takes away one thing that the
+test asks for, in a throwaway worktree of --tree, and passes when hv-mem-changes fails there and no other self-test:
 
     --old note    the kernel's own writes into the guest are not noted (guestmem.c)
     --old flush   a take returns while a CPU still has the right to write that it took (vmx.c, svm.c)
+    --old int     an INT whose push was logged is injected and not run again (svm.c: QEMU)
 
 Without --old the tree is booted as it is, and hv-mem-changes and every other self-test must pass. The boot is QEMU's
 (nested SVM, two CPUs), or with --hyperv one under Hyper-V with nested VT-x, as tools/hyperv-vmx-run.sh does. QEMU's
 emulated CPUs keep few translations, so `flush` is a proof under Hyper-V only.
 
-    tools/guest-changes-probe.py [--old note|flush] [--tree HEAD] [--hyperv [--dir 'D:\\CosmoOS\\hyperv'] [--name CosmoOS-C1]]
+    tools/guest-changes-probe.py [--old note|flush|int] [--tree HEAD] [--hyperv [--dir 'D:\\CosmoOS\\hyperv'] [--name CosmoOS-C1]]
 
 Logs stay under out/guest-changes-probe/<mode>. Exit 0: proven; 1: not.
 """
@@ -30,6 +31,7 @@ BREAKS = {
     "note": [("kernel-services/virtualization/guestmem.c", "        vm_changes_wrote(vm, gpa, len);\n", "        ;\n")],
     "flush": [("kernel/arch/x86_64/vmx.c", "gpa, op);\n    invalidate_vm(vm);\n", "gpa, op);\n"),
               ("kernel/arch/x86_64/svm.c", "gpa, op);\n    leave_all(vm);\n", "gpa, op);\n")],
+    "int": [("kernel/arch/x86_64/svm.c", "        else if (!software)\n", "        else if (!software || cut)\n")],
 }
 
 

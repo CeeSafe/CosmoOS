@@ -692,16 +692,20 @@ static int svm_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
      * does (VIRT-13). Anything else is injected again. QEMU's SVM records a
      * cut-short interrupt as an exception (type 3) and leaves V_IRQ set, and
      * its VMRUN refuses an exception above 31: a vector of 32 or more is an
-     * interrupt whatever its type says. */
+     * interrupt whatever its type says. An INT, INT3 or INTO is not injected:
+     * RIP is still at it, so it runs again, and an injection would push that
+     * RIP for the one after it. */
     uint64_t cut = b->control.exitintinfo;
     if (cut & SVM_EVTINJ_VALID) {
         uint64_t type = cut & (7ull << 8);
+        bool software = type == SVM_EVTINJ_TYPE_SOFT ||
+                        (type == SVM_EVTINJ_TYPE_EXCP && ((cut & 0xFF) == 3 || (cut & 0xFF) == 4));
         bool irq = type == SVM_EVTINJ_TYPE_INTR || (type == SVM_EVTINJ_TYPE_EXCP && (cut & 0xFF) >= 32);
         if (irq && v->offered >= 0 && (cut & 0xFF) == (uint64_t)v->offered)
             b->control.v_irq |= 1;
         else if (irq)
             b->control.eventinj = (cut & 0xFF) | SVM_EVTINJ_TYPE_INTR | SVM_EVTINJ_VALID;
-        else
+        else if (!software)
             b->control.eventinj = cut;
     }
 

@@ -27,6 +27,9 @@ Under SVM an unmap returned while another vCPU could still be in the guest with 
 then given back. VMX sends INVEPT for this. SVM now makes each CPU the VM ran on leave the guest first. Found by reading.
 It has no test of its own; the same function is what a take rests on under SVM.
 
+Under SVM an INT, INT3 or INTO whose delivery an exit cut short was injected with RIP still at the instruction, so that it
+ran twice. A log makes such exits common: the push is the first write to the stack's page. It now runs again instead.
+
 ## Tests
 
 - `hv-mem-changes` (`guest_changes.S`): the exact sets of known writes, then a copy that follows a guest writing at random on
@@ -38,3 +41,18 @@ It has no test of its own; the same function is what a take rests on under SVM.
 
 ## Validation
 
+PENDING
+
+## Review
+
+An independent reading found no race between a take, a fault and the flush. It found the software interrupt above, and that a
+write at a guest-physical address above 48 bits was taken for the page 48 bits below: that page could then be written and was
+in no set. Both are mended and in `hv-mem-changes`.
+
+## Gaps
+
+- One log for a VM. A file's page given at two guest addresses is noted at the one written.
+- A start and a stop hold the VM's lock for a walk of all its memory.
+- SVM ran in QEMU only. AArch64 has no log.
+- `hv-mem-changes` has no guest with paging; the page walker's writes of accessed and dirty bits are tested by CeeVM's engine
+  with a Linux guest, not here.

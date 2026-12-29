@@ -7,8 +7,9 @@
  *   1. writes 0x20000 and 0x21000, before there is a log
  *   2. writes 0x22000, reads 0x23000, writes across 0x24FFE-0x25001, pushes to
  *      its stack at 0x7FFC, and clears 0x26000-0x27FFF
- *   3. writes 0x22000 alone
- *   4. writes 0x2A000, which the owner made read-only: the owner's exit; the
+ *   3. writes 0x22000, and does INT 0x40, whose push is the first write to
+ *      the stack's page; how often its handler ran goes to 0x22004
+ *   4. does INT3 the same way, its count to 0x2A008 at the end; writes 0x2A000, which the owner made read-only: the owner's exit; the
  *      owner makes it writable and answers, and the guest writes it again
  *   5. writes 0x22000, the log having ended
  *   6. writes a counter to pseudo-random doublewords of 0x40000-0xBFFFF, and
@@ -40,10 +41,19 @@ _start:
     part 2
 
     movl $0x66666666, 0x22000
+    lgdtl gdtr
+    lidtl idtr
+    xorl %ecx, %ecx
+    int $0x40
+    movl %ecx, 0x22004
     part 3
+
+    xorl %ecx, %ecx
+    int3
 
     movl $0x77777777, 0x2A000
     movl $0x88888888, 0x2A004
+    movl %ecx, 0x2A008
     part 4
 
     movl $0x99999999, 0x22000
@@ -65,3 +75,24 @@ _start:
     movl %esi, 0x40000(%eax)
     incl %esi
     jmp 1b
+
+handler:
+    incl %ecx
+    iretl
+
+    .balign 8
+gdt:                                    /* accessed already: loading CS writes nothing */
+    .quad 0
+    .quad 0x00CF9B000000FFFF
+    .quad 0x00CF93000000FFFF
+gdtr:
+    .word 23
+    .long gdt
+    .balign 8
+idt:                                    /* every vector to `handler`, which is below 64 KiB */
+    .rept 0x41
+    .word handler, 0x8, 0x8E00, 0
+    .endr
+idtr:
+    .word 0x41 * 8 - 1
+    .long idt

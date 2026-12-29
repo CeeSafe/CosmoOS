@@ -462,7 +462,9 @@ driver's acceptance test (`docs/drivers/vmbus/design.md`).
   the sets for a guest's known writes, exactly: a write, one across a
   page's edge, a push, a REP STOS, a read that is in none, the kernel's
   own write, nothing the second time; a page its owner made read-only
-  exits to the owner, and is in the set once it may be written. Then the
+  exits to the owner, and is in the set once it may be written. An
+  INT and an INT3 whose push is a page's first write run their handler
+  once. Then the
   guest writes at random on another CPU while a copy follows it for 300
   rounds by the sets alone. Stopped, and after a last set, the copy is the
   guest's memory. `vmmtest` makes the same calls as a program: the

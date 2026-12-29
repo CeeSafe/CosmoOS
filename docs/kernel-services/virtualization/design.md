@@ -1911,9 +1911,18 @@ the caller reads the page, and the page was in the set it was given.
 could not be written to the owner (`-EFAULT`) is not lost: all pages of
 the range are in the next.
 
+**An exit within an event's delivery.** The push of an interrupt can be the
+first write to the stack's page. Both backends deliver the event again;
+under SVM an INT, INT3 or INTO, whose RIP is still at the instruction,
+runs again instead.
+
+**One frame at two addresses.** `SYS_vm_mem_file` lets an owner give the
+same pages of a file twice, or to two VMs. A write is noted for the
+address it was made at only.
+
 **Costs.** A word for 64 pages, and an exit for the first write to a
 page in each round. A take holds the VM's lock for at most 128 MiB of
-guest memory at a time. The tables have 4 KiB leaves already.
+guest memory at a time; a start and a stop hold it for all of it. The tables have 4 KiB leaves already.
 
 **Not there.** AArch64 (`-ENOTSUP`). Memory cannot be added while there
 is a log (`-EBUSY`). One log for a VM.
