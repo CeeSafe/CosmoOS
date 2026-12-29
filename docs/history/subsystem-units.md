@@ -5729,6 +5729,11 @@ See the [history index](README.md).
     lists of Ubuntu needs it.
   - `lxtest`; `tools/mremap-move-probe.py`. Backlog LX-9 in part. Report:
     `docs/audit/2026-12-28-mremap-move-report.md`.
+- **A pipe closed at both ends at once** (2026-12-28, `pipe-close`):
+  - The release that saw both counts at zero freed the ring while the other could still be waking a
+    queue in it. Each end, and each open of a FIFO, has a hold on the ring until its wakes are done.
+  - `ipc-pipe` stops one release there; `tools/pipe-close-probe.py`.
+  - Backlog TEST-45 closed. Report: `docs/audit/2026-12-28-pipe-close-report.md`.
 - **A vCPU's whole state** (2026-12-28, `vcpu-state`):
   - `SYS_vcpu_state` (124) and `SYS_vm_state` (125): what an engine needs to suspend an x86
     guest and resume it, here or on another host of its kind; the guest's TSC goes on from
@@ -5738,6 +5743,10 @@ See the [history index](README.md).
   - Self-tests `hv-guest-state` (`guest_state.S`) and `hv-state-refused`.
   - Backlog VIRT-5 closed for x86; VIRT-19 and VIRT-20 opened. Report:
     `docs/audit/2026-12-28-vcpu-state-report.md`.
+- **A hub freed under its removal** (2026-12-28, `usb-hub-free`):
+  - `remove` told a USB hub's worker that it may free the hub and then woke it by a queue in the
+    hub; a completion says it now.
+  - `tools/usb-hub-free-probe.py`. Backlog DRV-47. Report: `docs/audit/2026-12-28-usb-hub-free-report.md`.
 - **Exceptions that a host must see** (2026-12-28, `fault-loop`):
   - A guest's #DB and #AC exit and are given back: their delivery can go on with no end, and
     kept a host CPU for good.

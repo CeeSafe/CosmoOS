@@ -6769,15 +6769,18 @@ release image, two CPUs, `shell.md`'s session, the first start of the disk that 
 just made. 35 is what the kernel leaves with after a panic, and also when init ends with a status that is
 not 0: on an installed disk that is the console's session (`/sbin/cosmo-console`) ending in an error, or init's own
 wait. It came 7.4 s after QEMU began; in the other runs of that day the console has asked for a
-password by then, and the test types it. **Not explained** (backlog TEST-45): the job's log held none of what the
-machine had said, and the re-run of the job passed.
+password by then, and the test types it. **Explained and fixed 2026-12-28** (backlog TEST-45,
+`docs/audit/2026-12-28-pipe-close-report.md`). The job's log held none of what the
+machine had said, and the re-run of the job passed; but the job had kept the machine's own log, which
+the owner fetched: a page fault in the disk's interrupt, on a call to `0xffffffff00000000`, a disk request's function
+with its lower half zeroed. The console's script had just run a pipe, both of whose ends closed at once.
 
 Tried here on the same tree, with the same firmware, sizes and devices: about 140 whole first starts,
 some 900 from a QEMU snapshot taken at the loader's banner (each with a kernel slide of its
 own), 90 of a debug kernel under the chaos migrator, some 500 more from a snapshot at the password's
 prompt, with the answers typed as the test types them (`run_guide.py`), and one with the kernel as high as the loader puts it.
-None ended. The pull request changes `recvmsg` and the write-back of sparse files, and
-nothing that points at either was seen.
+None ended: the moment is a few instructions long. Held open for 2 ms, one of four such starts ended, with the
+same registers. The pull request, which changes `recvmsg` and the write-back of sparse files, had no part in it.
 
 `run_guide.py` prints the last 30 lines of a session that ends, or stands still, before its prompt
 since, so the next sighting has the panic's text, or init's word on the session's status, in the job's log.
