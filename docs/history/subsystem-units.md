@@ -5810,3 +5810,17 @@ See the [history index](README.md).
   - `crc32c.h` is generated from `crc32c.cee`, which pays for the C lines the above adds to `kernel/`.
   - Backlog DRV-48 (the Wi-Fi layer, the driver and the command are open), NET-42. Report:
     `docs/audit/2026-12-29-wifi-groundwork-report.md`.
+- **Wi-Fi: scanning** (2026-12-29, `wifi-scan`):
+  - The second unit of DRV-48: the half of Wi-Fi that is the same for every chip, as far as listing networks.
+  - `wlan.cee`: a driver registers its adapter (`wlan_register`) and gets `wlanN`, an interface with no link (a chip
+    that learns its address from its firmware gets the interface then, `wlan_address`); a scan is
+    asked for through `/dev/net/wlan` (text both ways), the driver's `scan` runs it, its beacons come in by `wlan_rx`, and
+    the networks they announce are kept, 32 for an adapter, two minutes each. A scan ends by its driver's word, by an
+    errno, or after twenty seconds.
+  - `wlanparse.cee`: a beacon or a probe response as a `wlan_bss`; what its RSN element means, and whether this version
+    can join the network (open, or WPA2 with a passphrase and CCMP alone). Invariant N37.
+  - `wifi` (`userland/system/wifi.cee`): the adapters and their networks as a table; `wifi scan`.
+  - `test_wlan` (10 tests), `test_wifi` (4), `fuzz_wlan`; `test-net-login`'s stage g on a machine without an adapter,
+    which is all a boot can test: QEMU has none.
+  - `cksum_floor.c`'s one export moved into `mbuf_floor.c`: the CeeSafe rule's offset for `wlan_floor.c`.
+  - Report: `docs/audit/2026-12-29-wifi-scan-report.md`.

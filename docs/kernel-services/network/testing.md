@@ -1324,6 +1324,61 @@ the options once for all of them instead of once per option was
 tried and was slower (1.27x and 1.48x): the table it fills costs more
 than the walks it saves, since the message type comes first.
 
+## Wi-Fi (`tests/host/test_wlan.c`, `tests/fuzz/fuzz_wlan.c`)
+
+QEMU has no Wi-Fi adapter, so nothing of Wi-Fi is tested by a boot but
+that its node is there and says that there is no adapter
+(`test-net-login`, stage g). The rest is on the host.
+
+`test_wlan` links `wlan.cee` and `wlanparse.cee` whole. Its driver is one
+function that records what it is asked; its frames are built element by
+element, as access points send them; time passes only where the test says
+so, and a program that waits for a scan runs what the chip would do
+meanwhile instead of sleeping. Ten tests:
+
+- **no adapter**: an empty state, `-ENODEV` for a scan, and what a
+  driver says of an adapter that is not there is dropped;
+- **an adapter comes and goes**: `wlan0` with no link and DHCP waiting
+  for one, a second adapter, no third, the first's place free again when
+  it has gone, no memory left by an interface the stack refused;
+- **commands**: what is one, with spaces, tabs and ends of line, and
+  what is none;
+- **a scan**: asked once, `-EBUSY` meanwhile, ended by its own id and by
+  no other, a driver's errno, a chip that is through before its driver
+  returns, a program that waits, twenty seconds without an end (with a
+  waiter and without), a signal, and an adapter taken away under a
+  waiter;
+- **each kind of security**: twenty-one networks, from open to an RSN
+  element cut in half, and for each the word a person reads and whether
+  it can be joined;
+- **a network's fields, a frame's header**: what the state does not
+  print: rates, the RSN element kept whole, one too long to keep; data
+  frames' headers with QoS, four addresses and the HT control field;
+- **what is no network**: a beacon cut at each of its lengths, other
+  frame types, a group address, a name of 33 bytes, channels that do
+  not exist;
+- **the networks kept**: the channel a network names against the one it
+  was heard on, a hidden network's name from its probe response, two
+  minutes of age, the 33rd network, the state read whole and `-ERANGE`
+  into too little room;
+- **an adapter whose address comes later**: a place and a name and no
+  interface, a scan all the same, `-` in the state; then the address:
+  the interface, once, and each errno `wlan_address` has;
+- **a probe request's pieces**: the rates elements a driver is handed,
+  byte for byte, for each band.
+
+`fuzz_wlan` gives the two decoders whatever a fuzzer makes of seven
+seeds (a home network's beacon with the elements real access points
+send, a probe response, an open network, three malformed elements, a
+data frame), each in a buffer of exactly its size, and asserts the
+bounds of invariant N37 on what is accepted.
+
+`tests/host/test_wifi.c` runs the `wifi` command whole against a state
+the test writes (docs/userland/testing.md).
+
+Gap: no frame here came from a real access point; the first ones will be
+those the Intel adapter hears on the owner's laptop.
+
 ## Releases however a test returns (the net-leftover unit)
 
 `CHECK` returns at once. A network test used to release what it made

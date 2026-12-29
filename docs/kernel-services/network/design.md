@@ -2434,6 +2434,106 @@ does not have is `-EOPNOTSUPP` and not taken in silence: a second IPv4 address, 
 new kind of link, another table, rules, an attribute it does not know. The groups
 that are told are links, and the addresses and routes of each family.
 
+## Wi-Fi (`wlan.cee`, `wlanparse.cee`; DRV-48)
+
+The owner asked for Wi-Fi on 2026-12-29, for a laptop whose adapter is an
+Intel 3160. Wi-Fi is two halves. One knows a chip: its registers, its
+firmware, its commands. The other is the same for every chip: what a
+beacon says, how a network is joined, the WPA2 handshake, a frame of
+802.11 into a frame of Ethernet. The first is a driver, a module; the
+second is `wlan.cee`, in the kernel, and this section.
+
+**The interface.** A driver registers its adapter (`wlan_register`) and
+`wlan.cee` makes its interface, `wlan0`, which the rest of the stack
+sees as it sees an Ethernet card's: frames of Ethernet both ways. It is
+registered with no link (`NETIF_NOCARRIER`, "A link that comes and
+goes"), so nothing asks for an address on it, nothing routes through it,
+and boot does not wait for it. The interface belongs to `wlan.cee`, not
+to the driver: its transmit and its memory are here, and it is gone when
+`wlan_unregister` returns.
+
+**An address that comes later.** An Ethernet card's address is in its
+registers when it is found. Intel's Wi-Fi chips keep theirs in a memory
+that only their firmware reads, and the firmware's file cannot be read
+when a module is loaded at boot: the root file system is not there yet.
+So a driver may register its adapter with no address, six zero bytes.
+The adapter has its place and its name and can scan, and has no
+interface; the driver tells the address when it has it
+(`wlan_address`), and the interface is made then. It could not be made
+before and corrected: an interface's IPv6 link-local address is derived
+from its hardware address when it is registered. Until then the state
+shows `-` where the address goes.
+
+**What a driver is asked.** One function in this version, `scan`, called
+in thread context with a lock (`CALLS`) held that `wlan_unregister`
+takes too; so none of a driver's functions runs after its adapter has
+been unregistered. The driver need not be started before: `scan` may
+load the firmware and bring the chip up first, which is why it may sleep
+and why its errno comes back to whoever asked (`-ENOENT` is "the
+firmware's file is not there"). With the scan's id and the name to ask
+for, the driver is given the two rates elements a probe request
+carries, one for each band: which rates a station of this version
+offers is not a chip's business, and a chip that sends its own probe
+requests wants them in the frame it is handed.
+
+**What a driver gives.** Every management frame it receives, to
+`wlan_rx`, from wherever it receives (an interrupt handler is fine: the
+adapters and their networks are behind one lock that is held with
+interrupts off, and never across a call out). And `wlan_scan_done` when
+the chip has been through its channels. A scan has an id, which the
+driver gives back: the end of a scan that is not the one running is an
+old one's and changes nothing.
+
+**A scan's end.** Three things end a scan: the driver's
+`wlan_scan_done`; the driver's `scan` returning an errno; and twenty
+seconds (`SCAN_NS`), since a chip that hangs must not leave the adapter
+"scanning" for good. No timer runs for the last: the time is looked at
+when the state is read and when the next scan is asked for.
+
+**The networks.** `wlanparse.cee` reads a beacon or a probe response
+into a `wlan_bss`: the access point's address, the name, the channel,
+the rates, and what the RSN element says of ciphers and keys
+(IEEE 802.11-2020, 9.3.3 and 9.4.2; the choices follow OpenBSD's
+`ieee80211_recv_probe_resp` and `ieee80211_parse_rsn_body`). An adapter
+keeps 32 of them, one for each access point's address, and forgets one
+that was not heard for two minutes; a 33rd takes the place of the one
+heard longest ago. Three choices:
+
+- A network is listed on the channel it names (the DS parameter set, or
+  the HT operation element on 5 GHz), not the channel it was heard on. A
+  2.4 GHz channel is 22 MHz wide and five apart from the next that does
+  not overlap, so channel 6's beacons are heard on 4 to 8. OpenBSD drops
+  what was heard off its channel; listing it where it says it is keeps
+  the weak ones too.
+- A network that keeps its name to itself sends beacons with an empty
+  name and answers a probe for its name with it. The probe response's
+  name stays when the next beacon comes without one.
+- "Can be joined" (`WLAN_BSS_JOINABLE`) is decided here, once, from the
+  frame: an open network, or WPA2 with a passphrase where both this
+  station's frames and everybody's are CCMP, protected management frames
+  are not required, and the RSN element was short enough to keep whole
+  (the handshake's third message must repeat it). WPA2 with a TKIP group
+  key (routers set to "WPA/WPA2 mixed"), WPA3 alone, 802.1X and WEP are
+  listed and said not to be joinable; TKIP and WEP will stay so.
+
+**The user's side.** `/dev/net/wlan` is text both ways, as
+`/dev/net/port` is: a write is a command (`scan`, or `scan wlan1`), a
+read is the state, an adapter's line and a line for each network it
+heard. It is root's, and opening it takes the network privilege. A
+device has no position, so a read is the whole state or, into too little
+room, `-ERANGE`; the read after one that gave the state gives nothing,
+which ends `cat`. A write of `scan` returns when the scan is over, so a
+program needs no polling; a file that does not block gets its answer at
+once and reads `scanning` or `idle` from the state. The node is there
+without an adapter too: `wifi` on a machine that has none says so. The
+format is in `wlan.cee`'s head; `wifi` (docs/userland/design.md) prints
+it as a table.
+
+**Not yet.** Joining a network, the WPA2 handshake and the data path,
+and with them `wlan_ops`'s other functions; choosing among access points
+of one name; a regulatory domain other than the chip's own. A scan asks
+for any network: a hidden one is found by name when joining exists.
+
 ## Autoconfiguring the guest: DHCP and a DNS proxy (`tapsvc.c`; audit unit "autoconfiguring the guest")
 
 Forwarding and NAT let a guest reach the world, but only after it was

@@ -25,6 +25,8 @@ extern "C" {
     fn kzalloc(size: usize) -> *mut void;
     /// netport.cee: /dev/net/port, a guest's place on the network itself.
     fn netport_init() -> i32;
+    /// wlan.cee: /dev/net/wlan, Wi-Fi's adapters and the networks they hear.
+    fn wlan_dev_init() -> i32;
     /// addr6.cee and nd.cee: what IP6_SET does, and the IPv6 network section's lists.
     fn addr6_set_address(nif: *mut netif, addr: *in6_addr, prefix: u8, add: bool) -> i32;
     fn addr6_set_route(nif: *mut netif, dst: *in6_addr, prefix: u8, gateway: *in6_addr, add: bool) -> i32;
@@ -1986,6 +1988,10 @@ fn devInit() {
         rc = netport_init();
         if (rc != 0) {
             cannotCreate("/dev/net/port", rc);
+        }
+        rc = wlan_dev_init();
+        if (rc != 0) {
+            cannotCreate("/dev/net/wlan", rc);
         }
     }
 }

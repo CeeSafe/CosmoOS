@@ -722,6 +722,25 @@ under the address sanitizer; `test_ipv4`'s `what failed` and `test_ipv6`'s `erro
 for the quotes; `lxdgram` in every boot test. Gap: a stranger that guesses both
 ports can put an error there, as on Linux.
 
+**N37. A frame from the air is read only by `wlanparse.cee`, within its
+bytes, and a driver's function is never called after its adapter is
+gone.** Anyone in range writes a beacon. `wlan_rx` hands the frame to
+`wlan_parse_beacon` and to nothing else; that decoder is safe CeeSafe
+over a slice of exactly the frame, and what it accepts is bounded: a
+name of at most 32 bytes, a channel that exists, at most 16 rates, an
+RSN element kept whole or not at all. A network is "can be joined" only
+when it is open, or every frame is CCMP and the key comes from a
+passphrase. An adapter keeps at most 32 networks, so no number of access
+points, real or invented, takes more memory. Every call of a driver's
+function is made with `CALLS` held, which `wlan_unregister` takes before
+it forgets the adapter; `wlan_rx` and `wlan_scan_done` for an adapter
+that is gone are dropped. Check: `fuzz_wlan` (the bounds, on what a
+fuzzer sends); `test_wlan`'s "what is no network" (a beacon cut at every
+length), "the networks kept" (the 33rd network) and "a scan" (an adapter
+taken away while a program waits for its scan). Gap: nothing limits how
+often an access point may be heard, and a station that invents access
+points can push real ones out of the 32 for as long as it sends.
+
 **N32. Every view of the stack's state is rendered from one listing's
 copy, taken under that table's lock and formatted outside it.**
 `/proc/net/*`, the Linux interface ioctls and netctl's version-8
