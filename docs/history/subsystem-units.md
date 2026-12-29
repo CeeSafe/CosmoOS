@@ -5743,6 +5743,10 @@ See the [history index](README.md).
   - Self-tests `hv-guest-state` (`guest_state.S`) and `hv-state-refused`.
   - Backlog VIRT-5 closed for x86; VIRT-19 and VIRT-20 opened. Report:
     `docs/audit/2026-12-28-vcpu-state-report.md`.
+- **A hub freed under its removal** (2026-12-28, `usb-hub-free`):
+  - `remove` told a USB hub's worker that it may free the hub and then woke it by a queue in the
+    hub; a completion says it now.
+  - `tools/usb-hub-free-probe.py`. Backlog DRV-47. Report: `docs/audit/2026-12-28-usb-hub-free-report.md`.
 - **Exceptions that a host must see** (2026-12-28, `fault-loop`):
   - A guest's #DB and #AC exit and are given back: their delivery can go on with no end, and
     kept a host CPU for good.
