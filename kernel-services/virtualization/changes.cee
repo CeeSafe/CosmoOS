@@ -53,8 +53,8 @@ extern "C" {
     const HV_LOG_RELEASE: u32 = 1;
     @cvalue("HV_LOG_FLUSH")
     const HV_LOG_FLUSH: u32 = 2;
-    @cvalue("HV_GPA_LIMIT")
-    const GPA_LIMIT: u64 = 1 << 36;
+    @cvalue("HV_GPA_LIMIT <= (1ull << 36)")
+    const LIMIT_IS_WITHIN: bool = true;
     @cvalue("COSMO_VM_CHANGES_START")
     const START: u64 = 1;
     @cvalue("COSMO_VM_CHANGES_TAKE")
@@ -73,6 +73,8 @@ const EPERM: i32 = 1;
 const EBADF: i32 = 9;
 const EINVAL: i32 = 22;
 const PAGE_SIZE: u64 = 4096;
+/// No VM has memory from here on: x86's HV_GPA_LIMIT, the larger one. AArch64, which has no log, has less.
+const GPA_LIMIT: u64 = 1 << 36;
 /// The memory that a word of a set speaks for: 64 pages.
 const WORD_SPAN: u64 = 64 * PAGE_SIZE;
 /// The words of a set taken at a time, under one hold of the VM's lock: 128 MiB of guest memory.
