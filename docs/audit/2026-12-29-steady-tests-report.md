@@ -39,6 +39,12 @@ so on a busy machine V went to the first window. The program says "keys" now whe
 keyboard, and the test waits for that, there and when the second program has ended. The second program's words come to
 the desktop a fifth of a second late in the check from now on, so what is done too early fails every time.
 
+**Another thread on the CPU** (`lockup-sample`), a sixth, in the same run. The test keeps a thread turning on another
+CPU, samples that CPU and wants to see the thread on its stack. The block layer's thread for late requests is of the
+same priority, had woken there, and had the CPU in the moment of the sample. The sample names it,
+rightly. The test samples again when what it gets isn't its thread, up to nine times, as it already did for a
+CPU that didn't answer in time. What it checks at the end is what it checked before.
+
 ## Tests
 
 `tests/boot/test_boot_reads.py`, in `make host-test`:
@@ -60,8 +66,15 @@ With `--old` the line isn't found, all hundred ports are the system's, and 15 of
 
 `tools/window-keys-probe.py` does the same for the fifth: with `--old` the first window gets the key, every time.
 
+`tools/lockup-passer-probe.py` puts a thread on the spinner's CPU that has it until the first sample is over. With `--old`
+the test fails at the line that failed in CI; without, it passes.
+
 ## Validation
 
+- `tools/lockup-passer-probe.py` and `tools/window-keys-probe.py`, with and without `--old`: PASS, the first on both
+  architectures, the second on x86-64, where it was written. `tools/lockup-interrupted-probe.py apply --force`, the
+  older probe of the same test: `lockup-sample` ok.
+- The two suites below ran again with the change to `lockup-sample`: PASS.
 - `test-desktop-host`'s check `window`: failed once in 360 runs before, six at a time on four CPUs; passed 360 of 360
   after.
 - `make host-test`: PASS.

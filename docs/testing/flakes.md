@@ -6821,3 +6821,11 @@ what the programs have said, had not shown the window yet, and gave the key to t
 then waited for words of its own. Here it came once in 360 runs, six at a time; with the program's words
 a fifth of a second late it comes every time. The program says when it has the keyboard now, and the test waits
 for that (`tools/window-keys-probe.py`).
+
+A sixth failed in the same run (job 162307829296, `build, boot, analyze (aarch64, boots)`, `test-gic`):
+`lockup-sample ... FAIL: check failed: in_fn(pc, (const void *)spin_here, SPIN_FN_BOUND) ? tr1 == ret : ret_below at line
+219`. The spinner's CPU answered with `arch_irq_restore_hw`, `thread_sleep_ns`, `timeoutThread`
+(`kernel/block/blk.cee`), `thread_trampoline`: the block layer's thread, which looks for late requests, had woken there
+and had the CPU for that moment. The sample was right, and the test took it for the spinner's. It samples again now
+when the spinner isn't on the stack, up to nine times, as it does for a CPU that doesn't answer
+(`tools/lockup-passer-probe.py` puts such a thread there each time).
