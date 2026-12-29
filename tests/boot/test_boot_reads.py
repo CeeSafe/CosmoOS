@@ -93,31 +93,30 @@ def ports():
 
 # --- sounds ---
 def sounds():
-    """One second of 900 Hz on the left with half a second of 1300 Hz on the right, which begins anywhere in a piece and
-    comes as the card gives it: made for another rate, so that each edge is a little less than clean."""
+    """One second of 900 Hz on the left with half a second of 1300 Hz on the right, which begins 8 to 96 samples before a
+    piece ends and ends as many into another: so little of a tone measures as any of them."""
     tones = (500, 700, 900, 1200, 1300, 1500, 1750, 2000, 2500, 3000)
     wrong, short = [], 0
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "heard.wav")
-        for lead in (0, 320, 640):
-            for off in range(9600, 10560, 80):
+        for lead in (160, 480, 800):
+            for bit in range(8, 104, 8):
                 def s(f, i, a=sound_test.LOUD):
                     return int(a * math.sin(2 * math.pi * f * i / 48000))
                 left = [s(700, i) for i in range(4800 + lead)] + [s(900, i) for i in range(48000)]
                 right = left[:4800 + lead] + [0] * 48000
-                for i in range(24000):   # an edge of a third of a piece, as a mixer's ramp leaves it
-                    ramp = min(1.0, (i + 1) / 320, (24000 - i) / 320)
-                    right[4800 + lead + off + i] = int(s(1300, i) * ramp)
+                begin = 4800 + 11 * sound_test.PIECE - bit
+                right[begin:begin + 24000 + 2 * bit] = [s(1300, i) for i in range(24000 + 2 * bit)]
                 end = [s(1500, i) for i in range(4800)]
                 with open(path, "wb") as f:
                     f.write(b"data\0\0\0\0" + b"".join(struct.pack("<hh", a, b) for a, b in zip(left + end, right + end)))
                 pieces = sound_test.hear(path, tones)
                 whole = sound_test.on_left(pieces, 900)
                 if len(whole) != 1 or abs(whole[0][2] / 50 - 1.0) > 0.045:
-                    wrong.append((lead, off, whole))
-                short += sum(r[2] for r in sound_test.runs(pieces) if r[0] == 900) < whole[0][2]
+                    wrong.append((lead, bit, whole))
+                short += sum(r[2] for r in sound_test.runs(pieces) if r[0] == 900) / 50 < 1.0 - 0.045
         check(not wrong, f"the first sound is a second long wherever the second begins {wrong[:1]}")
-        check(short > 0, f"the sum of its three parts is less than that at {short} of the 36 places")
+        check(short > 0, f"the sum of its three parts is too short at {short} of the 36 places")
     gap = [((900, 12000), (0, 0))] * 20 + [((0, 0), (0, 0))] + [((900, 12000), (0, 0))] * 29
     check(len(sound_test.on_left(gap, 900)) == 2, "a gap of one piece makes two of it")
 

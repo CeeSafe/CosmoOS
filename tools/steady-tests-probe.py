@@ -12,8 +12,9 @@ runs met by chance:
            looks for the whole line.
   a port   a hundred of free_port's, against the range from which the system
            gives a port to any connection that names none.
-  a sound  test-sound's own lines about the first of the two sounds, on
-           recordings of a whole one, the other begun at 36 places in it.
+  a sound  test-sound's own lines about the first of the two sounds, on 36
+           recordings of a whole one, in which the other begins and ends
+           elsewhere each time.
   fixed  all three are read right.
   --old  the fixes are taken back: the line isn't found, the ports are ones
          that the system gives away, and a whole sound is "not 1.0 s".
@@ -72,14 +73,14 @@ part = src[src.index("        alone, both, after = heard[2:5]"):src.index("     
 part = "\n".join(line[8:] for line in part.split("\n"))
 tones = (500, 700, 900, 1200, 1300, 1500, 1750, 2000, 2500, 3000)
 wrong, words = 0, ""
-for lead in (0, 320, 640):
-    for off in range(9600, 10560, 80):
+for lead in (160, 480, 800):
+    for bit in range(8, 104, 8):   # so much of the second one is in the pieces in which it begins and ends
         def s(f, n):
             return [int(sound_test.LOUD * math.sin(2 * math.pi * f * i / 48000)) for i in range(n)]
         first = s(700, 4800 + lead)
         left, right = first + s(900, 48000) + s(1500, 4800), first + [0] * 48000 + s(1500, 4800)
-        for i, v in enumerate(s(1300, 24000)):
-            right[len(first) + off + i] = int(v * min(1.0, (i + 1) / 320, (24000 - i) / 320))
+        begin = 4800 + 11 * sound_test.PIECE - bit
+        right[begin:begin + 24000 + 2 * bit] = s(1300, 24000 + 2 * bit)
         path = work + "/heard.wav"
         with open(path, "wb") as f:
             f.write(b"data\0\0\0\0" + b"".join(struct.pack("<hh", a, c) for a, c in zip(left, right)))
