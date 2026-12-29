@@ -34,12 +34,16 @@ pipe_stats *out)` snapshots them under the statistics lock.
 ### The ring (since the named-pipes unit)
 
 `struct pipe` is the ring alone -- `lock`, `buf`, `head`, `tail`,
-`used`, `readers`, `writers`, `rd_wq`, `wr_wq` -- and is a public
+`used`, `readers`, `writers`, `holds`, `rd_wq`, `wr_wq` -- and is a public
 structure: a client changes the counts under `lock` and wakes the queue
 the other side sleeps on (`wr_wq` when a reader goes, `rd_wq` when a
 writer goes). **`struct pipe *pipe_ring_alloc(void)`** gives a ring with
-no readers and no writers (`-ENOMEM` as NULL); **`void
-pipe_ring_free(struct pipe *p)`** takes one whose counts are both zero.
+no readers, no writers and no hold (`-ENOMEM` as NULL); **`void
+pipe_ring_free(struct pipe *p)`** takes one that nobody has a hold on.
+**`void pipe_ring_hold(p)`** adds a hold and **`bool pipe_ring_put(p)`**
+gives one up, freeing the ring and returning true if it was the last. A
+client has one for as long as it may touch the ring, and gives it up
+after its release has woken the other side (I1).
 **`int64_t pipe_ring_read(p, buf, len, bool nonblock)`** and
 **`pipe_ring_write(p, buf, len, bool nonblock)`** are the stream, with
 the contract of the end operations below and `nonblock` the caller's

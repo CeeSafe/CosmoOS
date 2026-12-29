@@ -5,15 +5,21 @@ code together. Each names how it is checked today and what is not yet
 covered.
 
 **I1. Every end object is one reference on the pipe's lifetime; the pipe
-is freed exactly when both end counters are zero.** `readers` and
+is freed when both ends' releases have finished with it, their wakes
+included.** `readers` and
 `writers` count live end *objects*, not handles: `dup` and `spawn` add
 kobject references to an end, and only the end's release (last
-reference) decrements the counter. `pipe_ring_free` (and the pair's
-free) runs from whichever release sees both counters at zero; since the
+reference) decrements the counter. A release wakes the other side's
+queue, which is in the ring, after it has given the ring's lock up, so
+both counters can be at zero while one release is still in its wake.
+Each end has a hold on the ring (`holds`) until its release has woken,
+and `pipe_ring_put` of the last one frees the ring (and the pair); since the
 named-pipes unit the ring is shared with FIFOs, whose counts are opens
 (I9), and the rule here is the anonymous pipe's. Check: `ipc-pipe` compares
 `pipe_stats.alive` before and after four pipes; `init --selftest` closes
-ends in every order. Gap: no debug poisoning of freed pipes.
+ends in every order; `ipc-pipe` stops one side's release, a pipe's or a
+FIFO's, before its wake and runs the other's from start to end
+(`tools/pipe-close-probe.py`). Gap: no debug poisoning of freed pipes.
 
 **I2. End of file and broken pipe follow the counters, and every counter
 change wakes the other side.** A read returns 0 only when the ring is
@@ -121,7 +127,8 @@ connector released by the listener's close), and the userland cases.
 **I9. A FIFO's ring exists exactly while an open of it does, its
 reader and writer counts equal the live opens of each side, and the
 pipe's end-of-file and `-EPIPE` rules follow from those counts alone.**
-The first open makes the ring, the last release frees it; the open
+The first open makes the ring, and it leaves the fifo with the last
+release (freed once every release has woken, I1); the open
 hook adds the open's count(s) and the release hook takes them back,
 both under the fifo's lock outside the ring's; and an open that fails
 -- killed while it waits, refused with `-ENXIO`, out of memory -- takes
