@@ -32,6 +32,13 @@ of 45 ms is the same.
 The player in the background said how much it had copied when it ended, and these words could fall into the prompt that
 the test waits for; that happened here once, on a busy machine. It is quiet now.
 
+**A key pressed too early** (`test-desktop-host`), a fifth one, which failed this unit's own pull request. The check of
+a Linux program's window starts a second program, waits until that says "shown", and presses V. The program says
+so when it has asked for its window. The desktop reads a test's keys before what the programs have asked,
+so on a busy machine V went to the first window. The program says "keys" now when it is given the
+keyboard, and the test waits for that, there and when the second program has ended. The second program's words come to
+the desktop a fifth of a second late in the check from now on, so what is done too early fails every time.
+
 ## Tests
 
 `tests/boot/test_boot_reads.py`, in `make host-test`:
@@ -51,8 +58,12 @@ the test waits for; that happened here once, on a busy machine. It is quiet now.
 With `--old` the line isn't found, all hundred ports are the system's, and 15 of the 36 whole sounds are "heard for
 0.94 s, not 1.0 s", the words of the job that failed.
 
+`tools/window-keys-probe.py` does the same for the fifth: with `--old` the first window gets the key, every time.
+
 ## Validation
 
+- `test-desktop-host`'s check `window`: failed once in 360 runs before, six at a time on four CPUs; passed 360 of 360
+  after.
 - `make host-test`: PASS.
 - `make test-guard` (debug), `test-sound` and `test-snapshot` (release) on x86-64: PASS.
 - `make test` (debug, four CPUs) on x86-64 and AArch64: PASS. Both ran side by side on a slow machine, with the

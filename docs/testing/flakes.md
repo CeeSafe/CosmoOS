@@ -6813,3 +6813,11 @@ the four was the system's fault. All are fixed (`docs/audit/2026-12-29-steady-te
   1.0 s`. The test added three parts: before, with and after the second sound. The 20 ms in which that one begins or ends
   can measure on the right as any tone, and were left out. In 75 plays on a busy machine here the first sound was
   whole each time (0.98 or 1.00 s), and the test's sum was once 0.94 s.
+
+A fifth failed the pull request of these four (run 52466408565, job 162307829102, `desktop test
+(x86_64)`): `linux_test.py`'s `window`, `the first one's words: not after 8 seconds`. The second
+program had said "shown" and the test pressed V; the desktop reads a key that a test presses before
+what the programs have said, had not shown the window yet, and gave the key to the first. That one
+then waited for words of its own. Here it came once in 360 runs, six at a time; with the program's words
+a fifth of a second late it comes every time. The program says when it has the keyboard now, and the test waits
+for that (`tools/window-keys-probe.py`).
