@@ -222,7 +222,10 @@ one's entries.
 A CPU whose `IA32_VMX_EPT_VPID_CAP` offers no `INVEPT` is refused at
 probe. Adding a mapping needs no invalidation because an EPT violation
 caches nothing. SVM has the same property by a blunter route: every
-`VMRUN` flushes the guest's ASID. *Checked by*: review only — see V18.
+`VMRUN` flushes the guest's ASID, and an unmap makes each CPU that is in
+the guest leave it before it returns (`leave_all`); until the unit
+`vmm-dirty-pages` it did not, and a vCPU that ran on could still reach a
+page that was given back. *Checked by*: review only — see V18.
 *Gap*: like everything else in the backend, this has never run.
 
 ### V18. A guest runs at EL1 with EL2 in between, and nothing of the host goes with it
@@ -268,3 +271,15 @@ nothing for SVM. *Checked by*: `test_vmx`, and the whole `hv-*` suite
 still passing. *Gap*: VMXON, the VMCS field writes, `VMLAUNCH` and the
 exit path have never run. That is stated in `testing.md` too, so a green
 chain is not misread as evidence that VMX works.
+
+### V20. While a VM has a log, a page its guest may write is in the set
+
+`changes.cee` changes a page's place in the set and the guest's right to
+write it together, under the VM's lock, and a take or a start returns
+only once no CPU has a right that it took (`HV_LOG_FLUSH`). The kernel's
+own writes into the guest are noted under the same lock. So a page that
+is in no set did not change since it was last read. *Checked by*:
+`hv-mem-changes`: exact sets for known writes, and a copy that follows a
+guest writing on another CPU by the sets alone and is its memory at the
+end. *Gap*: what the owner writes through its own mapping is the owner's
+to note.

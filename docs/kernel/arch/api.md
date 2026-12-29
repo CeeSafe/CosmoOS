@@ -214,7 +214,7 @@ interrupt offer, exception injection, RIP and GPR access) and the two
 host-value helpers (`arch_hv_host_cpuid`, `arch_hv_host_tsc`) that keep
 even CPUID and RDTSC out of generic code. Every function's contract is in
 `docs/kernel-services/virtualization/api.md`; the x86-64 implementation
-is `svm.c`, `svm_npt.c`, `svm_run.S` with the private `x86/svm.h`.
+is `svm.c`, `nested.cee`, `svm_run.S` with the private `x86/svm.h`.
 
 ## `arch/fpu.h` (Prompt #3 fix pass)
 

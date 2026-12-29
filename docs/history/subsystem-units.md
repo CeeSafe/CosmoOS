@@ -5766,3 +5766,11 @@ See the [history index](README.md).
     `test_vmbus`, `test_ether`; `tools/hyperv-vmx-run.sh --mac-spoofing`.
   - Backlog NET-17: what is left of it are the other drivers; VIRT-24 and DRV-45 opened.
     Report: `docs/audit/2026-12-28-guest-on-lan-report.md`.
+- **Which pages of a guest changed** (2026-12-29, `vmm-dirty-pages`):
+  - `SYS_vm_mem_changes` (126): starts a log, takes the set of the pages changed since, ends it. A guest's first write to a
+    page exits, is noted and runs again; the kernel's own writes count.
+  - NPT and EPT have one builder, `nested.cee`, in place of `svm_npt.c` and `vmx_ept.c`.
+  - Under SVM an unmap returned while a vCPU ran on with the old translation: it now makes the vCPU leave first.
+  - Self-test `hv-mem-changes` (`guest_changes.S`), `vmmtest`, host tests `test_hv` and `test_vmx`;
+    `tools/guest-changes-probe.py`.
+  - Backlog VIRT-4: ballooning and AArch64 are left. Report: `docs/audit/2026-12-29-guest-changes-report.md`.
