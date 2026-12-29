@@ -234,3 +234,54 @@ at every step, every description it does not take, and every way probe can fail,
 was run over the same simulated device (`docs/audit/2026-12-24-gve-report.md`).
 
 No machine at Google has run it yet.
+
+## iwm: Intel Wireless 3160 (Wi-Fi)
+
+`iwm.cee` is the module `iwm`, the first driver of a Wi-Fi adapter: the Intel Dual Band Wireless-AC 3160 (`8086:08b3`,
+`8086:08b4`), which is in the MSI GE60 2PC that CosmoOS was tried on. It is the half of Wi-Fi that knows a chip; the half
+that knows 802.11 is the kernel's (`kernel-services/network/wlan.cee`, docs/kernel-services/network/design.md, "Wi-Fi").
+The hardware's behaviour comes from OpenBSD's `iwm(4)`, cross-checked against FreeBSD's, and the code cites the function
+each step follows. In this version it scans; joining a network is backlog DRV-48's next unit.
+
+**The firmware file.** The chip does nothing until its driver has handed it a program of Intel's. The driver reads it
+from `/lib/firmware/iwm-3160-17`, which is Intel's `iwlwifi-3160-17.ucode` under the name OpenBSD gives it; Intel
+publishes it under its own licence, and CosmoOS's images do not carry it. Without the file the adapter is found and
+listed, and a scan fails with a line in the log that names the file.
+
+- The chip is started when it is first asked to scan, not when it is found: the file is on the disk, and the disk's
+  root is not there when modules load. Probe maps the chip, gets its memory and its interrupt and registers the adapter
+  without an address; the first scan loads the firmware, reads the address from the chip's own memory and tells the
+  Wi-Fi layer, which makes `wlan0` then.
+- A start is OpenBSD's `iwm_init`: the "init" program once for the address and the channels the chip may use, again
+  for the radio's calibration, whose results are kept and handed to the "regular" program, which is then configured.
+- One firmware: the 3160's version 17, as the file describes itself. A file that expects of its driver what this one
+  does not do (another numbering of the queues, the newer scan interface, a second processor's program, paging) is
+  refused with a line that says what.
+- A scan is the chip's own, of every channel its memory allows, 2.4 GHz and 5 GHz. It listens only, unless a network is
+  asked for by name; then it asks on the channels where asking is allowed. Every management frame it hears goes to the
+  Wi-Fi layer with its channel and strength.
+- One MSI. Commands are sent one at a time and each is waited for. An error of the firmware or the hardware, or the
+  radio's switch, stops the chip and ends a running scan with an error; the next scan starts the chip again.
+
+Not in it yet: joining a network, sending and receiving data, power saving, 802.11n's and 802.11ac's rates, Bluetooth
+coexistence beyond telling the firmware that there is none to arrange, and the 7260, 3165, 7265 and 8260 families that
+`iwm(4)` also drives. Backlog DRV-48.
+
+It logs at probe and at the first scan, for example:
+
+    iwm: pci:03:00.0: Intel Wireless 3160, hw rev 0x160, MSI vector N, wlan0; its firmware /lib/firmware/iwm-3160-17 is loaded at the first scan
+    iwm: pci:03:00.0: hw rev 0x160, firmware 17, address 3c:a9:f4:xx:xx:xx, N channels
+
+QEMU has no model of the adapter. `make host-test` runs the whole driver against a simulated chip
+(`tests/host/test_iwm.c`) that runs "firmware" from a file the test makes: it takes the pieces only as the file has
+them, answers each command only when it is the one the real firmware's interface describes, and counts as misuse a
+register touched while the chip may sleep, DMA outside the driver's memory, and a command sent before the scheduler is
+set up. The tests: found and removed without a start; the first scan, frame by frame; the receive ring taken around;
+each layout of the firmware's first word; no file, and each file that is refused; every step of a start failing, and
+the next scan working; the firmware, the hardware and the radio's switch failing while it runs; every way probe can
+fail, with nothing left held; removal during a scan, and a chip whose DMA does not stop; and going on where OpenBSD's
+driver goes on. With
+`COSMO_IWM_FIRMWARE=<path>` the same tests run with Intel's own file in place of the made one, which checks that the
+driver reads it as it is (`docs/audit/2026-12-29-wifi-iwm-report.md`).
+
+No real adapter has run it yet.

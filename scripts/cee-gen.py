@@ -924,6 +924,8 @@ MODULES = [
      "VMware's paravirtual Ethernet (module vmxnet3)", "1.0", "", "MODULE_CAP_DRIVER"),
     ("igb", "drivers/network/igb.cee", "drivers/network/igb.c",
      "Intel 82576 to I226 Ethernet (module igb)", "1.0", "", "MODULE_CAP_DRIVER"),
+    ("iwm", "drivers/network/iwm.cee", "drivers/network/iwm.c",
+     "Intel Wireless 3160 Wi-Fi (module iwm)", "1.0", "", "MODULE_CAP_DRIVER"),
     ("hda", "drivers/audio/hda.cee", "drivers/audio/hda.c",
      "Intel High Definition Audio (module hda)", "1.0", "", "MODULE_CAP_DRIVER"),
     ("usb_audio", "drivers/usb/usb_audio.cee", "drivers/usb/usb_audio.c",
