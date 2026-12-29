@@ -99,7 +99,7 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
 - IPv6 configures itself from the network's routers, or by hand
   (`ip -6 addr add`, `ip -6 route add`), and the firewall judges it
   (`vmctl filter`). There is no DHCPv6 and no forwarding between
-  IPv6 networks, a guest's included. TCP has no timestamps or ECN (inventory
+  IPv6 networks, a guest's included. TCP has no ECN (inventory
   2.5).
 - ssh is dropbear with **key login only (Ed25519 or RSA), root only**;
   no port forwarding ([ssh](ssh.md)).
