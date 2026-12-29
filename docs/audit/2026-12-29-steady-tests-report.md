@@ -39,13 +39,26 @@ the test waits for; that happened here once, on a busy machine. It is quiet now.
 - the two texts from CI are read right; a line that isn't there is still missed; a text with no
   cut line stays as it is;
 - 200 ports, none twice, all below the system's own; one that is taken for TCP or for UDP is not given;
-- the first tone is a second long at each of 36 places of the second one, and the sum of the parts is less at 24 of
-  them; a gap of 20 ms makes two sounds of it.
+- the first tone is a second long wherever the second one begins and ends, in 36 recordings, and the sum of the
+  parts is outside the limit in 15 of them; a gap of 20 ms makes two sounds of it.
+
+`tools/steady-tests-probe.py` shows each failure again, and that it is gone:
+
+- a program writes half a line, the kernel says that another program starts, and the rest of the line comes;
+- a hundred ports, against the range that the system gives to any connection;
+- `test-sound`'s own lines on the 36 recordings.
+
+With `--old` the line isn't found, all hundred ports are the system's, and 15 of the 36 whole sounds are "heard for
+0.94 s, not 1.0 s", the words of the job that failed.
 
 ## Validation
 
 - `make host-test`: PASS.
 - `make test-guard` (debug), `test-sound` and `test-snapshot` (release) on x86-64: PASS.
+- `make test` (debug, four CPUs) on x86-64 and AArch64: PASS. Both ran side by side on a slow machine, with the
+  boots' time limits doubled for these runs alone; no limit in the tree is changed.
+- `test-sound` (release) on AArch64: PASS.
+- `tools/steady-tests-probe.py`, with and without `--old`, on both architectures: PASS.
 - 75 plays of the two sounds, 50 of them on a busy machine: the first was 0.98 or 1.00 s long each time, and the
   sum of its parts once 0.94 s.
 - `test-upgrade` and `test-net-login` need more of the internet than the machine that this was written on has. The
