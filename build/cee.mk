@@ -10,6 +10,9 @@
 # CEE_CFLAGS     the generated headers' include path
 # CEE_PREFIX_MAP the prefix map that gives the generated C the paths it has in a tarball, so a build from out/cee
 #                 and one from a tarball are the same bytes
+# CEE_STACK      1 (the default) checks the stack of each CeeSafe source of the kernel and its modules before its object is
+#                 compiled: a recursion with no stated depth, or a call path past 16 KiB, is an error. 0 leaves it out,
+#                 for a build whose sources another build has checked; objects made so are not checked later
 # src_paths       a list of sources relative to the tree, as paths: generated ones under CEE_GEN
 
 PYTHON ?= python3
@@ -22,6 +25,11 @@ CEE_STAMP :=
 else
 CEE_GEN := $(ROOT)/out/cee
 CEE_STAMP := $(CEE_GEN)/.stamp
+CEE_STACK ?= 1
+ifneq ($(CEE_STACK),0)
+CEE_STACK_CHECK := CEE_STACK_COMMAND
+CEE_STACK_COMMAND = $(PYTHON) $(ROOT)/scripts/cee-gen.py --stack $(patsubst $(CEE_GEN)/%,%,$<) --cc "$(CC)" --
+endif
 CEE_SOURCES := $(shell find $(ROOT)/boot $(ROOT)/kernel $(ROOT)/kernel-services $(ROOT)/drivers $(ROOT)/compat $(ROOT)/libc $(ROOT)/pkg $(ROOT)/userland -name '*.cee' 2>/dev/null)
 
 $(CEE_STAMP): $(CEE_SOURCES) $(ROOT)/scripts/cee-gen.py

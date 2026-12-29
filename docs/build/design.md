@@ -214,6 +214,9 @@ behind silently. A fix removes both. Where the two architectures differ
 (the AArch64 Linux signal frame was large only there), only
 the large definition is wrapped.
 
+That is one frame at a time. For CeeSafe sources the build also checks whole call paths and refuses a recursion with no
+stated depth, before it compiles the object ([`ceesafe.md`](ceesafe.md), "The kernel's stack"; 2026-12-29).
+
 ## CeeSafe sources
 
 Some kernel code is written in CeeSafe, a memory-safe language compiled to C

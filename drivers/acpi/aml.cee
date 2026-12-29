@@ -9,7 +9,9 @@
 // Firmware is not trusted to be right:
 //
 //   - Nothing here recurses on what a table says. A run has a stack of terms, one of values and one of calls, each of
-//     a fixed size, and ends with an error when one is full.
+//     a fixed size, and ends with an error when one is full. What does recurse (a field in a field, a run for a PCI
+//     address that a run needs, a package's copy) counts how deep it is, ends with an error past a fixed depth, and
+//     states that depth to the build's stack check (@recursionDepth).
 //   - A run ends after STEPS steps, and after it has slept for SLEEP_MS in all.
 //   - Objects and names live in two pools with a most, OBJECTS and NAMES, and are known by number. A number that is
 //     no object's reads as one that has nothing.
@@ -343,10 +345,14 @@ unsafe fn putElement(p: u32, k: usize, v: u32) {
 }
 
 const COPY_DEPTH: u32 = 8;
+const COPY_FRAMES: u32 = 9; // COPY_DEPTH + 1
 
 /// A value of its own: what is written to in place (a buffer, a text, a package) is copied, unless the caller is the
 /// only one that has it. Takes the caller's hold of `i`, and gives one of the answer.
+/// Recursion depth: COPY_FRAMES, COPY_DEPTH + 1. Each caller passes `depth` 0, and a package goes into its elements
+/// only while `depth` is not COPY_DEPTH.
 /// Safety: as fail.
+@recursionDepth(COPY_FRAMES)
 unsafe fn alone(i: u32, depth: u32) -> u32 {
     let o = ob(i);
     if ((o.kind != STRING && o.kind != BUFFER && o.kind != PACKAGE) || (o.count == 1 && o.kind != PACKAGE)) {
@@ -841,6 +847,9 @@ unsafe fn stringOf(r: *mut Run, i: u32, how: u32) -> u32 {
 
 const PCI: u16 = 2;
 const FIELD_DEPTH: u32 = 4;
+/// A field's units, or banks, at work at once: FIELD_DEPTH + 1 for a field, and as many for one that a PCI address on the
+/// way needs (ADDRESS_DEPTH).
+const FIELD_FRAMES: u32 = 10;
 
 /// Bits `from`.. of `b`, `n` of them, at most 64.
 /// Safety: `b` has them.
@@ -890,10 +899,13 @@ fn unitOf(o: borrow Object, regionBits: u64) -> u32 {
 }
 
 /// One access to the unit at byte `at` of what a field lies in.
+/// Recursion depth: FIELD_FRAMES. A field starts at `depth` 0, each field inside it is one deeper, and none goes on from
+/// FIELD_DEPTH; numberAt lets a second one start inside the first, and no third.
 /// Safety: as fail; `f` is a FIELD.
+@recursionDepth(FIELD_FRAMES)
 unsafe fn unit(f: u32, at: u64, bits: u32, write: bool, v: borrow mut u64, depth: u32) {
     let o = ob(f);
-    if (depth == FIELD_DEPTH) {
+    if (depth >= FIELD_DEPTH) {
         fail(E_LIMIT);
         return;
     }
@@ -951,9 +963,15 @@ unsafe fn homeBits(o: borrow Object) -> u64 {
 }
 
 /// The bank that a banked field is in, chosen; and the firmware's lock taken where the field asks for it.
+/// Recursion depth: FIELD_FRAMES, as unit's: a bank's register may be in a bank too.
 /// Safety: as fail.
+@recursionDepth(FIELD_FRAMES)
 unsafe fn enter(f: u32, depth: u32) -> bool {
     let o = ob(f);
+    if (o.space == BANKED && depth >= FIELD_DEPTH) {
+        fail(E_LIMIT);
+        return false;
+    }
     let locked = (o.flags & 0x10) != 0 && depth == 0;
     if (locked && !aml_hw_global_lock(true)) {
         fail(E_HARDWARE);
@@ -1104,14 +1122,33 @@ unsafe fn some(from: *u8, have: u64, at: u64, n: u32) -> u64 {
     return bitsOf(from, at, if (have - at < n as u64) truncate<u32>(have - at) else n);
 }
 
+/// Numbers at work at once that a PCI address needs and that are not simply there, but a method's or a field's to say.
+/// Such a one may reach PCI settings itself, whose address may be another's to say: a device's may even be a field in
+/// its own settings, which has no end.
+const ADDRESS_DEPTH: u32 = 1;
+const ADDRESS_FRAMES: u32 = 2; // ADDRESS_DEPTH + 1: the one that is refused
+static mut ADDRESSES: u32 = 0;
+
 /// The number that `name` under `n` is or gives, or `other` where there is none.
+/// Recursion depth: ADDRESS_FRAMES. It evaluates only while fewer than ADDRESS_DEPTH others do.
 /// Safety: as fail.
+@recursionDepth(ADDRESS_FRAMES)
 unsafe fn numberAt(n: u32, name: u32, other: u64) -> u64 {
     let c = child(n, name);
     if (c == 0) {
         return other;
     }
+    let there = ob(nd(c).object);
+    if (there.kind == INTEGER) {
+        return there.value;
+    }
+    if (ADDRESSES == ADDRESS_DEPTH) {
+        fail(E_LIMIT);
+        return other;
+    }
+    ADDRESSES += 1;
     let v = evaluate(c, 0 as *u32, 0);
+    ADDRESSES -= 1;
     let out = if (ob(v).kind == INTEGER) ob(v).value else other;
     drop_(v);
     return out;
