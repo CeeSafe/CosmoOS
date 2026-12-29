@@ -68,11 +68,13 @@ def check_window(d):
     said = d.dir / "program0"
     wait(lambda: "copied" in said.read_text(), "what it copied")
     second = d.start(LXWIN, WAYLAND_DISPLAY=late(d))
-    wait(lambda: "shown" in (d.dir / "program1").read_text(), "another")
+    # "shown" is what it has asked for. The desktop shows it, and gives it the keys, when it has heard that.
+    wait(lambda: "lxwin: keys" in (d.dir / "program1").read_text(), "another, with the keyboard")
     d.key(V)
     wait(lambda: "pasted from a Linux program" in (d.dir / "program1").read_text(), "the first one's words")
     d.key(Q)
     wait(lambda: second.poll() is not None, "the end of the second")
+    wait(lambda: said.read_text().count("lxwin: keys") == 2, "the keyboard, back at the first")
     d.key(Q)
     wait(lambda: first.poll() is not None, "the end of the first")
     assert (first.returncode, second.returncode) == (0, 0), (said.read_text(), first.returncode, second.returncode)
