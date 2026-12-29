@@ -362,10 +362,37 @@ class Boot:
         return time.monotonic() - self.t0
 
 
+LOG_LINE = re.compile(r"\[(?: INFO| WARN|ERROR|DEBUG)\] ")
+
+
+def mended(text):
+    """The console's text with each line whole that a line of the kernel's log cut in two. A program writes a line in
+    several pieces when it likes; the kernel's line falls between two of them, from another CPU, and the rest of the
+    program's line comes after it, or after several. Here the program's line stands whole before them."""
+    out, held, log = [], None, []
+    for line in text.split("\n"):
+        m = LOG_LINE.search(line)
+        if held is None:
+            if m is None or m.start() == 0:
+                out.append(line)
+            else:
+                held, log = line[:m.start()], [line[m.start():]]
+        elif m is not None and m.start() == 0:
+            log.append(line)
+        elif m is not None:   # the rest was cut again
+            held += line[:m.start()]
+            log.append(line[m.start():])
+        else:
+            out += [held + line, *log]
+            held = None
+    return "\n".join(out + ([held, *log] if held is not None else []))
+
+
 def need(text, pattern, what):
-    """The match of `pattern`; without one, the failure shows what there was: a CI run's other files are hard to come
-    by, and a line can be missing, be another, or have something in front of it."""
-    m = re.search(pattern, text, re.M)
+    """The match of `pattern`, in the text as it came or with the lines whole that the kernel's log cut; without one,
+    the failure shows what there was: a CI run's other files are hard to come by, and a line can be missing, be
+    another, or have something in front of it."""
+    m = re.search(pattern, text, re.M) or re.search(pattern, mended(text), re.M)
     if not m:
         raise Fail(f"{what}: no line matching {pattern!r} in" + "".join(f"\n  | {ln}" for ln in text.splitlines()[-150:]))
     return m

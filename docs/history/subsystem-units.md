@@ -5729,6 +5729,14 @@ See the [history index](README.md).
     lists of Ubuntu needs it.
   - `lxtest`; `tools/mremap-move-probe.py`. Backlog LX-9 in part. Report:
     `docs/audit/2026-12-28-mremap-move-report.md`.
+- **Four tests made steady** (2026-12-29, `steady-tests`):
+  - A program's line that the kernel's log cut in two is read whole; QEMU's ports are ones that the system gives to
+    nobody; the longer of two sounds is measured on its own side.
+  - A fifth, in the desktop's checks: a key waits until the window that it is for has the keyboard.
+    And a sixth, in the kernel's own: `lockup-sample` samples again when another thread has the spinner's CPU.
+  - `tests/boot/test_boot_reads.py`, `tools/steady-tests-probe.py`, `tools/window-keys-probe.py`,
+    `tools/lockup-passer-probe.py`. Report:
+    `docs/audit/2026-12-29-steady-tests-report.md`.
 - **A pipe closed at both ends at once** (2026-12-28, `pipe-close`):
   - The release that saw both counts at zero freed the ring while the other could still be waking a
     queue in it. Each end, and each open of a FIFO, has a hold on the ring until its wakes are done.

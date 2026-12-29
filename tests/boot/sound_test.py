@@ -121,6 +121,13 @@ def runs(pieces):
     return out
 
 
+def on_left(pieces, tone):
+    """The sounds of `tone` on the left, whatever is on the right: as runs. The piece in which another program begins
+    or ends on the right can measure there as any tone, and `runs` then takes it for a sound of its own and leaves it
+    out, up to four of them around one other sound; what the left plays goes on through all of them."""
+    return [r for r in runs([(left, (0, 0)) for left, _ in pieces]) if r[0] == tone]
+
+
 def expect(name, got, left, right, seconds, results, loud=LOUD):
     """One run of these two tones for the time, about as loud as it should be; a gap would have made two of it."""
     if got[:2] != (left, right):
@@ -187,7 +194,8 @@ def main():
         b.run("sleep 1")
         need(b.status(f"{PLAY}/tmp/b.wav", "b"), r"^b=0$", "b.wav played")
         b.run("sleep 1")
-        need(b.status(f"{PLAY}/tmp/c.wav & sleep 0.2; {PLAY}/tmp/e.wav", "two"), r"^two=0$",
+        # dd says at its end what it copied: the background one's words can fall into the prompt that the test waits for.
+        need(b.status(f"{PLAY}/tmp/c.wav 2>/dev/null & sleep 0.2; {PLAY}/tmp/e.wav", "two"), r"^two=0$",
              "a second program that plays beside the first")
         b.run("sleep 2")
         need(b.status(f"{PLAY}/tmp/d.raw", "d"), r"^d=0$", "plain samples played")
@@ -229,7 +237,8 @@ def main():
         b.kill()
         srv.shutdown()
     try:
-        heard = runs(hear(record, (500, 700, 900, 1200, 1300, 1500, 1750, 2000, 2500, 3000)))
+        pieces = hear(record, (500, 700, 900, 1200, 1300, 1500, 1750, 2000, 2500, 3000))
+        heard = runs(pieces)
         if len(heard) != 11:
             raise Fail(f"heard {len(heard)} sounds, not 11: " +
                        ", ".join(f"{l}/{r} Hz {n / 50:.2f} s" for l, r, n, _ in heard))
@@ -237,8 +246,10 @@ def main():
         expect("c. 11025 Hz mono, 8 bits", heard[1], 700, 700, 1.0, results)
         alone, both, after = heard[2:5]
         expect("d. two programs, both", both, 900, 1300, 0.5, results)
-        expect("d. the first of them, in all", (900, 0, alone[2] + both[2] + after[2], min(alone[3], after[3])), 900, 0, 1.0,
-               results)
+        whole = on_left(pieces, 900)
+        if len(whole) != 1:
+            raise Fail("d. the first of them has a gap: " + ", ".join(f"{n / 50:.2f} s" for _, _, n, _ in whole))
+        expect("d. the first of them, in all", whole[0], 900, 0, 1.0, results)
         if alone[:2] != (900, 0) or after[:2] != (900, 0):
             raise Fail(f"d. heard {alone} and {after} before and after the second program")
         expect("e. plain samples", heard[5], 1500, 1500, 0.5, results)

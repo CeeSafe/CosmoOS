@@ -146,12 +146,31 @@ def _close(sock):
         pass
 
 
+# Where free_port looks. A port is handed to QEMU by its number, so there is a moment in which nobody holds it. The
+# system hands out ports of its own from 32768 up (49152 on macOS), to every connection that names none; one of those
+# took a port of this harness in that moment, and QEMU ended with "Could not set up host forwarding rule"
+# (docs/testing/flakes.md, "a port that was free a moment ago"). Nothing is handed out below.
+PORTS = range(20000, 32000)
+_given = set()   # by this process, which may close one and ask again before QEMU has the first
+
+
 def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+    """A port of 127.0.0.1 that nobody has now, for TCP or for UDP, that the system gives to nobody by itself, and
+    that this process has not been given before."""
+    for _ in range(1000):
+        port = random.choice(PORTS)
+        if port in _given:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as t, \
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            try:
+                t.bind(("127.0.0.1", port))
+                u.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        _given.add(port)
+        return port
+    raise OSError(f"no free port between {PORTS[0]} and {PORTS[-1]}")
 
 
 class NetTest:

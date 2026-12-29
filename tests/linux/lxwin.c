@@ -5,7 +5,8 @@
  *
  *   lxwin        a green window. C copies "from a Linux program"; V says what was copied; Q ends it.
  *
- * It says each thing on a line: "lxwin: shown", "lxwin: copied", "lxwin: pasted TEXT", "lxwin: FAIL …".
+ * It says each thing on a line: "lxwin: shown", "lxwin: keys" when it gets the keyboard, "lxwin: copied",
+ * "lxwin: pasted TEXT", "lxwin: FAIL …".
  */
 #include "lxabi.h"
 
@@ -240,6 +241,8 @@ int main(int argc, char **argv)
             return 0;
         if (e[0] == KEYBOARD && number == 0)
             sc1(LX_close, file()); /* the keymap */
+        if (e[0] == KEYBOARD && number == 1)
+            say("keys", "", 0);
         if (e[0] == KEYBOARD && number == 3 && e[5] == 1) {
             uint32_t serial = e[2], key = e[4];
             if (key == 46)

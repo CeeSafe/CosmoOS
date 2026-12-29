@@ -32,17 +32,10 @@
 #define STR(x)  STR_(x)
 
 /*
- * "Every thread this test made is gone" is an EVENTUAL condition, and asserting it the instant a join returns was
- * wrong. `thread_join` returns on the exiting thread's `complete(&self->exited)`; the count falls in
- * `thread_unregister`, which runs from the LAST `thread_put` -- and the exiting thread's own reference is dropped by
- * the reaper after it has switched away (kernel/scheduler/thread.c). So between a join returning and the count
- * falling there is a window the implementation genuinely has, and six checks here had no allowance for it. It fired
- * for the first time on 2026-09-20, on the branch that put a thread-creating self-test immediately before these
- * (`virtio-remove-inflight`), which is a change of timing and not of mechanism: the window was always there.
- *
- * Waiting for the condition is no weaker than asserting it -- the bound is finite, so a test that really leaks a
- * thread still fails -- and it is the repair `docs/testing/flakes.md` prescribes for this shape, already made once
- * for `lxtest`'s tgkill-after-join.
+ * "Every thread this test made is gone" comes true a moment after a join, not with it: `thread_join` returns on the
+ * exiting thread's `complete(&self->exited)`, and the count falls in `thread_unregister`, with the LAST `thread_put`,
+ * which the reaper does after that thread has switched away (kernel/scheduler/thread.c; seen first on 2026-09-20).
+ * Waiting is no weaker than asserting: the bound is finite, so a test that leaks a thread still fails.
  */
 static bool threads_settled(unsigned before)
 {
@@ -137,14 +130,25 @@ static unsigned watcher_of(unsigned k)
     return k;
 }
 
-/* A sample that CPU k answers; its start in t0. In one of fifty the host kept a virtual CPU for longer than the 5 ms,
- * with others busy (docs/testing/flakes.md, 2026-12-26), so a miss is printed and asked again, nine times. */
-static bool sample_until(int k, cpumask_t *m, uint64_t *t0)
+/* Is CPU k's sample one of this spinner, by the address that spin_here returns to? */
+static bool shows(int k, const struct spinner *s)
+{
+    const struct cpu_sample *sm = &percpu_get((unsigned)k)->sample;
+    for (unsigned i = 1; i < sm->depth && i < LOCKUP_TRACE_MAX; i++)
+        if (sm->trace[i] == s->ret)
+            return true;
+    return false;
+}
+
+/* A sample that CPU k answers, and that shows `s` if given; its start in t0. In one of fifty the host kept a virtual
+ * CPU for longer than the 5 ms, with others busy (docs/testing/flakes.md, 2026-12-26), and a thread of the kernel's has
+ * a spinner's CPU for a moment now and then (2026-12-29): another is printed and asked again, nine times. */
+static bool sample_until(int k, cpumask_t *m, uint64_t *t0, const struct spinner *s)
 {
     for (unsigned tries = 0;; tries++) {
         *t0 = clock_now_ns();
         bool ok = lockup_sample_all(NULL, LOCKUP_SAMPLE_TIMEOUT_NS, m);
-        if (!ok || (*m & CPUMASK_OF((unsigned)k)) || tries == 9)
+        if (!ok || ((*m & CPUMASK_OF((unsigned)k)) && (s == NULL || shows(k, s))) || tries == 9)
             return ok;
         lockup_print_samples(*m);
     }
@@ -182,7 +186,7 @@ static bool selftest_lockup_sample_pinned(const char **reason)
 
     uint64_t t0;
     cpumask_t m = 0;
-    bool ok = sample_until(k, &m, &t0);
+    bool ok = sample_until(k, &m, &t0, &s);
     uint64_t t1 = clock_now_ns();
     /* Only an acknowledged response has published its fields. A late
      * responder may still be writing when the returned mask omits it. */
@@ -337,8 +341,7 @@ static bool selftest_lockup_report_skew_pinned(const char **reason)
 #endif
 }
 
-/* Pinned to the CPU it starts on for the whole test: the CPUs it names as "here" and "another" are claims about this
- * thread's CPU that must outlive its sleeps (S25). The pin is the affinity the check honours. */
+/* Pinned, as selftest_lockup_sample is and for the same reason. */
 bool selftest_lockup_report_skew(const char **reason)
 {
     cpumask_t saved = thread_pin_self();
@@ -363,7 +366,7 @@ static bool selftest_lockup_sample_irqoff_pinned(const char **reason)
 
     cpumask_t m = 0;
     uint64_t t0;
-    bool ok = arch_ipi_nmi_capable() ? sample_until(k, &m, &t0) : lockup_sample_all(NULL, LOCKUP_SAMPLE_TIMEOUT_NS, &m);
+    bool ok = arch_ipi_nmi_capable() ? sample_until(k, &m, &t0, NULL) : lockup_sample_all(NULL, LOCKUP_SAMPLE_TIMEOUT_NS, &m);
     const struct percpu *pk = percpu_get((unsigned)k);
     bool answered = (m & CPUMASK_OF((unsigned)k)) != 0;
     bool nmi = pk->sample.nmi;
@@ -375,7 +378,7 @@ static bool selftest_lockup_sample_irqoff_pinned(const char **reason)
     /* Then it restores, and the next sample answers on both. */
     stop_spinner(&s, t);
     cpumask_t m2 = 0;
-    bool ok2 = sample_until(k, &m2, &t0);
+    bool ok2 = sample_until(k, &m2, &t0, NULL);
     if (ok2)
         lockup_print_samples(m2);
 
@@ -398,8 +401,7 @@ static bool selftest_lockup_sample_irqoff_pinned(const char **reason)
     return true;
 }
 
-/* Pinned to the CPU it starts on for the whole test: the CPUs it names as "here" and "another" are claims about this
- * thread's CPU that must outlive its sleeps (S25). The pin is the affinity the check honours. */
+/* Pinned, as selftest_lockup_sample is and for the same reason. */
 bool selftest_lockup_sample_irqoff(const char **reason)
 {
     cpumask_t saved = thread_pin_self();
@@ -528,8 +530,7 @@ static bool selftest_lockup_sample_busy_pinned(const char **reason)
     return true;
 }
 
-/* Pinned to the CPU it starts on for the whole test: the CPUs it names as "here" and "another" are claims about this
- * thread's CPU that must outlive its sleeps (S25). The pin is the affinity the check honours. */
+/* Pinned, as selftest_lockup_sample is and for the same reason. */
 bool selftest_lockup_sample_busy(const char **reason)
 {
     cpumask_t saved = thread_pin_self();
@@ -602,8 +603,7 @@ static bool selftest_lockup_soft_pinned(const char **reason)
     return true;
 }
 
-/* Pinned to the CPU it starts on for the whole test: the CPUs it names as "here" and "another" are claims about this
- * thread's CPU that must outlive its sleeps (S25). The pin is the affinity the check honours. */
+/* Pinned, as selftest_lockup_sample is and for the same reason. */
 bool selftest_lockup_soft(const char **reason)
 {
     cpumask_t saved = thread_pin_self();

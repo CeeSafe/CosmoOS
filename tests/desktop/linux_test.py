@@ -7,8 +7,11 @@ LXWIN is tests/linux/lxwin.c built. In CosmoOS tests/boot/desktop_test.py starts
 """
 import os
 import shlex
+import socket
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -20,6 +23,43 @@ RUN = Path(__file__).resolve().parents[2] / "ports" / "desktop" / "linux-run"
 C, V, Q, SUPER, SPACE = 46, 47, 16, 125, 57
 
 
+def late(d):
+    """Another socket of the desktop's, where what a program says arrives a fifth of a second later, as on a computer that
+    does something else in between. What the test does meanwhile is what it does too early."""
+    here = socket.socket(socket.AF_UNIX)
+    here.bind(f"{d.dir}/late")
+    here.listen(1)
+
+    def pass_on(a, b, delay):
+        try:
+            while True:
+                data, files, _, _ = socket.recv_fds(a, 4096, 8)
+                time.sleep(delay)
+                if not data:
+                    break
+                sent = socket.send_fds(b, [data], files)
+                b.sendall(data[sent:])
+                for f in files:
+                    os.close(f)
+        except OSError:   # it ended with something unread
+            pass
+        for end in (a, b):
+            try:
+                end.shutdown(socket.SHUT_RDWR)
+            except OSError:   # it has gone
+                pass
+
+    def serve():
+        program, _ = here.accept()
+        desktop = socket.socket(socket.AF_UNIX)
+        desktop.connect(d.path)
+        threading.Thread(target=pass_on, args=(desktop, program, 0), daemon=True).start()
+        pass_on(program, desktop, 0.2)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return "late"
+
+
 def check_window(d):
     """It opens, hears the keys, and copies and pastes with the others."""
     first = d.start(LXWIN, WAYLAND_DISPLAY=os.path.basename(d.path))
@@ -27,12 +67,14 @@ def check_window(d):
     d.key(C)
     said = d.dir / "program0"
     wait(lambda: "copied" in said.read_text(), "what it copied")
-    second = d.start(LXWIN, WAYLAND_DISPLAY=os.path.basename(d.path))
-    wait(lambda: "shown" in (d.dir / "program1").read_text(), "another")
+    second = d.start(LXWIN, WAYLAND_DISPLAY=late(d))
+    # "shown" is what it has asked for. The desktop shows it, and gives it the keys, when it has heard that.
+    wait(lambda: "lxwin: keys" in (d.dir / "program1").read_text(), "another, with the keyboard")
     d.key(V)
     wait(lambda: "pasted from a Linux program" in (d.dir / "program1").read_text(), "the first one's words")
     d.key(Q)
     wait(lambda: second.poll() is not None, "the end of the second")
+    wait(lambda: said.read_text().count("lxwin: keys") == 2, "the keyboard, back at the first")
     d.key(Q)
     wait(lambda: first.poll() is not None, "the end of the first")
     assert (first.returncode, second.returncode) == (0, 0), (said.read_text(), first.returncode, second.returncode)
