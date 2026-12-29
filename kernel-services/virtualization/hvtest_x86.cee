@@ -25,6 +25,8 @@
 //   hv-mem-changes    the log of changed pages (changes.cee; VIRT-4): the sets that known writes make, exactly; then a
 //                     guest writing at random on another CPU, whose memory a copy follows by the sets alone
 //                     (guest_changes.S)
+//   hv-mem-unmap      a page taken from a guest that is writing it on another CPU gets no write once the call returned
+//                     (guest_unmap.S)
 //
 // Built on x86-64 only (kernel/arch/x86_64/arch.mk). A guest is made from the public API as hvtest.c's make_guest
 // makes one: 1 MiB at 0, the image at 0x1000, vCPU 0 entering there. The vCPU's registers and an exit are C state:
@@ -142,6 +144,9 @@ extern "C" {
     const EXIT_STOPPED: u32 = 11;
     fn kzalloc(size: usize) -> *mut void;
     fn cpu_online_mask() -> u64;
+    fn thread_pin_self() -> u64;
+    fn thread_set_affinity_self(affinity: u64);
+    fn raw_cpu_id() -> u32;
     fn vm_msi(vm: *mut vm, address: u64, data: u64) -> i32;
     fn vm_irqchip(vm: *mut vm) -> i32;
     fn eventfd_obj_create(initval: u64, semaphore: bool, out: *mut *mut kobject) -> i32;
@@ -1926,18 +1931,13 @@ unsafe fn changesOf(g: borrow Guest) -> StringView? {
     return null;
 }
 
-/// Safety: the runner's `reason`.
-@export("selftest_hv_mem_changes")
-unsafe fn memChanges(reason: *mut *CChar) -> bool {
-    if (noBackend(reason)) {
-        return true;
-    }
-    let g = makeGuest("tests/hv/guest_changes.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+/// Flat protected mode without paging, the stack below 0x8000.
+/// Safety: `v` is a live vCPU not running.
+unsafe fn startFlat(v: *mut vcpu) -> bool {
     var slot = [0u64; REGS_WORDS];
     let rp = borrow mut slot as *mut [u64; REGS_WORDS] as *mut cosmo_vcpu_regs;
-    var why: StringView? = null;
-    if (vcpu_get_regs(g.v, rp) != 0) {
-        why = Some("vcpu_get_regs failed\0");
+    if (vcpu_get_regs(v, rp) != 0) {
+        return false;
     }
     let r = Ptr.toBorrowMut(rp);
     r.cr0 = 0x11; // PE | ET
@@ -1948,15 +1948,102 @@ unsafe fn memChanges(reason: *mut *CChar) -> bool {
     flat(mut r.fs, 0x10, 0xC093);
     flat(mut r.gs, 0x10, 0xC093);
     r.rsp = 0x8000;
-    if (why.isNull() && vcpu_set_regs(g.v, rp as *cosmo_vcpu_regs) != 0) {
-        why = Some("vcpu_set_regs refused protected mode\0");
+    return vcpu_set_regs(v, rp as *cosmo_vcpu_regs) == 0;
+}
+
+/// Safety: the runner's `reason`.
+@export("selftest_hv_mem_changes")
+unsafe fn memChanges(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
     }
+    let g = makeGuest("tests/hv/guest_changes.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    var why: StringView? = if (startFlat(g.v)) null else Some("vcpu_set_regs refused protected mode\0");
     if (why.isNull()) {
         why = changesOf(g);
     }
     if (why.isNull()) {
         why = followsRunning(g);
     }
+    dropGuest(g);
+    let text = why ?? { return true; };
+    return failed(reason, text);
+}
+
+// --- hv-mem-unmap: no write lands in a page that was taken away ---
+
+const COUNTED: u64 = 0x20000;
+const UNMAP_ROUNDS: u32 = 32;
+/// How long the page is watched after it was taken: less than a tick, at which a CPU leaves its guest anyway.
+const WATCH_NS: u64 = 300_000;
+
+/// Safety: `vm` is a live VM.
+unsafe fn counted(vm: *mut vm) -> u32 {
+    var n: u32 = 0;
+    let _ = vm_mem_read(vm, COUNTED, borrow mut n as *mut u32 as *mut void, 4);
+    return n;
+}
+
+/// One round: the guest counts on another CPU, its page is taken away, and the count stands still from then on. The
+/// guest's next write comes to its owner; the page is given back.
+/// Safety: `g` is a live guest, not running.
+unsafe fn unmapsRunning(g: borrow Guest, cpus: u64) -> StringView? {
+    var r = Runner { v: g.v, ok: false, e: Exit.create() };
+    let before = counted(g.vm);
+    let t = thread_create_on(runnerMain, borrow mut r as *mut Runner as *mut void, "hv-unmap\0".ptr as *CChar,
+        SCHED_PRIO_DEFAULT, cpus);
+    if (t.isNull()) {
+        return Some("no thread for the guest\0");
+    }
+    var waited: u32 = 0;
+    while (counted(g.vm) == before && waited < 2000) {
+        thread_sleep_ns(1_000_000);
+        waited += 1;
+    }
+    let rc = vm_mem_protect(g.vm, COUNTED, 0x1000, 0);
+    let at = counted(g.vm);
+    let start = clock_now_ns();
+    while (clock_now_ns() - start < WATCH_NS) {
+    }
+    let moved = counted(g.vm) != at;
+    if (rc != 0) {
+        vcpu_stop(g.v);
+    }
+    thread_join(t);
+    if (rc != 0 || at == before) {
+        return Some("the guest did not count, or its page could not be taken\0");
+    }
+    if (moved) {
+        return Some("a guest wrote a page after it was taken away\0");
+    }
+    if (!r.ok || r.e.kind() != EXIT_MMIO || r.e.gpa() != COUNTED || !r.e.mmioWrite()) {
+        endedAt("hv-mem-unmap", r.e);
+        return Some("the write to the page that is gone did not come to the owner\0");
+    }
+    return if (vm_mem_protect(g.vm, COUNTED, 0x1000, PROT_RWX) == 0) null
+        else Some("the page could not be given back\0");
+}
+
+/// Safety: the runner's `reason`.
+@export("selftest_hv_mem_unmap")
+unsafe fn memUnmap(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    if ((cpu_online_mask() & 2) == 0) {
+        info("selftest: hv-mem-unmap: skipped: one CPU, where no guest runs beside its owner");
+        return true;
+    }
+    let g = makeGuest("tests/hv/guest_unmap.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    var why: StringView? = if (startFlat(g.v)) null else Some("vcpu_set_regs refused protected mode\0");
+    var round: u32 = 0;
+    let before = thread_pin_self(); // the guest runs on another CPU than this
+    let cpus: u64 = if (raw_cpu_id() == 1) 1 else 2;
+    while (why.isNull() && round < UNMAP_ROUNDS) {
+        why = unmapsRunning(g, cpus);
+        round += 1;
+    }
+    thread_set_affinity_self(before);
     dropGuest(g);
     let text = why ?? { return true; };
     return failed(reason, text);

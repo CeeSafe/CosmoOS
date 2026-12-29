@@ -5780,6 +5780,6 @@ See the [history index](README.md).
     page exits, is noted and runs again; the kernel's own writes count.
   - NPT and EPT have one builder, `nested.cee`, in place of `svm_npt.c` and `vmx_ept.c`.
   - Under SVM an unmap returned while a vCPU ran on with the old translation: it now makes the vCPU leave first.
-  - Self-test `hv-mem-changes` (`guest_changes.S`), `vmmtest`, host tests `test_hv` and `test_vmx`;
+  - Self-tests `hv-mem-changes` (`guest_changes.S`) and `hv-mem-unmap` (`guest_unmap.S`), `vmmtest`, host tests `test_hv` and `test_vmx`;
     `tools/guest-changes-probe.py`.
   - Backlog VIRT-4: ballooning and AArch64 are left. Report: `docs/audit/2026-12-29-guest-changes-report.md`.

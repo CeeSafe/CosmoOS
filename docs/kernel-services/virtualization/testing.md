@@ -469,6 +469,10 @@ driver's acceptance test (`docs/drivers/vmbus/design.md`).
   rounds by the sets alone. Stopped, and after a last set, the copy is the
   guest's memory. `vmmtest` makes the same calls as a program: the
   arguments refused, a set, and one whose buffer cannot be written.
+- **`hv-mem-unmap`** (`hvtest_x86.cee`, `guest_unmap.S`): a guest counts in
+  one page on another CPU, and the owner takes the page away, 32 times.
+  From the call's return on the count stands still, and the guest's next
+  write comes to the owner. Skipped with one CPU.
 - **CR2 across exits**, in `hv-guest-dr` (`hvtest_x86.cee`,
   `guest_cr2.S`): the CR2 a guest writes is the one its owner reads at the
   next exit, and the one the owner writes is the one the guest reads.

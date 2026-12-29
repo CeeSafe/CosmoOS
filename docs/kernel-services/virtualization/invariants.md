@@ -225,7 +225,8 @@ caches nothing. SVM has the same property by a blunter route: every
 `VMRUN` flushes the guest's ASID, and an unmap makes each CPU that is in
 the guest leave it before it returns (`leave_all`); until the unit
 `vmm-dirty-pages` it did not, and a vCPU that ran on could still reach a
-page that was given back. *Checked by*: review only — see V18.
+page that was given back. *Checked by*: `hv-mem-unmap`; the reuse of a
+tag by another VM by review only — see V18.
 *Gap*: like everything else in the backend, this has never run.
 
 ### V18. A guest runs at EL1 with EL2 in between, and nothing of the host goes with it

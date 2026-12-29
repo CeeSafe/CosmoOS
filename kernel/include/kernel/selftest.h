@@ -612,6 +612,7 @@ bool selftest_hv_guest_msr(const char **reason);
 bool selftest_hv_guest_fault(const char **reason);
 bool selftest_hv_guest_nmi(const char **reason);
 bool selftest_hv_mem_changes(const char **reason);
+bool selftest_hv_mem_unmap(const char **reason);
 bool selftest_hv_guest_state(const char **reason);
 bool selftest_hv_state_refused(const char **reason);
 bool selftest_hv_guest_string(const char **reason);

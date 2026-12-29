@@ -25,7 +25,8 @@ Design: `docs/kernel-services/virtualization/design.md`, "Changed pages"; invari
 
 Under SVM an unmap returned while another vCPU could still be in the guest with the old translation, and the pages were
 then given back. VMX sends INVEPT for this. SVM now makes each CPU the VM ran on leave the guest first. Found by reading.
-It has no test of its own; the same function is what a take rests on under SVM.
+`hv-mem-unmap` (`guest_unmap.S`) is its test: a guest counts in a page on another CPU while the page is taken away, and the
+count must stand still from the call's return on. `tools/guest-changes-probe.py --old unmap` shows that it fails without the mend.
 
 Under SVM an INT, INT3 or INTO whose delivery an exit cut short was injected with RIP still at the instruction, so that it
 ran twice. A log makes such exits common: the push is the first write to the stack's page. It now runs again instead.

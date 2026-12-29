@@ -2,17 +2,18 @@
 """Prove that hv-mem-changes finds a page that changed and is in no set (backlog VIRT-4).
 
 SYS_vm_mem_changes is new, so there is no old kernel to fail. Each --old mode takes away one thing that the
-test asks for, in a throwaway worktree of --tree, and passes when hv-mem-changes fails there and no other self-test:
+test asks for, in a throwaway worktree of --tree, and passes when hv-mem-changes, or the test named, fails there and no other self-test:
 
     --old note    the kernel's own writes into the guest are not noted (guestmem.c)
     --old flush   a take returns while a CPU still has the right to write that it took (vmx.c, svm.c)
     --old int     an INT whose push was logged is injected and not run again (svm.c: QEMU)
+    --old unmap   an unmap returns while a CPU is in the guest with the old translation (svm.c: QEMU); hv-mem-unmap fails
 
 Without --old the tree is booted as it is, and hv-mem-changes and every other self-test must pass. The boot is QEMU's
 (nested SVM, two CPUs), or with --hyperv one under Hyper-V with nested VT-x, as tools/hyperv-vmx-run.sh does. QEMU's
 emulated CPUs keep few translations, so `flush` is a proof under Hyper-V only.
 
-    tools/guest-changes-probe.py [--old note|flush|int] [--tree HEAD] [--hyperv [--dir 'D:\\CosmoOS\\hyperv'] [--name CosmoOS-C1]]
+    tools/guest-changes-probe.py [--old note|flush|int|unmap] [--tree HEAD] [--hyperv [--dir 'D:\\CosmoOS\\hyperv'] [--name CosmoOS-C1]]
 
 Logs stay under out/guest-changes-probe/<mode>. Exit 0: proven; 1: not.
 """
@@ -32,7 +33,10 @@ BREAKS = {
     "flush": [("kernel/arch/x86_64/vmx.c", "gpa, op);\n    invalidate_vm(vm);\n", "gpa, op);\n"),
               ("kernel/arch/x86_64/svm.c", "gpa, op);\n    leave_all(vm);\n", "gpa, op);\n")],
     "int": [("kernel/arch/x86_64/svm.c", "        else if (!software)\n", "        else if (!software || cut)\n")],
+    "unmap": [("kernel/arch/x86_64/svm.c", "    if (rc == 0)\n        leave_all(vm);\n    return rc;\n", "    return rc;\n")],
 }
+# The self-test that fails where a thing is taken away.
+FAILS = {"unmap": "hv-mem-unmap"}
 
 
 def main():
@@ -70,7 +74,7 @@ def main():
         failed = re.findall(r"^SELFTEST: (\S+)\s+\.\.\. FAIL", log, re.M)
         passed = re.search(r"^SELFTEST: hv-mem-changes\s+\.\.\. ok", log, re.M) is not None
         if args.old:
-            proof = failed == ["hv-mem-changes"] and "KERNEL PANIC" not in log
+            proof = failed == [FAILS.get(mode, "hv-mem-changes")] and "KERNEL PANIC" not in log
         else:
             proof = rc == 0 and passed and not failed and "SELFTEST: PASS" in log and "KERNEL PANIC" not in log
         print(f"PROBE: {'PASS' if proof else 'FAIL'} arch=x86_64 mode={mode} ({work})")

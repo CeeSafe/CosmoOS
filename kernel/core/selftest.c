@@ -1027,6 +1027,7 @@ static const struct selftest tests[] = {
     { "hv-guest-state",  selftest_hv_guest_state },
     { "hv-state-refused", selftest_hv_state_refused },
     { "hv-mem-changes",  selftest_hv_mem_changes },
+    { "hv-mem-unmap",    selftest_hv_mem_unmap },
     { "hv-guest-string", selftest_hv_guest_string },
     { "hv-guest-smp-pio", selftest_hv_guest_smp_pio },
     { "hv-guest-msi",    selftest_hv_guest_msi },
