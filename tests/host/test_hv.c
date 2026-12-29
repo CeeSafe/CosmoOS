@@ -160,6 +160,30 @@ int main(void)
     CHECK(!large && !(leaf & PTE_PS));
     CHECK(npt_unmap(root, 0x40000000ull, 0x1000) == 0);
 
+    /* the log of changed pages: the write right alone goes and comes, and only where the page had it */
+    CHECK(npt_map(root, 0x30000, 0x300000, 0x1000, HV_MAP_RWX) == 0);
+    CHECK(npt_map(root, 0x31000, 0x301000, 0x1000, HV_MAP_READ | HV_MAP_EXEC) == 0);
+    leaf = leaf_of(root, 0x30000, NULL);
+    CHECK(nested_log(root, 0x30000, HV_LOG_RELEASE) == 1);       /* writable: nothing to do */
+    CHECK(leaf_of(root, 0x30000, NULL) == leaf);
+    CHECK(nested_log(root, 0x30000, HV_LOG_GUARD) == 1);
+    CHECK((leaf_of(root, 0x30000, NULL) & ~(1ull << 11)) == (leaf & ~PTE_RW));
+    CHECK(npt_query(root, 0x30123, &hpa) && hpa == 0x300123);
+    CHECK(nested_log(root, 0x30000, HV_LOG_GUARD) == 0);         /* already */
+    CHECK(nested_log(root, 0x30000, HV_LOG_RELEASE) == 1);
+    CHECK(leaf_of(root, 0x30000, NULL) == leaf);
+    leaf = leaf_of(root, 0x31000, NULL);
+    CHECK(nested_log(root, 0x31000, HV_LOG_GUARD) == 0 && nested_log(root, 0x31000, HV_LOG_RELEASE) == 0);
+    CHECK(leaf_of(root, 0x31000, NULL) == leaf);                 /* its owner's read-only page stays one */
+    CHECK(nested_log(root, 0x32000, HV_LOG_GUARD) == 0 && nested_log(root, 0x32000, HV_LOG_RELEASE) == 0);
+    CHECK(nested_log(root, 0x70000000ull, HV_LOG_RELEASE) == 0); /* no table there either */
+    CHECK(nested_log(root, 0x30000, HV_LOG_GUARD) == 1 && npt_unmap(root, 0x30000, 0x1000) == 0);
+    CHECK(npt_map(root, 0x30000, 0x300000, 0x1000, HV_MAP_READ | HV_MAP_EXEC) == 0); /* mapped anew: no mark is left */
+    CHECK(nested_log(root, 0x30000, HV_LOG_RELEASE) == 0);
+    CHECK(npt_map(root, 0x50000000ull, 0x40000000ull, 0x200000, HV_MAP_RWX) == 0);
+    CHECK(nested_log(root, 0x50001000ull, HV_LOG_GUARD) == -EINVAL);   /* a large leaf is not split */
+    CHECK(npt_unmap(root, 0x50000000ull, 0x200000) == 0);
+
     /* destroy returns every table page */
     npt_destroy(root);
     CHECK(host_arena_free_pages() == free0);

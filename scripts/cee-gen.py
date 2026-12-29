@@ -209,6 +209,8 @@ PORTS = [
     ("kernel/arch/x86_64/spec.cee", "kernel/arch/x86_64/spec.c",
      "The speculative-execution policy on x86-64 (docs/kernel/security/speculation.md)",
      "kernel/include/kernel/x86_spec_types.h", True),
+    ("kernel/arch/x86_64/nested.cee", "kernel/arch/x86_64/nested.c",
+     "An x86 guest's nested page tables, AMD-V's and VT-x's (x86/svm.h, x86/vmx.h)", None, False),
     ("kernel/arch/x86_64/pti.cee", "kernel/arch/x86_64/pti.c",
      "Page tables of their own for programs, where Meltdown needs them (x86/pti.h)", None, True),
     ("kernel/arch/aarch64/spec.cee", "kernel/arch/aarch64/spec.c",

@@ -124,6 +124,14 @@ int arch_hv_vm_map(struct arch_hv_vm *vm, uint64_t gpa, paddr_t hpa, size_t len,
 int arch_hv_vm_unmap(struct arch_hv_vm *vm, uint64_t gpa, size_t len);
 /* Host-physical page behind a guest-physical address, or false. */
 bool arch_hv_vm_query(struct arch_hv_vm *vm, uint64_t gpa, paddr_t *hpa);
+/* The log of the pages a guest changes (changes.cee), a page at a time under the VM's lock. GUARD: the guest's next
+ * write there exits; 1 if it could write. RELEASE: it may write again; 1 if it may now, 0 for a page its owner made
+ * read-only, or none. FLUSH: 0 once no vCPU still writes by a right that GUARD took; interrupts on, no spinlock held.
+ * -ENOTSUP where the backend has no log. */
+#define HV_LOG_GUARD   0u
+#define HV_LOG_RELEASE 1u
+#define HV_LOG_FLUSH   2u
+int arch_hv_vm_log(struct arch_hv_vm *vm, uint64_t gpa, unsigned op);
 /* A device in the VM asserted (or dropped) shared interrupt `intid`: it
  * becomes pending in the guest's distributor and is routed to whichever
  * vCPU the guest's IROUTER names, when the guest has enabled it there.

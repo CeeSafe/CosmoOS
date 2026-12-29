@@ -17,6 +17,7 @@
 #include <kernel/pmm.h>
 #include <kernel/spinlock.h>
 #include <kernel/string.h>
+#include <kernel/smp.h>
 
 #include <arch/hv.h>
 #include <arch/irq.h>
@@ -47,6 +48,7 @@
 struct arch_hv_vm {
     paddr_t ncr3;
     uint32_t asid;
+    cpumask_t ran_on;      /* CPUs that have entered this VM */
 };
 
 struct arch_hv_vcpu {
@@ -252,9 +254,36 @@ static int svm_be_vm_map(struct arch_hv_vm *vm, uint64_t gpa, paddr_t hpa, size_
     return npt_map(vm->ncr3, gpa, hpa, len, prot);
 }
 
+static void leave_guest(void *arg)
+{
+    (void)arg;
+}
+
+/* Every VMRUN flushes the guest's translations, so none is stale once each
+ * CPU this VM ran on has left the guest, which an interrupt makes it do.
+ * Interrupts enabled, no spinlock held (smp_call_function_single). */
+static void leave_all(struct arch_hv_vm *vm)
+{
+    cpumask_t cpus = __atomic_or_fetch(&vm->ran_on, 0, __ATOMIC_SEQ_CST);   /* after the entries' change */
+    for (unsigned cpu = 0; cpu < CONFIG_MAX_CPUS; cpu++)
+        if (cpus & CPUMASK_OF(cpu))
+            smp_call_function_single(cpu, leave_guest, NULL);
+}
+
 static int svm_be_vm_unmap(struct arch_hv_vm *vm, uint64_t gpa, size_t len)
 {
-    return npt_unmap(vm->ncr3, gpa, len);
+    int rc = npt_unmap(vm->ncr3, gpa, len);
+    if (rc == 0)
+        leave_all(vm);
+    return rc;
+}
+
+static int svm_be_vm_log(struct arch_hv_vm *vm, uint64_t gpa, unsigned op)
+{
+    if (op != HV_LOG_FLUSH)
+        return nested_log(vm->ncr3, gpa, op);
+    leave_all(vm);
+    return 0;
 }
 
 /* Stage 1 gives an x86 guest no interrupt controller of its own, so a
@@ -622,6 +651,7 @@ static int svm_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
         arch_irq_restore(s);
         return -ENOMEM;
     }
+    __atomic_or_fetch(&v->vm->ran_on, CPUMASK_OF(this_cpu()->cpu_id), __ATOMIC_SEQ_CST);
     /* Guest rule (arch/fpu.h): the owner thread's x87/SSE/AVX registers
      * are saved, the guest's loaded, and the guest runs under its own
      * XCR0; afterwards the guest's registers are captured and the owner's
@@ -790,6 +820,7 @@ const struct hv_backend svm_backend = {
     .vm_map = svm_be_vm_map,
     .vm_unmap = svm_be_vm_unmap,
     .vm_query = svm_be_vm_query,
+    .vm_log = svm_be_vm_log,
     .vm_raise_spi = svm_be_vm_spi,
     .vm_lower_spi = svm_be_vm_spi,
     .vcpu_create = svm_be_vcpu_create,

@@ -1,0 +1,318 @@
+// nested.cee - The guest-physical to host-physical map of an x86 guest: AMD-V's nested page tables and VT-x's extended
+// page tables (docs/kernel-services/virtualization/design.md, "Nested page tables" and "Changed pages"). Ported from
+// svm_npt.c and vmx_ept.c, which were one builder written twice.
+//
+// Both are four levels of 512 entries with 4 KiB leaves, and 2 MiB ones where everything is aligned. An entry holds its
+// address in bits 51:12, bit 1 lets the guest write and bit 7 makes it a large leaf in both formats; an entry above the
+// leaves permits everything (7: P, RW and US in one, read, write and execute in the other), and the leaf decides. They
+// differ in what makes an entry present and in a leaf's other bits. Pure enough for the host tests (test_hv, test_vmx).
+//
+// A leaf's bit 11, which neither CPU looks at, marks a page that is read-only because its first write is to be noted
+// (changes.cee), and not because its owner said so: `nested_log` sets and clears it with the write bit.
+
+@header("kernel/errno.h", "kernel/page.h", "kernel/pmm.h", "arch/hv.h", "x86/paging.h", "x86/svm.h", "x86/vmx.h")
+extern "C" {
+    struct page;
+    fn phys_to_virt(pa: u64) -> *mut void;
+    fn phys_to_page(pa: u64) -> *mut page;
+    fn page_to_phys(pg: *page) -> u64;
+    fn pmm_alloc_page(flags: u32) -> *mut page;
+    fn pmm_free_page(pg: *mut page);
+    @cvalue("PMM_FLAGS_ZERO")
+    const PMM_FLAGS_ZERO: u32 = 4;
+    @cvalue("HV_MAP_READ")
+    const HV_MAP_READ: u32 = 1;
+    @cvalue("HV_MAP_WRITE")
+    const HV_MAP_WRITE: u32 = 2;
+    @cvalue("HV_MAP_EXEC")
+    const HV_MAP_EXEC: u32 = 4;
+    @cvalue("HV_LOG_GUARD")
+    const HV_LOG_GUARD: u32 = 0;
+    @cvalue("HV_LOG_RELEASE")
+    const HV_LOG_RELEASE: u32 = 1;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+    @cvalue("EEXIST")
+    const EEXIST: i32 = 17;
+    @cvalue("PTE_P | PTE_US")
+    const NPT_LEAF: u64 = 5;
+    @cvalue("PTE_NX")
+    const PTE_NX: u64 = 0x8000000000000000;
+    @cvalue("EPT_READ")
+    const EPT_READ: u64 = 1;
+    @cvalue("EPT_EXEC")
+    const EPT_EXEC: u64 = 4;
+    @cvalue("EPT_MEMTYPE_WB")
+    const EPT_MEMTYPE_WB: u64 = 48;
+    /// What the formats share, said by the headers of both.
+    @cvalue("EPT_WRITE == PTE_RW && EPT_LARGE == PTE_PS && EPT_ADDR_MASK == PTE_ADDR_MASK")
+    const SAME_BITS: bool = true;
+    @cvalue("(EPT_READ | EPT_WRITE | EPT_EXEC) == (PTE_P | PTE_RW | PTE_US)")
+    const SAME_TABLES: bool = true;
+}
+
+const PAGE_SIZE: u64 = 4096;
+const LARGE_SIZE: u64 = 2 * 1024 * 1024;
+const ENTRIES: usize = 512;
+const WRITE: u64 = 1 << 1;
+const LARGE: u64 = 1 << 7;
+const LOGGED: u64 = 1 << 11;
+const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+const TABLE: u64 = 7;
+/// The bits of which any makes an entry present: the format, for every function here.
+const NPT: u64 = 1;
+const EPT: u64 = 7;
+
+/// Safety: `pa` is a table's physical address, in the direct map; `i` is below ENTRIES.
+unsafe fn entryOf(pa: u64, i: usize) -> *mut u64 => (phys_to_virt(pa) as *mut u64).add(i);
+
+/// The index of `gpa` at `level`: 3 the root, 0 the last table.
+fn indexAt(gpa: u64, level: u32) -> usize => ((gpa >> (12 + 9 * level) as u64) & 0x1FF) as usize;
+
+fn isLarge(format: u64, e: u64) -> bool => (e & format) != 0 && (e & LARGE) != 0;
+
+/// A nested walk treats the guest as a user, so an NPT leaf always has US; an EPT leaf has its memory type.
+fn leafFlags(format: u64, prot: u32) -> u64 {
+    let w = if ((prot & HV_MAP_WRITE) != 0) WRITE else 0u64;
+    let x = (prot & HV_MAP_EXEC) != 0;
+    if (format == NPT) {
+        return NPT_LEAF | w | (if (x) 0u64 else PTE_NX);
+    }
+    let r = if ((prot & HV_MAP_READ) != 0) EPT_READ else 0u64;
+    return EPT_MEMTYPE_WB | r | w | (if (x) EPT_EXEC else 0u64);
+}
+
+/// A zeroed page for a table, or 0 without memory.
+/// Safety: any context the page allocator allows.
+unsafe fn tableAlloc() -> u64 {
+    let pg = pmm_alloc_page(PMM_FLAGS_ZERO);
+    return if (pg.isNull()) 0 else page_to_phys(pg as *page);
+}
+
+/// The table at `table` and all below it, at most four deep. A large leaf points at guest memory, not at a table.
+/// Safety: a tree in `format` that no CPU walks any more.
+unsafe fn destroyLevel(format: u64, table: u64, level: u32) {
+    if (level > 0) {
+        for (i in 0..ENTRIES) {
+            let e = entryOf(table, i).read();
+            if ((e & format) != 0 && (e & LARGE) == 0) {
+                destroyLevel(format, e & ADDR, level - 1);
+            }
+        }
+    }
+    pmm_free_page(phys_to_page(table));
+}
+
+/// How many tables there are from `table` down.
+/// Safety: a live tree in `format`.
+unsafe fn countLevel(format: u64, table: u64, level: u32) -> u32 {
+    var n: u32 = 1;
+    if (level > 0) {
+        for (i in 0..ENTRIES) {
+            let e = entryOf(table, i).read();
+            if ((e & format) != 0 && (e & LARGE) == 0) {
+                n += countLevel(format, e & ADDR, level - 1);
+            }
+        }
+    }
+    return n;
+}
+
+/// The entry for `gpa` at `stop` (0 a 4 KiB leaf's, 1 a 2 MiB leaf's), with the tables above it made when `create`.
+/// Null when one is missing, or when a large leaf already covers the address.
+/// Safety: `root` is a live tree in `format`.
+unsafe fn walkTo(format: u64, root: u64, gpa: u64, create: bool, stop: u32) -> *mut u64 {
+    var table = root;
+    var level: u32 = 3;
+    while (level > stop) {
+        let at = entryOf(table, indexAt(gpa, level));
+        var e = at.read();
+        if (isLarge(format, e)) {
+            return 0 as *mut u64;
+        }
+        if ((e & format) == 0) {
+            let next = if (create) tableAlloc() else 0u64;
+            if (next == 0) {
+                return 0 as *mut u64;
+            }
+            e = next | TABLE;
+            at.write(e);
+        }
+        table = e & ADDR;
+        level -= 1;
+    }
+    return entryOf(table, indexAt(gpa, stop));
+}
+
+/// The 2 MiB leaf that covers `gpa`, or null.
+/// Safety: `root` is a live tree in `format`.
+unsafe fn largeLeaf(format: u64, root: u64, gpa: u64) -> *mut u64 {
+    let at = walkTo(format, root, gpa, false, 1);
+    return if (!at.isNull() && isLarge(format, at.read())) at else 0 as *mut u64;
+}
+
+/// Safety: `root` is a live tree in `format`, changed by one caller at a time.
+unsafe fn map(format: u64, root: u64, gpa: u64, hpa: u64, len: u64, prot: u32) -> i32 {
+    if (((gpa | hpa | len) & (PAGE_SIZE - 1)) != 0 || prot == 0 ||
+        (prot & ~(HV_MAP_READ | HV_MAP_WRITE | HV_MAP_EXEC)) != 0) {
+        return -EINVAL;
+    }
+    let flags = leafFlags(format, prot);
+    var off: u64 = 0;
+    while (off < len) {
+        let large = ((gpa + off) | (hpa + off)) % LARGE_SIZE == 0 && len - off >= LARGE_SIZE;
+        var rc: i32 = 0;
+        var at = 0 as *mut u64;
+        if (!large && !largeLeaf(format, root, gpa + off).isNull()) {
+            rc = -EEXIST; // covered already, which is not a missing table
+        } else {
+            at = walkTo(format, root, gpa + off, true, if (large) 1u32 else 0u32);
+            if (at.isNull()) {
+                rc = -ENOMEM;
+            } else if ((at.read() & format) != 0) {
+                rc = -EEXIST;
+            }
+        }
+        if (rc != 0) {
+            let _ = unmap(format, root, gpa, off);
+            return rc;
+        }
+        at.write((hpa + off) | flags | (if (large) LARGE else 0u64));
+        off += if (large) LARGE_SIZE else PAGE_SIZE;
+    }
+    return 0;
+}
+
+/// The tables above the leaves stay until the whole tree goes.
+/// Safety: as map.
+unsafe fn unmap(format: u64, root: u64, gpa: u64, len: u64) -> i32 {
+    if (((gpa | len) & (PAGE_SIZE - 1)) != 0) {
+        return -EINVAL;
+    }
+    var off: u64 = 0;
+    while (off < len) {
+        let whole = largeLeaf(format, root, gpa + off);
+        if (!whole.isNull()) {
+            if ((gpa + off) % LARGE_SIZE != 0 || len - off < LARGE_SIZE) {
+                return -EINVAL; // a large leaf goes as a whole or not at all
+            }
+            whole.write(0);
+            off += LARGE_SIZE;
+            continue;
+        }
+        let at = walkTo(format, root, gpa + off, false, 0);
+        if (!at.isNull()) {
+            at.write(0);
+        }
+        off += PAGE_SIZE;
+    }
+    return 0;
+}
+
+/// Safety: `root` is a live tree in `format`; `hpa` is null or writable.
+unsafe fn query(format: u64, root: u64, gpa: u64, hpa: *mut u64) -> bool {
+    let whole = largeLeaf(format, root, gpa);
+    let at = if (whole.isNull()) walkTo(format, root, gpa, false, 0) else whole;
+    if (at.isNull() || (at.read() & format) == 0) {
+        return false;
+    }
+    let within = (if (whole.isNull()) PAGE_SIZE else LARGE_SIZE) - 1;
+    if (!hpa.isNull()) {
+        hpa.write((at.read() & ADDR & ~within) | (gpa & within));
+    }
+    return true;
+}
+
+/// One page's part in the log of changed pages (arch/hv.h, arch_hv_vm_log): HV_LOG_GUARD takes the guest's right to
+/// write the page and marks the leaf, 1 if it had one; HV_LOG_RELEASE gives a marked page its right back, 1, and is
+/// 1 too for a page the guest may write already. 0: neither, so the page is as its owner made it, or there is none.
+/// -EINVAL for a 2 MiB leaf, which is not split. The entry is exchanged, a full barrier: who then asks which CPUs may
+/// hold the old one is not told of fewer than do.
+/// Safety: `root` is a live tree of either format, changed by one caller at a time (the VM's lock).
+@export("nested_log")
+unsafe fn log(root: u64, gpa: u64, op: u32) -> i32 {
+    // An entry is present in both formats when bit 0 is set: guest memory is never mapped without the right to read.
+    if (!largeLeaf(NPT, root, gpa).isNull()) {
+        return -EINVAL;
+    }
+    let at = walkTo(NPT, root, gpa, false, 0);
+    if (at.isNull()) {
+        return 0;
+    }
+    let e = at.read();
+    if ((e & NPT) == 0) {
+        return 0;
+    }
+    let cell = Ptr.toBorrow(at as *AtomicU64);
+    if (op == HV_LOG_GUARD && (e & WRITE) != 0) {
+        let _ = cell.swap((e & ~WRITE) | LOGGED);
+        return 1;
+    }
+    if (op == HV_LOG_RELEASE && (e & LOGGED) != 0) {
+        let _ = cell.swap((e & ~LOGGED) | WRITE);
+        return 1;
+    }
+    return if (op == HV_LOG_RELEASE && (e & WRITE) != 0) 1 else 0;
+}
+
+// --- AMD-V's names (x86/svm.h) ---
+
+/// Safety: any context the page allocator allows.
+@export("npt_create")
+unsafe fn nptCreate() -> u64 => tableAlloc();
+
+/// Safety: `root` is 0 or an NPT that no CPU walks any more.
+@export("npt_destroy")
+unsafe fn nptDestroy(root: u64) {
+    if (root != 0) {
+        destroyLevel(NPT, root, 3);
+    }
+}
+
+/// Safety: `root` is a live NPT, changed by one caller at a time.
+@export("npt_map")
+unsafe fn nptMap(root: u64, gpa: u64, hpa: u64, len: usize, prot: u32) -> i32 => map(NPT, root, gpa, hpa, len as u64, prot);
+
+/// Safety: as npt_map.
+@export("npt_unmap")
+unsafe fn nptUnmap(root: u64, gpa: u64, len: usize) -> i32 => unmap(NPT, root, gpa, len as u64);
+
+/// Safety: `root` is a live NPT; `hpa` is null or writable.
+@export("npt_query")
+unsafe fn nptQuery(root: u64, gpa: u64, hpa: *mut u64) -> bool => query(NPT, root, gpa, hpa);
+
+/// Safety: `root` is 0 or a live NPT.
+@export("npt_table_pages")
+unsafe fn nptTablePages(root: u64) -> u32 => if (root == 0) 0 else countLevel(NPT, root, 3);
+
+// --- VT-x's (x86/vmx.h) ---
+
+/// Safety: any context the page allocator allows.
+@export("ept_create")
+unsafe fn eptCreate() -> u64 => tableAlloc();
+
+/// Safety: `root` is 0 or an EPT that no CPU walks any more.
+@export("ept_destroy")
+unsafe fn eptDestroy(root: u64) {
+    if (root != 0) {
+        destroyLevel(EPT, root, 3);
+    }
+}
+
+/// Safety: `root` is a live EPT, changed by one caller at a time.
+@export("ept_map")
+unsafe fn eptMap(root: u64, gpa: u64, hpa: u64, len: usize, prot: u32) -> i32 => map(EPT, root, gpa, hpa, len as u64, prot);
+
+/// Safety: as ept_map.
+@export("ept_unmap")
+unsafe fn eptUnmap(root: u64, gpa: u64, len: usize) -> i32 => unmap(EPT, root, gpa, len as u64);
+
+/// Safety: `root` is a live EPT; `hpa` is null or writable.
+@export("ept_query")
+unsafe fn eptQuery(root: u64, gpa: u64, hpa: *mut u64) -> bool => query(EPT, root, gpa, hpa);
+
+/// Safety: `root` is 0 or a live EPT.
+@export("ept_table_pages")
+unsafe fn eptTablePages(root: u64) -> u32 => if (root == 0) 0 else countLevel(EPT, root, 3);

@@ -20,6 +20,7 @@ struct hv_backend {
     int (*vm_map)(struct arch_hv_vm *vm, uint64_t gpa, paddr_t hpa, size_t len, unsigned prot);
     int (*vm_unmap)(struct arch_hv_vm *vm, uint64_t gpa, size_t len);
     bool (*vm_query)(struct arch_hv_vm *vm, uint64_t gpa, paddr_t *hpa);
+    int (*vm_log)(struct arch_hv_vm *vm, uint64_t gpa, unsigned op);
     /* A device's shared interrupt line went up or down; -ENOTSUP where
      * guests have no distributor to route it. */
     int (*vm_raise_spi)(struct arch_hv_vm *vm, unsigned intid);
