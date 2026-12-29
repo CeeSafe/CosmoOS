@@ -187,7 +187,7 @@ uint64_t arch_hv_host_tsc(void);
 code, which also never executes CPUID or RDTSC itself: the two `host`
 functions keep even that behind the interface (invariant V1).
 
-### The SVM backend (`kernel/arch/x86_64/svm.c`, `svm_npt.c`, `svm_run.S`)
+### The SVM backend (`kernel/arch/x86_64/svm.c`, `nested.cee`, `svm_run.S`)
 
 ```c
 struct arch_hv_vm { paddr_t ncr3; uint32_t asid; };
@@ -295,7 +295,7 @@ skipped by the hypervisor, or the next one), the exit would record the
 shadow again, and a pending virtual interrupt would never be delivered.
 The `hv-guest-irq` self-test found this and pins it (invariant V9).
 
-**Nested page tables** (`svm_npt.c`): the 4-level long-mode format.
+**Nested page tables** (`nested.cee`, one builder for NPT and EPT): the 4-level long-mode format.
 Every present entry has P, RW and **US** set (nested walks fault without
 the User bit; this is the classic NPT mistake and is a host-test case);
 leaf entries carry the host physical page; no large pages; tables are
@@ -1195,7 +1195,7 @@ another API change.
 
 ### 5. The VMX backend
 
-`kernel/arch/x86_64/vmx.c`, `vmx_ept.c`, `vmx_run.S`, mirroring the SVM
+`kernel/arch/x86_64/vmx.c`, `nested.cee`, `vmx_run.S`, mirroring the SVM
 backend's structure so the two can be read side by side.
 
 - **Probe.** `CPUID.1:ECX.VMX`, then `IA32_FEATURE_CONTROL`: locked
@@ -1316,7 +1316,7 @@ it was verified as follows:
   host and is covered by `tests/host/test_vmx.c`: control fixing against
   capability MSR values, segment translation both ways (round-tripping
   every field, unusable included), the exit-reason table, the EPT
-  builder (the same treatment `svm_npt.c` already gets, over the
+  builder (the same treatment the NPT builder already gets, over the
   harness's arena), and the EPT entry encoding (memory type, permission
   bits, large-page bit).
 - The rest — VMXON, VMCS field writes, `VMLAUNCH`, the exit path — was
@@ -1872,6 +1872,60 @@ guest there with a breakpoint on is refused with `-ENOTSUP`, and the
 values without one are lost. The record's form is the kernel's own: an
 owner keeps it and does not look inside, and another version of it is
 refused.
+
+## Changed pages (`changes.cee`, VIRT-4)
+
+What moves a running guest to another host copies its memory while it
+runs, then again only the pages that changed meanwhile, until little
+enough is left to stop the guest for. `SYS_vm_mem_changes` says which
+those are: it starts a log, takes the set of the pages changed since the
+start or the last take, and ends the log.
+
+**How a write is seen.** While there is a log, the guest may not write a
+page that is not in the set. Its first write there exits; the run loop
+puts the page into the set, gives the right back, and the instruction
+runs again. The exit does not reach the owner. Every later write to the
+page costs nothing until the set is taken. A page that lost the right
+this way has bit 11 of its leaf set, which both formats leave to
+software: a page that its owner made read-only (`SYS_vm_mem_protect`, a
+flash) does not have it, and a write there exits to the owner as always.
+
+**The kernel's writes count.** `SYS_vm_mem_rw`, an INS's data and the
+interrupt controller's messages go into guest memory by `vm_mem_write`,
+which puts the pages into the set under the VM's lock.
+
+**The owner's own writes do not.** Guest memory is often a file that the
+owner has mapped (`SYS_vm_mem_file`), and its devices write there with no
+call. The owner notes these itself. A device must note a page after it
+wrote it, not before.
+
+**No page is missing.** Two rules, invariant V20. A page the guest may
+write is in the set: both change together, under the VM's lock. And a
+take, or a start, returns only when no CPU still has the right it took:
+VMX sends INVEPT and INVVPID to each CPU the VM has run on; under SVM,
+where every VMRUN flushes, each such CPU is made to leave the guest. A
+write that an old translation still let through is then in memory before
+the caller reads the page, and the page was in the set it was given.
+
+**The set is generous.** A page can be in it and not differ. A set that
+could not be written to the owner (`-EFAULT`) is not lost: all pages of
+the range are in the next.
+
+**An exit within an event's delivery.** The push of an interrupt can be the
+first write to the stack's page. Both backends deliver the event again;
+under SVM an INT, INT3 or INTO, whose RIP is still at the instruction,
+runs again instead.
+
+**One frame at two addresses.** `SYS_vm_mem_file` lets an owner give the
+same pages of a file twice, or to two VMs. A write is noted for the
+address it was made at only.
+
+**Costs.** A word for 64 pages, and an exit for the first write to a
+page in each round. A take holds the VM's lock for at most 128 MiB of
+guest memory at a time; a start and a stop hold it for all of it. The tables have 4 KiB leaves already.
+
+**Not there.** AArch64 (`-ENOTSUP`). Memory cannot be added while there
+is a log (`-EBUSY`). One log for a VM.
 
 ## Testing strategy
 

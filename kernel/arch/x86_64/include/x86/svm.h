@@ -3,7 +3,7 @@
  * bits, nested page tables and the pure decoders
  * (docs/kernel-services/virtualization/design.md, "The SVM backend").
  *
- * Also compiled by tests/host/test_hv.c: keep this header and svm_npt.c
+ * Also compiled by tests/host/test_hv.c: keep this header and nested.cee
  * free of anything but kernel/types.h, page.h and pmm.h.
  */
 
@@ -304,7 +304,7 @@ static inline struct svm_ioio svm_decode_ioio(uint64_t exitinfo1)
     return io;
 }
 
-/* --- nested page tables (svm_npt.c) --- */
+/* --- nested page tables (nested.cee) --- */
 
 /* Root table; every present entry is P|RW|US (nested walks need the User bit). */
 paddr_t npt_create(void);
@@ -316,5 +316,7 @@ int npt_unmap(paddr_t root, uint64_t gpa, size_t len);
 bool npt_query(paddr_t root, uint64_t gpa, paddr_t *hpa);
 /* Number of table pages (root included) currently allocated: accounting for tests. */
 unsigned npt_table_pages(paddr_t root);
+/* arch_hv_vm_log's page of either format. */
+int nested_log(paddr_t root, uint64_t gpa, unsigned op);
 
 #endif /* X86_SVM_H */

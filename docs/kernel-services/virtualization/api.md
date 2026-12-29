@@ -112,7 +112,7 @@ lower. Not exported but
 enforced: 16 memory regions per VM, a 4 GiB guest-physical window, a 4 KiB
 console ring.
 
-## UAPI: system calls (native personality, numbers 43–49, 88, 113–117, 124–125)
+## UAPI: system calls (native personality, numbers 43–49, 88, 113–117, 124–126)
 
 | nr | name | arguments | result | errors |
 |---|---|---|---|---|
@@ -130,6 +130,7 @@ console ring.
 | 116 | `vm_irqfd` | `int vm, int efd, unsigned vcpu, unsigned vector` | 0: each signal of `efd` makes `vector` pending on the vCPU and nudges it (VM0) | `EBADF`, `EPERM` (no VM_IRQ), `EINVAL` (not a pollable object, vector outside 32..255), `ENOENT` (no such vCPU), `ENOMEM` |
 | 124 | `vcpu_state` | `int vcpu, void *buf, size_t len, int set` | get: the record's size, `buf` filled if it fits; set: 0. Everything of a vCPU that `vcpu_regs` leaves out, with it (VIRT-5, design.md "A vCPU's whole state") | `EBADF`, `EPERM` (no VCPU_REGS), `EFAULT`, `EINVAL` (a record that is none, or that this host cannot run; nothing is changed), `ENOMEM`, `ENOTSUP` (AArch64; a guest under SVM that uses its debug registers) |
 | 125 | `vm_state` | `int vm, void *buf, size_t len, int set` | the same for what the VM's vCPUs share: the TSC, Hyper-V's MSRs, and what the host's CPU has | as `vcpu_state` (the right is VM_VCPU); `EBUSY` (set: the VM has run) |
+| 126 | `vm_mem_changes` | `int vm, unsigned op, uint64_t gpa, uint64_t len, uint64_t *bits` | `COSMO_VM_CHANGES_START` and `_STOP` (the rest 0): 0. `_TAKE`: how many pages of `[gpa, gpa + len)`, both multiples of 256 KiB, changed since the start or the last take; `bits` has one for each, the lowest first, clear where the VM has no memory (VIRT-4, design.md "Changed pages") | `EBADF`, `EPERM` (no VM_MAP), `EINVAL` (an unknown op, the range, a take or stop without a log), `EBUSY` (start: there is a log), `EFAULT` (`bits`; every page of the range is in the next set), `ENOMEM`, `ENOTSUP` (AArch64) |
 | 117 | `eventfd` | `unsigned initval` | a handle to a new eventfd (READ, WRITE, the owner's rights): counting, blocking | `ENOMEM`, `EMFILE` |
 
 A file given to `vm_mem_file` cannot be truncated (`ETXTBSY`) while a VM's
@@ -282,8 +283,8 @@ Kobject types: `vm` (a `kobject_io_type`: `read`, `write`, `stat`) and
 
 ## The arch interface (`kernel/include/arch/hv.h`)
 
-Implemented twice on x86-64 — `svm.c` (+ `svm_npt.c`, `svm_run.S`) and
-`vmx.c` (+ `vmx_ept.c`, `vmx_run.S`) — behind `hv.c`, which probes both
+Implemented twice on x86-64 — `svm.c` (+ `svm_run.S`) and `vmx.c`
+(+ `vmx_run.S`), both with `nested.cee` for their page tables — behind `hv.c`, which probes both
 and forwards every call to the one this CPU has (`x86/hvops.h`).
 Everything is opaque above it: `struct arch_hv_vm` and `struct
 arch_hv_vcpu` are incomplete types to generic code.

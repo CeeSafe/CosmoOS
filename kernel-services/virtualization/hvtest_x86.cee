@@ -22,6 +22,12 @@
 //                     then an MSI whose delivery a read-only stack page cuts short, delivered once the page is back
 //                     ("R"; VIRT-13)
 //
+//   hv-mem-changes    the log of changed pages (changes.cee; VIRT-4): the sets that known writes make, exactly; then a
+//                     guest writing at random on another CPU, whose memory a copy follows by the sets alone
+//                     (guest_changes.S)
+//   hv-mem-unmap      a page taken from a guest that is writing it on another CPU gets no write once the call returned
+//                     (guest_unmap.S)
+//
 // Built on x86-64 only (kernel/arch/x86_64/arch.mk). A guest is made from the public API as hvtest.c's make_guest
 // makes one: 1 MiB at 0, the image at 0x1000, vCPU 0 entering there. The vCPU's registers and an exit are C state:
 // they live in zeroed slots of words the size of struct cosmo_vcpu_regs (448 bytes) and struct cosmo_vm_exit (64),
@@ -127,8 +133,20 @@ extern "C" {
     fn vcpu_run_limited(v: *mut vcpu, exit: *mut cosmo_vm_exit, maxIntr: u32) -> i32;
     fn vcpu_state(v: *mut vcpu, buf: *mut void, len: usize, set: bool) -> i64;
     fn vm_state(vm: *mut vm, buf: *mut void, len: usize, set: bool) -> i64;
+    fn vm_changes_start(vm: *mut vm) -> i32;
+    fn vm_changes_take(vm: *mut vm, gpa: u64, len: u64, out: *mut u64) -> i64;
+    fn vm_changes_stop(vm: *mut vm) -> i32;
+    fn vm_changes_fault(vm: *mut vm, gpa: u64) -> bool;
+    fn vcpu_stop(v: *mut vcpu) -> i32;
+    fn thread_sleep_ns(ns: u64);
+    fn memcmp(a: *void, b: *void, n: usize) -> i32;
+    @cvalue("COSMO_VM_EXIT_STOPPED")
+    const EXIT_STOPPED: u32 = 11;
     fn kzalloc(size: usize) -> *mut void;
     fn cpu_online_mask() -> u64;
+    fn thread_pin_self() -> u64;
+    fn thread_set_affinity_self(affinity: u64);
+    fn raw_cpu_id() -> u32;
     fn vm_msi(vm: *mut vm, address: u64, data: u64) -> i32;
     fn vm_irqchip(vm: *mut vm) -> i32;
     fn eventfd_obj_create(initval: u64, semaphore: bool, out: *mut *mut kobject) -> i32;
@@ -1704,4 +1722,329 @@ unsafe fn stateRefused(reason: *mut *CChar) -> bool {
         return failed(reason, "a good state was refused\0");
     }
     return true;
+}
+
+// --- hv-mem-changes: the log of changed pages (changes.cee, VIRT-4) ---
+
+/// What part 6 of the guest writes, and the test's copy of it.
+const RACED: u64 = 0x40000;
+const RACED_LEN: u64 = 0x80000;
+const RACED_ROUNDS: u32 = 300;
+
+/// The set of the VM's 256 pages as page numbers' bits, or null when it cannot be taken or its count is not its bits'.
+/// Safety: `vm` is a live VM.
+unsafe fn changedPages(vm: *mut vm) -> [u64; 4]? {
+    var bits = [0u64; 4];
+    let n = vm_changes_take(vm, 0, MEM_LEN, borrow mut bits as *mut [u64; 4] as *mut u64);
+    var count: i64 = 0;
+    for (i in 0..256usize) {
+        if ((bits[i / 64] >> (i % 64) as u64 & 1) != 0) {
+            count += 1;
+        }
+    }
+    return if (n == count) Some(bits) else null;
+}
+
+/// Whether the set is `first` for pages 0-63 and empty beyond; a warning with what it is when not.
+/// Safety: `vm` is a live VM.
+unsafe fn changedAre(vm: *mut vm, part: StringView, first: u64) -> bool {
+    let bits = changedPages(vm) ?? { return false; };
+    if (bits[0] == first && (bits[1] | bits[2] | bits[3]) == 0) {
+        return true;
+    }
+    var out: [u8; 160] = [0; 160];
+    var line = TextWriter.create(mut out[..]);
+    line.text("selftest: hv-mem-changes: ");
+    line.text(part);
+    line.text(": pages 0x");
+    line.hex(bits[0], 1);
+    line.text(" and 0x");
+    line.hex(bits[1] | bits[2] | bits[3], 1);
+    line.text(" beyond, expected 0x");
+    line.hex(first, 1);
+    KernelLog.send(LogLevel.Warn, line);
+    return false;
+}
+
+fn page(n: u64) -> u64 => 1u64 << n;
+
+/// Whether the guest runs to the OUT that ends part `n`.
+/// Safety: `v` is a live vCPU.
+unsafe fn partEnds(v: *mut vcpu, n: u32) -> bool {
+    var e = Exit.create();
+    let ok = run(v, mut e) && e.kind() == EXIT_IO && e.port() == 0x80 && truncate<u8>(e.w[3]) as u32 == n;
+    if (!ok) {
+        endedAt("hv-mem-changes", e);
+    }
+    return ok;
+}
+
+/// Brings `copy` up to the guest's memory by the set alone. How many pages, or -1.
+/// Safety: `vm` is a live VM with a log; `copy` holds RACED_LEN bytes.
+unsafe fn follow(vm: *mut vm, copy: *mut u8) -> i64 {
+    var bits = [0u64; 2];
+    let n = vm_changes_take(vm, RACED, RACED_LEN, borrow mut bits as *mut [u64; 2] as *mut u64);
+    for (i in 0..128usize) {
+        let at = i as u64 * 0x1000;
+        if ((bits[i / 64] >> (i % 64) as u64 & 1) != 0 &&
+            vm_mem_read(vm, RACED + at, copy.add(at as usize) as *mut void, 0x1000) != 0) {
+            return -1;
+        }
+    }
+    return n;
+}
+
+/// Part 6: the guest writes on another CPU while this one follows it, as a move to another host does. Whether the copy
+/// is the guest's memory in the end. The log starts while the guest runs, so its CPU has the right to every page cached.
+/// Safety: `g` is a live guest at part 6, without a log.
+unsafe fn followsRunning(g: borrow Guest) -> StringView? {
+    let copy = kzalloc(RACED_LEN as usize) as *mut u8;
+    let page = kzalloc(0x1000) as *mut u8;
+    if (copy.isNull() || page.isNull()) {
+        kfree(copy as *mut void);
+        kfree(page as *mut void);
+        return Some("no memory for the copy\0");
+    }
+    var r = Runner { v: g.v, ok: false, e: Exit.create() };
+    let mask: u64 = if ((cpu_online_mask() & 2) != 0) 2 else 1;
+    let t = thread_create_on(runnerMain, borrow mut r as *mut Runner as *mut void, "hv-changes\0".ptr as *CChar,
+        SCHED_PRIO_DEFAULT, mask);
+    if (t.isNull()) {
+        kfree(copy as *mut void);
+        kfree(page as *mut void);
+        return Some("no thread for the guest\0");
+    }
+    thread_sleep_ns(20_000_000);
+    var why: StringView? = null;
+    if (vm_changes_start(g.vm) != 0 || vm_mem_read(g.vm, RACED, copy as *mut void, RACED_LEN as usize) != 0) {
+        why = Some("the log did not start while the guest ran\0");
+    }
+    var pages: u64 = 0;
+    var rounds: u32 = 0;
+    while (why.isNull() && rounds < RACED_ROUNDS) {
+        let n = follow(g.vm, copy);
+        if (n < 0) {
+            why = Some("the set could not be taken while the guest ran\0");
+        } else {
+            pages += truncate<u64>(n);
+        }
+        rounds += 1;
+        if (rounds % 8 == 0) {
+            thread_sleep_ns(1_000_000);
+        }
+    }
+    vcpu_stop(g.v);
+    thread_join(t);
+    if (why.isNull() && (!r.ok || r.e.kind() != EXIT_STOPPED)) {
+        endedAt("hv-mem-changes: the running guest", r.e);
+        why = Some("the running guest did not run until it was stopped\0");
+    }
+    if (why.isNull() && (follow(g.vm, copy) < 0 || pages < RACED_ROUNDS as u64)) {
+        why = Some("the running guest changed hardly a page\0");
+    }
+    var stale: u32 = 0;
+    for (i in 0..128usize) {
+        if (vm_mem_read(g.vm, RACED + i as u64 * 0x1000, page as *mut void, 0x1000) != 0 ||
+            memcmp(page as *void, copy.add(i * 0x1000) as *void, 0x1000) != 0) {
+            stale += 1;
+        }
+    }
+    var out: [u8; 128] = [0; 128];
+    var line = TextWriter.create(mut out[..]);
+    line.text("selftest: hv-mem-changes: ");
+    line.decimal(pages);
+    line.text(" pages in ");
+    line.decimal(rounds as u64);
+    line.text(" rounds, stale at the end ");
+    line.decimal(stale as u64);
+    KernelLog.send(if (stale == 0) LogLevel.Info else LogLevel.Warn, line);
+    if (why.isNull() && stale != 0) {
+        why = Some("a page changed and was in no set\0");
+    }
+    if (vm_changes_stop(g.vm) != 0 && why.isNull()) {
+        why = Some("the log did not end\0");
+    }
+    kfree(copy as *mut void);
+    kfree(page as *mut void);
+    return why;
+}
+
+/// Parts 1 to 5: known writes and the sets they make.
+/// Safety: `g` is a live guest at its start.
+unsafe fn changesOf(g: borrow Guest) -> StringView? {
+    var bits = [0u64; 4];
+    if (vm_changes_take(g.vm, 0, MEM_LEN, borrow mut bits as *mut [u64; 4] as *mut u64) != -22 ||
+        vm_changes_stop(g.vm) != -22) {
+        return Some("a set was taken, or a log ended, without a log\0");
+    }
+    if (!partEnds(g.v, 1) || vm_changes_start(g.vm) != 0 || !changedAre(g.vm, "at the start", 0)) {
+        return Some("a log does not start empty\0");
+    }
+    if (vm_changes_start(g.vm) != -16 || vm_mem_add(g.vm, 0x200000, 0x1000) != -16) {
+        return Some("a second log, or more memory, was accepted beside the log\0");
+    }
+    let word: u32 = 0xAAAAAAAA;
+    if (!partEnds(g.v, 2) || vm_mem_write(g.vm, 0x28FFE, borrow word as *u32 as *void, 4) != 0) {
+        return Some("the guest did not run with the log\0");
+    }
+    // The guest's pages, and the two the kernel wrote for the owner. Neither the page read nor any written before.
+    if (!changedAre(g.vm, "part 2", page(0x7) | page(0x22) | page(0x24) | page(0x25) | page(0x26) | page(0x27) |
+        page(0x28) | page(0x29))) {
+        return Some("the set is not the pages written\0");
+    }
+    var wrote: u32 = 0;
+    if (vm_mem_read(g.vm, 0x24FFE, borrow mut wrote as *mut u32 as *mut void, 4) != 0 || wrote != 0x33333333) {
+        return Some("a write that was let through did not land\0");
+    }
+    if (!partEnds(g.v, 3) || !changedAre(g.vm, "part 3", page(0x7) | page(0x22))) {
+        return Some("a page written again is not in the next set, or another is\0");
+    }
+    // The push of a software interrupt was the write that exited: the interrupt still comes once.
+    if (vm_mem_read(g.vm, 0x22004, borrow mut wrote as *mut u32 as *mut void, 4) != 0 || wrote != 1) {
+        return Some("an INT whose push was logged did not run its handler once\0");
+    }
+    // The owner's own protection stays, and its write is no change until the owner lets it be one.
+    var e = Exit.create();
+    if (vm_mem_protect(g.vm, 0x2A000, 0x1000, PROT_RX) != 0 || !run(g.v, mut e) || e.kind() != EXIT_MMIO ||
+        e.gpa() != 0x2A000 || !e.mmioWrite() || !changedAre(g.vm, "the owner's page", page(0x7))) {
+        endedAt("hv-mem-changes: the owner's page", e);
+        return Some("the write to the owner's read-only page did not come to the owner alone\0");
+    }
+    if (vm_mem_protect(g.vm, 0x2A000, 0x1000, PROT_RWX) != 0) {
+        return Some("the owner's page could not be given back\0");
+    }
+    let answered = run(g.v, mut e) && e.kind() == EXIT_IO && truncate<u8>(e.w[3]) == 4;
+    if (!answered || !changedAre(g.vm, "part 4", page(0x2A))) {
+        return Some("a page that became writable is not in the set\0");
+    }
+    if (vm_mem_read(g.vm, 0x2A008, borrow mut wrote as *mut u32 as *mut void, 4) != 0 || wrote != 1) {
+        return Some("an INT3 whose push was logged did not run its handler once\0");
+    }
+    // Beyond the VM's addresses, which a table's walk would take for page 0x22.
+    if (vm_changes_fault(g.vm, 1 << 48 | 0x22000) || !changedAre(g.vm, "beyond the memory", 0)) {
+        return Some("a write beyond every address was taken for a page's\0");
+    }
+    if (vm_changes_stop(g.vm) != 0 || !partEnds(g.v, 5) ||
+        vm_mem_read(g.vm, 0x22000, borrow mut wrote as *mut u32 as *mut void, 4) != 0 || wrote != 0x99999999) {
+        return Some("the guest did not go on after the log ended\0");
+    }
+    return null;
+}
+
+/// Flat protected mode without paging, the stack below 0x8000.
+/// Safety: `v` is a live vCPU not running.
+unsafe fn startFlat(v: *mut vcpu) -> bool {
+    var slot = [0u64; REGS_WORDS];
+    let rp = borrow mut slot as *mut [u64; REGS_WORDS] as *mut cosmo_vcpu_regs;
+    if (vcpu_get_regs(v, rp) != 0) {
+        return false;
+    }
+    let r = Ptr.toBorrowMut(rp);
+    r.cr0 = 0x11; // PE | ET
+    flat(mut r.cs, 0x8, 0xC09B);
+    flat(mut r.ds, 0x10, 0xC093);
+    flat(mut r.es, 0x10, 0xC093);
+    flat(mut r.ss, 0x10, 0xC093);
+    flat(mut r.fs, 0x10, 0xC093);
+    flat(mut r.gs, 0x10, 0xC093);
+    r.rsp = 0x8000;
+    return vcpu_set_regs(v, rp as *cosmo_vcpu_regs) == 0;
+}
+
+/// Safety: the runner's `reason`.
+@export("selftest_hv_mem_changes")
+unsafe fn memChanges(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    let g = makeGuest("tests/hv/guest_changes.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    var why: StringView? = if (startFlat(g.v)) null else Some("vcpu_set_regs refused protected mode\0");
+    if (why.isNull()) {
+        why = changesOf(g);
+    }
+    if (why.isNull()) {
+        why = followsRunning(g);
+    }
+    dropGuest(g);
+    let text = why ?? { return true; };
+    return failed(reason, text);
+}
+
+// --- hv-mem-unmap: no write lands in a page that was taken away ---
+
+const COUNTED: u64 = 0x20000;
+const UNMAP_ROUNDS: u32 = 32;
+/// How long the page is watched after it was taken: less than a tick, at which a CPU leaves its guest anyway.
+const WATCH_NS: u64 = 300_000;
+
+/// Safety: `vm` is a live VM.
+unsafe fn counted(vm: *mut vm) -> u32 {
+    var n: u32 = 0;
+    let _ = vm_mem_read(vm, COUNTED, borrow mut n as *mut u32 as *mut void, 4);
+    return n;
+}
+
+/// One round: the guest counts on another CPU, its page is taken away, and the count stands still from then on. The
+/// guest's next write comes to its owner; the page is given back.
+/// Safety: `g` is a live guest, not running.
+unsafe fn unmapsRunning(g: borrow Guest, cpus: u64) -> StringView? {
+    var r = Runner { v: g.v, ok: false, e: Exit.create() };
+    let before = counted(g.vm);
+    let t = thread_create_on(runnerMain, borrow mut r as *mut Runner as *mut void, "hv-unmap\0".ptr as *CChar,
+        SCHED_PRIO_DEFAULT, cpus);
+    if (t.isNull()) {
+        return Some("no thread for the guest\0");
+    }
+    var waited: u32 = 0;
+    while (counted(g.vm) == before && waited < 2000) {
+        thread_sleep_ns(1_000_000);
+        waited += 1;
+    }
+    let rc = vm_mem_protect(g.vm, COUNTED, 0x1000, 0);
+    let at = counted(g.vm);
+    let start = clock_now_ns();
+    while (clock_now_ns() - start < WATCH_NS) {
+    }
+    let moved = counted(g.vm) != at;
+    if (rc != 0) {
+        vcpu_stop(g.v);
+    }
+    thread_join(t);
+    if (rc != 0 || at == before) {
+        return Some("the guest did not count, or its page could not be taken\0");
+    }
+    if (moved) {
+        return Some("a guest wrote a page after it was taken away\0");
+    }
+    if (!r.ok || r.e.kind() != EXIT_MMIO || r.e.gpa() != COUNTED || !r.e.mmioWrite()) {
+        endedAt("hv-mem-unmap", r.e);
+        return Some("the write to the page that is gone did not come to the owner\0");
+    }
+    return if (vm_mem_protect(g.vm, COUNTED, 0x1000, PROT_RWX) == 0) null
+        else Some("the page could not be given back\0");
+}
+
+/// Safety: the runner's `reason`.
+@export("selftest_hv_mem_unmap")
+unsafe fn memUnmap(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    if ((cpu_online_mask() & 2) == 0) {
+        info("selftest: hv-mem-unmap: skipped: one CPU, where no guest runs beside its owner");
+        return true;
+    }
+    let g = makeGuest("tests/hv/guest_unmap.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    var why: StringView? = if (startFlat(g.v)) null else Some("vcpu_set_regs refused protected mode\0");
+    var round: u32 = 0;
+    let before = thread_pin_self(); // the guest runs on another CPU than this
+    let cpus: u64 = if (raw_cpu_id() == 1) 1 else 2;
+    while (why.isNull() && round < UNMAP_ROUNDS) {
+        why = unmapsRunning(g, cpus);
+        round += 1;
+    }
+    thread_set_affinity_self(before);
+    dropGuest(g);
+    let text = why ?? { return true; };
+    return failed(reason, text);
 }

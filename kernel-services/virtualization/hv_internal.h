@@ -35,6 +35,12 @@ int vm_mem_add_from(struct vm *vm, uint64_t gpa, uint64_t len, struct vnode *vn,
 bool vm_file_hold(struct vnode *vn);
 void vm_file_release(struct vnode *vn);
 struct page *vm_file_page(struct vnode *vn, uint64_t off);
+/* changes.cee: the log of changed pages. `wrote` under the VM's lock; `fault`: the guest's write is to run again. */
+int vm_changes_start(struct vm *vm);
+int64_t vm_changes_take(struct vm *vm, uint64_t gpa, uint64_t len, uint64_t *out);
+int vm_changes_stop(struct vm *vm);
+void vm_changes_wrote(struct vm *vm, uint64_t gpa, uint64_t len);
+bool vm_changes_fault(struct vm *vm, uint64_t gpa);
 /* evchan.cee: ioevents and irqfds (VM0). */
 int vm_ioevent(struct vm *vm, unsigned kind, uint64_t addr, uint64_t len, struct kobject *efd);
 int vm_irqfd(struct vm *vm, struct kobject *efd, unsigned index, unsigned vector);

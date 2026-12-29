@@ -244,9 +244,9 @@ extern uint32_t vmx_run(struct vmx_gprs *gprs, uint32_t launched);
 
 /* INVEPT and INVVPID reach only the CPU that executes them, and a VM's
  * translations can be cached on every CPU it has run on, so both are
- * sent there with smp_call_function_single. Guest-physical mappings are
- * only ever removed, never changed in place, so this is needed when a
- * range is unmapped and when a VM (with its EPT root and its VPID) is
+ * sent there with smp_call_function_single. A guest-physical mapping loses
+ * a right only by being removed or by the log of changed pages taking its
+ * write bit (vmx_be_vm_log), so this is needed then, and when a VM (with its EPT root and its VPID) is
  * about to be reused by another VM -- exactly the "an address is
  * reusable only once the hardware has stopped translating it" rule the
  * IOMMU layer keeps (docs/kernel/iommu/invariants.md IOM6). */
@@ -284,7 +284,7 @@ static void invalidate_here(void *arg)
 static void invalidate_vm(struct arch_hv_vm *vm)
 {
     struct invalidate_ctx ctx = { .eptp = vmx_eptp(vm->eptp_root, false), .vpid = vm->vpid };
-    cpumask_t cpus = __atomic_load_n(&vm->ran_on, __ATOMIC_ACQUIRE);
+    cpumask_t cpus = __atomic_or_fetch(&vm->ran_on, 0, __ATOMIC_SEQ_CST);   /* after the entries' change, a full barrier */
     for (unsigned cpu = 0; cpu < CONFIG_MAX_CPUS; cpu++)
         if (cpus & CPUMASK_OF(cpu))
             smp_call_function_single(cpu, invalidate_here, &ctx);
@@ -535,6 +535,14 @@ static int vmx_be_vm_unmap(struct arch_hv_vm *vm, uint64_t gpa, size_t len)
     if (rc == 0)
         invalidate_vm(vm);   /* the entries are gone; the caches must be too */
     return rc;
+}
+
+static int vmx_be_vm_log(struct arch_hv_vm *vm, uint64_t gpa, unsigned op)
+{
+    if (op != HV_LOG_FLUSH)
+        return nested_log(vm->eptp_root, gpa, op);
+    invalidate_vm(vm);
+    return 0;
 }
 
 /* Stage 1 gives an x86 guest no interrupt controller of its own, so a
@@ -1413,6 +1421,7 @@ const struct hv_backend vmx_backend = {
     .vm_map = vmx_be_vm_map,
     .vm_unmap = vmx_be_vm_unmap,
     .vm_query = vmx_be_vm_query,
+    .vm_log = vmx_be_vm_log,
     .vm_raise_spi = vmx_be_vm_spi,
     .vm_lower_spi = vmx_be_vm_spi,
     .vcpu_create = vmx_be_vcpu_create,

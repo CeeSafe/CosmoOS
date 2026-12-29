@@ -157,11 +157,11 @@ HOST_MATH_SRCS := libc/src/math.c $(HOST_FLOAT_SRCS) tests/host/test_math.c
 HOST_FLOAT_FLAGS := -ffp-contract=off -fno-builtin -fno-math-errno
 HOST_PKG_SRCS := tests/host/test_pkg.c pkg/manifest.c pkg/pkgparse.c pkg/tar.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c
 HOST_LINUX_SRCS := tests/host/test_linux.c compat/linux/lxconv.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c
-HOST_HV_SRCS := $(HOST_COMMON_SRCS) kernel/arch/x86_64/svm_npt.c tests/host/test_hv.c
+HOST_HV_SRCS := $(HOST_COMMON_SRCS) kernel/arch/x86_64/nested.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_hv.c
 HOST_FDT_SRCS := $(HOST_COMMON_SRCS) tools/fdt/fdt.c tools/fdt/fdt_read.c tests/host/test_fdt.c
 HOST_VBLK_SRCS := $(HOST_COMMON_SRCS) userland/system/vq.c userland/system/vblk.c tests/host/test_vblk_dev.c
 HOST_VNET_SRCS := $(HOST_COMMON_SRCS) userland/system/vq.c userland/system/vnet.c tests/host/test_vnet_dev.c
-HOST_VMX_SRCS := $(HOST_COMMON_SRCS) kernel/arch/x86_64/vmx_ept.c tests/host/test_vmx.c
+HOST_VMX_SRCS := $(HOST_COMMON_SRCS) kernel/arch/x86_64/nested.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_vmx.c
 HOST_HV_S2_SRCS := $(HOST_COMMON_SRCS) kernel/arch/aarch64/hv_s2.c tests/host/test_hv_s2.c
 HOST_RELOC_A64_SRCS := $(HOST_COMMON_SRCS) kernel/arch/aarch64/modreloc.c tests/host/test_reloc_aarch64.c
 HOST_RELOC_X64_SRCS := $(HOST_COMMON_SRCS) kernel/arch/x86_64/modreloc.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c \

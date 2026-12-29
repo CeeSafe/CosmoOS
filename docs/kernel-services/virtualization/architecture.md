@@ -41,7 +41,7 @@ for both; VMX/EPT is the next backend (see "Future extensibility" in
    kernel/arch/x86_64/
         svm.c         AMD-V: enable (EFER.SVME, host save area per CPU), VMCB setup, intercepts,
                       exit decoding into struct hv_exit, state get/set, event injection
-        svm_npt.c     nested page tables (the x86 long-mode format with the User bit set)
+        nested.cee    nested page tables, NPT and EPT: one builder; the log of changed pages takes and gives write rights
         svm_run.S     the VMRUN sequence: CLGI, VMSAVE/VMLOAD host and guest, GPR spill, STGI
         vmx.c         (next backend) VT-x/EPT behind the same arch/hv.h
 ```
@@ -101,7 +101,7 @@ guest entries, and keeps every host CPU responsive.
   a handler; the run loop consults it before returning an exit to the
   caller. Stage 1 ships one backend, the debug console on port 0xE9,
   whose bytes the owner reads from the VM handle.
-- **The x86-64 backend** (`svm.c`, `svm_npt.c`, `svm_run.S`): everything
+- **The x86-64 backend** (`svm.c`, `nested.cee`, `svm_run.S`): everything
   SVM: enabling the extension per CPU, the host save area, the VMCB per
   vCPU, the I/O and MSR permission maps (everything intercepted), the
   nested page table per VM, the VMRUN sequence in assembly, decoding exit

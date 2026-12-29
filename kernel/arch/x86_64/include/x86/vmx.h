@@ -344,7 +344,7 @@ static inline uint64_t vmx_eptp(paddr_t root, bool ad_bits)
     return (uint64_t)root | (6ull << 0) | (3ull << 3) | (ad_bits ? (1ull << 6) : 0);
 }
 
-/* --- the EPT builder (vmx_ept.c; the same shape as npt_*) --- */
+/* --- the EPT builder (nested.cee, as npt_*) --- */
 
 paddr_t ept_create(void);
 void ept_destroy(paddr_t root);
@@ -352,6 +352,7 @@ int ept_map(paddr_t root, uint64_t gpa, paddr_t hpa, size_t len, unsigned prot);
 int ept_unmap(paddr_t root, uint64_t gpa, size_t len);
 bool ept_query(paddr_t root, uint64_t gpa, paddr_t *hpa);
 unsigned ept_table_pages(paddr_t root);
+int nested_log(paddr_t root, uint64_t gpa, unsigned op);
 
 /* EPT entry bits, exposed for the host test. */
 #define EPT_READ   (1ull << 0)

@@ -116,7 +116,7 @@ decoders in `pkgparse.cee`: formats, constraints, path confinement, the ustar re
 conversions in `compat/linux/lxconv.cee`: open flags, `struct stat`,
 wait status, sockaddr, `getdents64` records, `PROT_*`;
 `docs/compat/linux/testing.md`), and `test_hv` (the SVM backend's pure
-parts: the nested page table builder `kernel/arch/x86_64/svm_npt.c` over
+parts: the nested page table builder `kernel/arch/x86_64/nested.cee` over
 the harness arena, the I/O exit decoder, the VMCB and UAPI layouts;
 `docs/kernel-services/virtualization/testing.md`); `test_crypto` also
 checks CRC32C. The architecture headers are replaced by `tests/host/shim/arch/*.h`; every

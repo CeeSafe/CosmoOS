@@ -409,7 +409,11 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
              * by width and sign, the instruction is stepped over, and the
              * run goes on: no exit. An access no device claims -- or one
              * with size 0, which nothing here can complete -- goes to the
-             * owner, now carrying everything it needs to be the device. */
+             * owner, now carrying everything it needs to be the device.
+             * First of all: a write to a page of the guest's that a log
+             * waits for is noted, and runs again (changes.cee). */
+            if (e.mmio.write && vm_changes_fault(vm, e.mmio.gpa))
+                continue;
 #if defined(ARCH_X86_64)
             if (e.mmio.size == 0)
                 hv_x86_mmio_decode(vm, v->arch, &e.mmio);   /* the instruction, decoded (mmiodec.cee) */

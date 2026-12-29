@@ -48,7 +48,7 @@ page returned at destroy. `test_hv.c` covers the same ground for NPT
 plus the segment translation both backends share.
 
 
-Compiled natively with ASan/UBSan against `kernel/arch/x86_64/svm_npt.c`
+Compiled natively with ASan/UBSan against `kernel/arch/x86_64/nested.cee`
 and `x86/svm.h`, over the harness arena (`tests/host/harness.c`
 provides `pmm_alloc_pages` and an identity direct map):
 
@@ -458,6 +458,21 @@ driver's acceptance test (`docs/drivers/vmbus/design.md`).
   the registers, the FPU's, the MSRs and the pending work is given as all
   ones and with one high bit, and what is accepted runs: the host goes on. The last
   has every timer periodic, as short as can be and long due.
+- **`hv-mem-changes`** (`hvtest_x86.cee`, `guest_changes.S`; VIRT-4):
+  the sets for a guest's known writes, exactly: a write, one across a
+  page's edge, a push, a REP STOS, a read that is in none, the kernel's
+  own write, nothing the second time; a page its owner made read-only
+  exits to the owner, and is in the set once it may be written. An
+  INT and an INT3 whose push is a page's first write run their handler
+  once. Then the
+  guest writes at random on another CPU while a copy follows it for 300
+  rounds by the sets alone. Stopped, and after a last set, the copy is the
+  guest's memory. `vmmtest` makes the same calls as a program: the
+  arguments refused, a set, and one whose buffer cannot be written.
+- **`hv-mem-unmap`** (`hvtest_x86.cee`, `guest_unmap.S`): a guest counts in
+  one page on another CPU, and the owner takes the page away, 32 times.
+  From the call's return on the count stands still, and the guest's next
+  write comes to the owner. Skipped with one CPU.
 - **CR2 across exits**, in `hv-guest-dr` (`hvtest_x86.cee`,
   `guest_cr2.S`): the CR2 a guest writes is the one its owner reads at the
   next exit, and the one the owner writes is the one the guest reads.

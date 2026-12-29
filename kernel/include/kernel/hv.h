@@ -43,6 +43,7 @@ struct guest_region {
     struct list_node link;
     uint64_t gpa, len;                   /* page aligned */
     struct page **pages;                 /* len / PAGE_SIZE order-0 pages, each held by reference */
+    uint64_t *changed;                   /* the log's set, a bit a page; NULL without a log (changes.cee) */
     struct vnode *vn;                    /* the memory file they are the pages of (VM0), or NULL: anonymous */
 };
 
@@ -83,6 +84,7 @@ struct vm {
     struct vcpu *vcpus[HV_VCPUS_MAX];    /* weak: a vcpu references its vm */
     struct vm_evchan *evchan;            /* ioevents and irqfds (evchan.cee), under `lock` */
     unsigned nr_vcpus;
+    uint32_t logged;                     /* a log of changed pages: 0 never, 1 ended, 2 on (changes.cee) */
     bool started;                        /* a vCPU has run: the device table is frozen */
     bool irqchip; uint64_t hyperv[3];    /* x86: local APICs (SYS_vm_irqchip; vlapic.cee); Hyper-V's MSRs (msr.cee) */
     uint64_t tsc_offset, tsc_hz;         /* x86: the guest's TSC less the host's; its rate, 0 the host's (vcpustate.cee) */

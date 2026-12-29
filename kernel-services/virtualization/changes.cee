@@ -1,0 +1,346 @@
+// changes.cee - Which pages of a guest's memory changed (docs/kernel-services/virtualization/design.md, "Changed pages";
+// backlog VIRT-4). What moves a running guest to another host copies its memory while it runs, then again only what
+// changed meanwhile, until little enough is left to stop it for.
+//
+// SYS_vm_mem_changes starts such a log, takes the set of the pages that changed since it was started or last taken, and
+// ends it. While there is a log, the guest may not write a page that is not in the set: its first write there exits,
+// `fault` notes the page and lets it through, and the instruction runs again. The kernel's own writes into the guest
+// (vm_mem_write: the owner's SYS_vm_mem_rw, INS, the local APIC's messages) are noted by `wrote`. What the owner
+// writes through its own mapping of a memory file, the kernel does not see, and the owner notes that itself.
+//
+// Two rules make a page that is missing from the set one that did not change:
+//   - A page the guest may write is in the set. Both change together, under the VM's lock: `fault` notes and permits,
+//     `take` takes a page out and forbids.
+//   - `take` returns only after every CPU has let go of the right it had cached (HV_LOG_FLUSH). A write that such a
+//     right still let through is in memory before the caller looks, and its page was in the set the caller has.
+
+@header("kernel/errno.h", "kernel/handle.h", "kernel/hv.h", "kernel/kmalloc.h", "kernel/object.h", "kernel/process.h",
+    "kernel/syscall.h", "kernel/uaccess.h", "arch/hv.h", "hv_internal.h")
+extern "C" {
+    struct handle_table;
+    struct process {
+        handles: handle_table;
+    }
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct arch_hv_vm;
+    struct guest_region {
+        link: list_node;
+        gpa: u64;
+        len: u64;
+        changed: *mut u64;
+    }
+    struct vm {
+        lock: mutex;
+        arch: *mut arch_hv_vm;
+        regions: list_node;
+        logged: u32;
+    }
+    fn process_current() -> *mut process;
+    fn handle_lookup_rights(t: *mut handle_table, h: i32, rightsNeeded: u32, missingRights: *mut bool) -> *mut kobject;
+    fn vm_from_kobject(obj: *mut kobject) -> *mut vm;
+    fn arch_hv_vm_log(vm: *mut arch_hv_vm, gpa: u64, op: u32) -> i32;
+    fn kzalloc(size: usize) -> *mut void;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    @cvalue("offsetof(struct guest_region, link) == 0")
+    const LINK_FIRST: bool = true;
+    @cvalue("HANDLE_RIGHT_VM_MAP")
+    const HANDLE_RIGHT_VM_MAP: u32 = 65536;
+    @cvalue("HV_LOG_GUARD")
+    const HV_LOG_GUARD: u32 = 0;
+    @cvalue("HV_LOG_RELEASE")
+    const HV_LOG_RELEASE: u32 = 1;
+    @cvalue("HV_LOG_FLUSH")
+    const HV_LOG_FLUSH: u32 = 2;
+    @cvalue("HV_GPA_LIMIT <= (1ull << 36)")
+    const LIMIT_IS_WITHIN: bool = true;
+    @cvalue("COSMO_VM_CHANGES_START")
+    const START: u64 = 1;
+    @cvalue("COSMO_VM_CHANGES_TAKE")
+    const TAKE: u64 = 2;
+    @cvalue("COSMO_VM_CHANGES_STOP")
+    const STOP: u64 = 3;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+    @cvalue("EFAULT")
+    const EFAULT: i32 = 14;
+    @cvalue("EBUSY")
+    const EBUSY: i32 = 16;
+}
+
+const EPERM: i32 = 1;
+const EBADF: i32 = 9;
+const EINVAL: i32 = 22;
+const PAGE_SIZE: u64 = 4096;
+/// No VM has memory from here on: x86's HV_GPA_LIMIT, the larger one. AArch64, which has no log, has less.
+const GPA_LIMIT: u64 = 1 << 36;
+/// The memory that a word of a set speaks for: 64 pages.
+const WORD_SPAN: u64 = 64 * PAGE_SIZE;
+/// The words of a set taken at a time, under one hold of the VM's lock: 128 MiB of guest memory.
+const CHUNK: usize = 512;
+/// struct vm's `logged`: there never was a log, there was one, there is one.
+const ENDED: u32 = 1;
+const ON: u32 = 2;
+
+/// Safety: `vm` is a live VM.
+unsafe fn state(vm: *mut vm) -> u32 =>
+    Ptr.toBorrow(borrow mut Ptr.toBorrowMut(vm).logged as *mut u32 as *AtomicU32).load();
+
+/// Safety: `vm` is a live VM, its lock held.
+unsafe fn setState(vm: *mut vm, to: u32) {
+    Ptr.toBorrow(borrow mut Ptr.toBorrowMut(vm).logged as *mut u32 as *AtomicU32).store(to);
+}
+
+/// Safety: `vm` is a live VM.
+unsafe fn lockOf(vm: *mut vm) -> *mut mutex => borrow mut Ptr.toBorrowMut(vm).lock as *mut mutex;
+
+/// The region after `r`, or the first for null; null after the last. LINK_FIRST: a region is where its link is.
+/// Safety: `vm` is a live VM, its lock held.
+unsafe fn regionAfter(vm: *mut vm, r: *mut guest_region) -> *mut guest_region {
+    let head = borrow mut Ptr.toBorrowMut(vm).regions as *mut list_node;
+    let n = if (r.isNull()) Ptr.toBorrow(head).next else Ptr.toBorrow(r).link.next;
+    return if (n == head) 0 as *mut guest_region else n as *mut guest_region;
+}
+
+/// The words of a region's set: one for each WORD_SPAN it has a part of, counted from address 0.
+fn wordsOf(r: borrow guest_region) -> usize => ((r.gpa + r.len - 1) / WORD_SPAN - r.gpa / WORD_SPAN + 1) as usize;
+
+/// Puts the VM's pages of [gpa, gpa + len) into the set.
+/// Safety: `vm` is a live VM with a log, its lock held; the range does not wrap.
+unsafe fn note(vm: *mut vm, gpa: u64, len: u64) {
+    var p = regionAfter(vm, 0 as *mut guest_region);
+    while (!p.isNull()) {
+        let r = Ptr.toBorrow(p);
+        let end = if (gpa + len < r.gpa + r.len) gpa + len else r.gpa + r.len;
+        var at = (if (gpa > r.gpa) gpa else r.gpa) & ~(PAGE_SIZE - 1);
+        while (at < end) {
+            let w = r.changed.add((at / WORD_SPAN - r.gpa / WORD_SPAN) as usize);
+            w.write(w.read() | 1u64 << ((at / PAGE_SIZE) & 63));
+            at += PAGE_SIZE;
+        }
+        p = regionAfter(vm, p);
+    }
+}
+
+/// The kernel writes [gpa, gpa + len) of the guest's memory, or its owner lets the guest write there again.
+/// Safety: `vm` is a live VM, its lock held from before the write until after it; the VM has the whole range.
+@export("vm_changes_wrote")
+unsafe fn wrote(vm: *mut vm, gpa: u64, len: u64) {
+    if (state(vm) == ON) {
+        note(vm, gpa, len);
+    }
+}
+
+/// A write of the guest's to `gpa` exited: whether it is to be run again, the page being one it may write now. False for
+/// a page its owner made read-only, and where the VM has no memory. A fault may come late, when another vCPU's has
+/// let the page through already, or the log has ended.
+/// Safety: `vm` is a live VM, its lock not held; thread context.
+@export("vm_changes_fault")
+unsafe fn fault(vm: *mut vm, gpa: u64) -> bool {
+    if (gpa >= GPA_LIMIT || state(vm) == 0) { // the tables' walk looks at 48 bits only
+        return false;
+    }
+    mutex_lock(lockOf(vm));
+    let again = arch_hv_vm_log(Ptr.toBorrow(vm).arch, gpa & ~(PAGE_SIZE - 1), HV_LOG_RELEASE) == 1;
+    if (again && state(vm) == ON) {
+        note(vm, gpa, 1);
+    }
+    mutex_unlock(lockOf(vm));
+    return again;
+}
+
+/// Ends the log: the guest may write every page its owner lets it, and the sets are gone.
+/// Safety: `vm` is a live VM, its lock held.
+unsafe fn end(vm: *mut vm) {
+    var p = regionAfter(vm, 0 as *mut guest_region);
+    while (!p.isNull()) {
+        let r = Ptr.toBorrowMut(p);
+        var at: u64 = 0;
+        while (at < r.len) {
+            let _ = arch_hv_vm_log(Ptr.toBorrow(vm).arch, r.gpa + at, HV_LOG_RELEASE);
+            at += PAGE_SIZE;
+        }
+        kfree(r.changed as *mut void);
+        r.changed = 0 as *mut u64;
+        p = regionAfter(vm, p);
+    }
+    setState(vm, ENDED);
+}
+
+/// Starts a log with an empty set: every write that is not in memory when this returns will be in it. -EBUSY when there
+/// is one, -ENOTSUP where the backend has none.
+/// Safety: `vm` is a live VM, its lock not held.
+@export("vm_changes_start")
+unsafe fn start(vm: *mut vm) -> i32 {
+    let arch = Ptr.toBorrow(vm).arch;
+    var rc = arch_hv_vm_log(arch, 0, HV_LOG_FLUSH);
+    if (rc != 0) {
+        return rc;
+    }
+    mutex_lock(lockOf(vm));
+    if (state(vm) == ON) {
+        mutex_unlock(lockOf(vm));
+        return -EBUSY;
+    }
+    var p = regionAfter(vm, 0 as *mut guest_region);
+    while (rc == 0 && !p.isNull()) {
+        let r = Ptr.toBorrowMut(p);
+        r.changed = kzalloc(wordsOf(r) * 8) as *mut u64;
+        if (r.changed.isNull()) {
+            rc = -ENOMEM;
+        }
+        p = regionAfter(vm, p);
+    }
+    if (rc == 0) {
+        setState(vm, ON); // before the first page is forbidden, for `fault`
+        p = regionAfter(vm, 0 as *mut guest_region);
+    }
+    while (rc == 0 && !p.isNull()) {
+        let r = Ptr.toBorrow(p);
+        var at: u64 = 0;
+        while (rc >= 0 && at < r.len) {
+            rc = arch_hv_vm_log(arch, r.gpa + at, HV_LOG_GUARD);
+            at += PAGE_SIZE;
+        }
+        rc = if (rc > 0) 0 else rc;
+        p = regionAfter(vm, p);
+    }
+    if (rc != 0) {
+        end(vm);
+    }
+    mutex_unlock(lockOf(vm));
+    return if (rc != 0) rc else arch_hv_vm_log(arch, 0, HV_LOG_FLUSH);
+}
+
+/// Safety: `vm` is a live VM, its lock not held.
+@export("vm_changes_stop")
+unsafe fn stop(vm: *mut vm) -> i32 {
+    mutex_lock(lockOf(vm));
+    let on = state(vm) == ON;
+    if (on) {
+        end(vm);
+    }
+    mutex_unlock(lockOf(vm));
+    return if (on) 0 else -EINVAL;
+}
+
+/// The set for the `words` WORD_SPANs from `gpa` into `out`, taken out of the log, with the guest's right to write its
+/// pages. How many there were, or -EINVAL without a log. The caller flushes.
+/// Safety: `vm` is a live VM, its lock not held; `gpa` is a multiple of WORD_SPAN; `out` holds `words` words.
+unsafe fn takeChunk(vm: *mut vm, gpa: u64, out: *mut u64, words: usize) -> i64 {
+    for (i in 0..words) {
+        out.add(i).write(0);
+    }
+    mutex_lock(lockOf(vm));
+    if (state(vm) != ON) {
+        mutex_unlock(lockOf(vm));
+        return -EINVAL as i64;
+    }
+    var count: i64 = 0;
+    var p = regionAfter(vm, 0 as *mut guest_region);
+    while (!p.isNull()) {
+        let r = Ptr.toBorrow(p);
+        let first = r.gpa / WORD_SPAN;
+        let from = gpa / WORD_SPAN;
+        for (i in 0..words) {
+            let w = from + i as u64;
+            if (w < first || w - first >= wordsOf(r) as u64) {
+                continue;
+            }
+            let mine = r.changed.add((w - first) as usize);
+            let bits = mine.read();
+            if (bits == 0) {
+                continue;
+            }
+            mine.write(0);
+            out.add(i).write(out.add(i).read() | bits);
+            for (b in 0..64u64) {
+                if ((bits >> b & 1) != 0) {
+                    let _ = arch_hv_vm_log(Ptr.toBorrow(vm).arch, w * WORD_SPAN + b * PAGE_SIZE, HV_LOG_GUARD);
+                    count += 1;
+                }
+            }
+        }
+        p = regionAfter(vm, p);
+    }
+    mutex_unlock(lockOf(vm));
+    return count;
+}
+
+/// Every right that a take or a start took is gone from the CPUs.
+/// Safety: `vm` is a live VM, its lock not held.
+unsafe fn flush(vm: *mut vm) {
+    let _ = arch_hv_vm_log(Ptr.toBorrow(vm).arch, 0, HV_LOG_FLUSH); // it did not refuse when the log started
+}
+
+/// Takes the set for [gpa, gpa + len), both multiples of WORD_SPAN, into the kernel's `out`: for the self-tests.
+/// Safety: `vm` is a live VM, its lock not held; `out` holds a word for each WORD_SPAN.
+@export("vm_changes_take")
+unsafe fn takeInto(vm: *mut vm, gpa: u64, len: u64, out: *mut u64) -> i64 {
+    let n = takeChunk(vm, gpa, out, (len / WORD_SPAN) as usize);
+    flush(vm);
+    return n;
+}
+
+/// The same to the owner's memory at `user`: a bit for each page, the lowest first, clear where the VM has no memory.
+/// When the owner's buffer cannot be written, every page of what was taken is in the set again.
+/// Safety: `vm` is a live VM, its lock not held.
+unsafe fn take(vm: *mut vm, gpa: u64, len: u64, user: u64) -> i64 {
+    if (len == 0 || ((gpa | len) & (WORD_SPAN - 1)) != 0 || gpa >= GPA_LIMIT || len > GPA_LIMIT - gpa) {
+        return -EINVAL as i64;
+    }
+    let buf = kzalloc(CHUNK * 8) as *mut u64;
+    if (buf.isNull()) {
+        return -ENOMEM as i64;
+    }
+    var total: i64 = 0;
+    var done: u64 = 0;
+    while (total >= 0 && done < len) {
+        let left = ((len - done) / WORD_SPAN) as usize;
+        let words = if (left < CHUNK) left else CHUNK;
+        let n = takeChunk(vm, gpa + done, buf, words);
+        let to = user.wrappingAdd(done / WORD_SPAN * 8);
+        done += words as u64 * WORD_SPAN;
+        if (n < 0) {
+            total = n;
+        } else if (copy_to_user(to, buf as *void, words * 8) != 0) {
+            total = -EFAULT as i64;
+        } else {
+            total += n;
+        }
+    }
+    if (total == -EFAULT as i64) {
+        mutex_lock(lockOf(vm));
+        wrote(vm, gpa, done);
+        mutex_unlock(lockOf(vm));
+    }
+    kfree(buf as *mut void);
+    flush(vm);
+    return total;
+}
+
+/// SYS_vm_mem_changes(vm, op, gpa, len, bits). What the guest may do with its memory is VM_MAP, as giving it is.
+/// Safety: the syscall layer's arguments.
+@export("sys_vm_mem_changes")
+unsafe fn sysVmMemChanges(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    let p = Ptr.toBorrowMut(process_current());
+    var noRights = false;
+    let obj = handle_lookup_rights(
+        borrow mut p.handles as *mut handle_table, truncate<i32>(args.a[0]),
+        HANDLE_RIGHT_VM_MAP, borrow mut noRights as *mut bool,
+    );
+    if (obj.isNull()) {
+        return (if (noRights) -EPERM else -EBADF) as i64;
+    }
+    let vm = vm_from_kobject(obj);
+    let rc = if (vm.isNull()) -EBADF as i64
+        else if (args.a[1] == TAKE) take(vm, args.a[2], args.a[3], args.a[4])
+        else if ((args.a[2] | args.a[3] | args.a[4]) != 0) -EINVAL as i64
+        else if (args.a[1] == START) start(vm) as i64
+        else if (args.a[1] == STOP) stop(vm) as i64
+        else -EINVAL as i64;
+    kobject_put(obj);
+    return rc;
+}

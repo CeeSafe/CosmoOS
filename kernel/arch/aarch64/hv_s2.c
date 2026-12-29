@@ -1,8 +1,8 @@
 /*
  * hv_s2.c - Stage-2 translation tables for an EL2 guest
  * (docs/kernel-services/virtualization/design.md, "The AArch64 EL2
- * backend"). The third builder of the same shape as svm_npt.c and
- * vmx_ept.c, with LPAE stage-2 descriptors; pure enough for the host
+ * backend"). Of the same shape as x86's builder, nested.cee,
+ * with LPAE stage-2 descriptors; pure enough for the host
  * test, which is where its evidence comes from.
  */
 

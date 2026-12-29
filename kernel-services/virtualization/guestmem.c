@@ -55,6 +55,7 @@ static void region_free(struct vm *vm, struct guest_region *r, size_t mapped_pag
                pages);
     if (r->vn)
         vm_file_release(r->vn);
+    kfree(r->changed);
     kfree(r->pages);
     kfree(r);
 }
@@ -94,7 +95,9 @@ int vm_mem_add_from(struct vm *vm, uint64_t gpa, uint64_t len, struct vnode *vn,
 
     mutex_lock(&vm->lock);
     int rc = 0;
-    if (vm->nr_regions >= HV_REGIONS_MAX)
+    if (vm->logged == 2)   /* its pages would be in no set (changes.cee) */
+        rc = -EBUSY;
+    else if (vm->nr_regions >= HV_REGIONS_MAX)
         rc = -ENOSPC;
     else if (vm->mem_bytes + len > vm->mem_limit)   /* the creator's COSMO_RLIMIT_VMEM, re-checked under the lock */
         rc = -ENOMEM;
@@ -168,6 +171,8 @@ static int copy(struct vm *vm, uint64_t gpa, uint8_t *rd, const uint8_t *wr, siz
             return -EFAULT;
         }
     }
+    if (wr)
+        vm_changes_wrote(vm, gpa, len);
     size_t done = 0;
     while (done < len) {
         struct page *pg;
