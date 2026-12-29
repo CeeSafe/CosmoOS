@@ -80,7 +80,7 @@ struct usb_hub {
     spinlock_t lock;                  /* changed, stopping */
     uint32_t changed;                 /* ports the last report named, 1-based bits */
     bool stopping;
-    bool released;                    /* `remove` is done with h->req: the worker may free h */
+    struct completion released;       /* `remove` is done with h: the worker may free it */
     bool kept;                        /* the status request's cancel answered -EIO: `h` and its buffers are never
                                        * freed (U10) */
     uint64_t reports, arrivals, departures, errors;
@@ -267,13 +267,11 @@ static void hub_worker(void *arg)
         }
     }
 
-    /* The children were taken down by the core before the hub itself
-     * (U9); this drops what the driver still held of them, and then the
-     * hub's own state, which nobody else is waiting for. */
-    /* `stopping` is set before `remove` cancels the status request, so a
-     * worker already awake can get here while the cancel still uses
-     * h->req: h is freed only after `remove` let go of it. */
-    wait_event(&h->work, __atomic_load_n(&h->released, __ATOMIC_ACQUIRE));
+    /* The children were taken down by the core before the hub itself (U9);
+     * this drops what the driver still held of them, and then the hub's own
+     * state, once `remove` has let go of it. A completion, not a flag and a
+     * wake: the wake is in h too, which an awake worker had freed (DRV-47). */
+    wait_for_completion(&h->released);
     for (unsigned p = 1; p <= h->nr_ports; p++)
         child_gone(h, p);
     hub_free(h);
@@ -388,6 +386,7 @@ static int hub_probe(struct usb_device *udev, struct usb_interface *intf, const 
     h->ep = ep;
     spinlock_init(&h->lock, "usb-hub");
     waitqueue_init(&h->work, "usb-hub");
+    completion_init(&h->released, "usb-hub-released");
     udev->drvdata = h;
 
     /* Power every port and let the hub settle before anything is asked
@@ -410,10 +409,10 @@ static int hub_probe(struct usb_device *udev, struct usb_interface *intf, const 
         kerror("usb-hub: %s: cannot watch for port changes (%d)", udev->dev.name, rc);
         arch_irq_state_t f = spin_lock_irqsave(&h->lock);
         __atomic_store_n(&h->stopping, true, __ATOMIC_RELEASE);
-        __atomic_store_n(&h->released, true, __ATOMIC_RELEASE);   /* no request was ever in flight */
         spin_unlock_irqrestore(&h->lock, f);
         udev->drvdata = NULL;
-        waitqueue_wake_all(&h->work);   /* the worker frees h and drops the reference */
+        waitqueue_wake_all(&h->work);
+        complete(&h->released);   /* no request was ever in flight: the worker frees h and drops the reference */
         return rc;
     }
     kinfo("usb-hub: %s has %u port(s), %u ms to power, status on endpoint 0x%02x", udev->dev.name, nr_ports,
@@ -447,8 +446,8 @@ static void hub_remove(struct usb_device *udev)
     if (usb_cancel(&h->req, -ENODEV) == -EIO)
         __atomic_store_n(&h->kept, true, __ATOMIC_RELEASE);
     udev->drvdata = NULL;
-    __atomic_store_n(&h->released, true, __ATOMIC_RELEASE);   /* after which the worker may free h */
     waitqueue_wake_all(&h->work);
+    complete(&h->released);   /* after which the worker may free h */
 }
 
 /* Every hub is class 09, subclass 0; protocol 0 is a full-speed hub, 1

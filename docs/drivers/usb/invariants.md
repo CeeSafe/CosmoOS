@@ -106,13 +106,16 @@ deadlock the moment the thread was inside `device_register`. The hub
 driver therefore does not join its worker: `remove` marks it stopping,
 cancels its request and returns, and the worker -- which holds a
 reference to the hub's device and owns the hub's state from then on --
-tidies up and frees it afterwards. For the same reason
+tidies up and frees it afterwards. That it may is said by a completion
+(`released`), the last thing of the hub that `remove` touches: the worker
+returns from its wait only when `complete` has let go. For the same reason
 `usb_hub_port_connected` and `usb_hub_port_disconnected` take no
 `hcd->lock`: the hub driver's `remove` runs with it held too.
 
 Check: `usb-hub-unplug` takes a hub's root port away with a device
 behind it, which is the path that deadlocks if any part of this is
 broken, and waits for the two releases the rule makes asynchronous.
+`tools/usb-hub-free-probe.py` has the worker awake while the hub goes.
 
 Known: `xhci_remove` does join its port worker, which touches the model
 the same way. It is unreachable today (a controller is removed only by
