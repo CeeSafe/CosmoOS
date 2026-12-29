@@ -1,0 +1,57 @@
+# Four tests made steady
+
+2026-12-29, branch `steady-tests`.
+
+## What was seen
+
+Main's runs of 2026-12-28 and 2026-12-29 failed four jobs in four places, on changes that had passed the
+same jobs as pull requests. In each the system had done what the test asks for, and the test had not seen it. The jobs
+and their words are in `docs/testing/flakes.md`, "Four tests that failed main's runs".
+
+## What was wrong, and what is done
+
+**A line cut in two** (`test-snapshot`, `test-upgrade`). A program writes a line in several pieces if it
+likes, and a line of the kernel's log can fall between two of them, from another CPU. `need` looked for a
+pattern in the text as it came. It looks in the text as it came first, and then in the text with each such line
+whole (`mended`): what stands before a log line, joined to what follows the log lines. Nothing is added
+or taken away, so what a program did not write is still not found.
+
+**A port taken in between** (`test-guard`). `free_port` asked the system for a port, closed it, and QEMU opened
+it a moment later. The system gives those ports to every connection that names none. `free_port` picks one
+between 20000 and 31999 now, where the system gives out none (32768 up on Linux, 49152 on macOS), looks
+whether it is free for TCP and for UDP, and never gives the same one twice. `net_login_test.py` had a
+copy of the function and uses this one.
+
+**A sound measured too exactly** (`test-sound`, part d). A tone of a second plays on the left, and one of
+half a second begins and ends on the right meanwhile. The recording is measured in pieces of 20 ms, and
+the first tone's length was the sum of three parts. The piece in which the second tone begins or ends
+measures on the right as some other tone (1500 Hz, mostly), was taken for a sound of its own, and left out. The first tone
+is measured on the left alone now, where nothing happens at that moment, and must be one unbroken sound. The limit
+of 45 ms is the same.
+
+The player in the background said how much it had copied when it ended, and these words could fall into the prompt that
+the test waits for; that happened here once, on a busy machine. It is quiet now.
+
+## Tests
+
+`tests/boot/test_boot_reads.py`, in `make host-test`:
+
+- the two texts from CI are read right; a line that isn't there is still missed; a text with no
+  cut line stays as it is;
+- 200 ports, none twice, all below the system's own; one that is taken for TCP or for UDP is not given;
+- the first tone is a second long at each of 36 places of the second one, and the sum of the parts is less at 24 of
+  them; a gap of 20 ms makes two sounds of it.
+
+## Validation
+
+- `make host-test`: PASS.
+- `make test-guard` (debug), `test-sound` and `test-snapshot` (release) on x86-64: PASS.
+- 75 plays of the two sounds, 50 of them on a busy machine: the first was 0.98 or 1.00 s long each time, and the
+  sum of its parts once 0.94 s.
+- `test-upgrade` and `test-net-login` need more of the internet than the machine that this was written on has. The
+  pull request's checks run them.
+
+## Limits
+
+Other tests search a machine's text by themselves, without `need`, and a cut line can still fail them. A prompt
+that comes after an unfinished line is still not seen.

@@ -6792,3 +6792,24 @@ repaired$'`, once, in CI on PR #754 at `4abeb8da` (job 161139785504). The start 
 damage, had its line, and the machine that missed it did come to its prompt. **Not explained**: the job's log didn't say what the
 machine had printed instead. The pull request changes how a path is walked, and nothing that points at it was seen.
 `need()` shows the last 150 lines it looked at since.
+
+## Four tests that failed main's runs, 2026-12-28 and 2026-12-29
+
+Main's run 52398865320 (`9c245b54`) failed three jobs, and run 52450386078 (`e25fdf0b`) one. None of
+the four was the system's fault. All are fixed (`docs/audit/2026-12-29-steady-tests-report.md`;
+`tests/boot/test_boot_reads.py` checks each without a machine).
+
+- `test-snapshot` (x86-64, job 162082080604): `a second install without --force: no line matching
+  'already has a partition table; --force replaces it'`. The line is in the log, with a router's advertisement of the
+  kernel's log between "already has" and " a partition table".
+- `test-upgrade` (x86-64, job 162082081021): `v1.0.3's /etc/rc: no line matching '^0$'`. The `0`
+  is there, and another program's start between it and its line's end. v1.0.3 is older than the
+  `writev` fix of 2026-10-20, which made the two one write.
+- **A port that was free a moment ago**: `test-guard` (x86-64, job 162082080993), `FAIL after 0.5s`,
+  every marker missing. QEMU had ended: `Could not set up host forwarding rule
+  'tcp:127.0.0.1:33897-:8'`. The harness asks the system for a port, closes it and gives QEMU its number; the system
+  gives the same ports to every connection that names none.
+- `test-sound` (x86-64, job 162254945613): `d. the first of them, in all: heard for 0.94 s, not
+  1.0 s`. The test added three parts: before, with and after the second sound. The 20 ms in which that one begins or ends
+  can measure on the right as any tone, and were left out. In 75 plays on a busy machine here the first sound was
+  whole each time (0.98 or 1.00 s), and the test's sum was once 0.94 s.
