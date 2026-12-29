@@ -33,6 +33,7 @@ extern "C" {
     fn handle_lookup_rights(t: *mut handle_table, h: i32, rightsNeeded: u32, missingRights: *mut bool) -> *mut kobject;
     fn vm_from_kobject(obj: *mut kobject) -> *mut vm;
     fn vm_mem_lookup(vm: *mut vm, gpa: u64, page: *mut *mut page, offset: *mut usize) -> bool;
+    fn vm_changes_wrote(vm: *mut vm, gpa: u64, len: u64);
     fn page_to_phys(p: *page) -> u64;
     fn arch_hv_vm_map(vm: *mut arch_hv_vm, gpa: u64, hpa: u64, len: usize, prot: u32) -> i32;
     fn arch_hv_vm_unmap(vm: *mut arch_hv_vm, gpa: u64, len: usize) -> i32;
@@ -101,6 +102,9 @@ unsafe fn vmMemProtect(vm: *mut vm, gpa: u64, len: u64, prot: u32) -> i32 {
         vm_mem_lookup(vm, gpa + at, borrow mut pg as *mut *mut page, 0 as *mut usize);
         rc = arch_hv_vm_map(w.arch, gpa + at, page_to_phys(pg as *page), PAGE_SIZE as usize, hv);
         at += PAGE_SIZE;
+    }
+    if ((hv & HV_MAP_WRITE) != 0) {
+        vm_changes_wrote(vm, gpa, len); // the guest may write them now, so they are in the log's set (changes.cee)
     }
     mutex_unlock(lock);
     return rc;

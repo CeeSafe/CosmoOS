@@ -152,7 +152,8 @@ extern "C" {
     const SYS_file_lock: u16 = 123;
     const SYS_vcpu_state: u16 = 124;
     const SYS_vm_state: u16 = 125;
-    const SYS_COUNT: u16 = 126;
+    const SYS_vm_mem_changes: u16 = 126;
+    const SYS_COUNT: u16 = 127;
     fn native_claims_elf(info: *elf_info) -> bool;
     fn native_auxv(p: *mut process, info: *elf_info, x: *personality_auxv_args, w: *mut u64, max: u32) -> u32;
     fn native_signal_frame(
@@ -283,6 +284,7 @@ extern "C" {
     fn sys_vm_mem_protect(a: *mut syscall_args) -> i64;
     fn sys_vcpu_state(a: *mut syscall_args) -> i64;
     fn sys_vm_state(a: *mut syscall_args) -> i64;
+    fn sys_vm_mem_changes(a: *mut syscall_args) -> i64;
     fn sys_poll(a: *mut syscall_args) -> i64;
     fn sys_setsockopt(a: *mut syscall_args) -> i64;
     fn sys_ftruncate(a: *mut syscall_args) -> i64;
@@ -436,6 +438,7 @@ static TABLE: [extern "C" fn(*mut syscall_args) -> i64; CALLS] = [
     SYS_file_lock: sys_file_lock,
     SYS_vcpu_state: sys_vcpu_state,
     SYS_vm_state: sys_vm_state,
+    SYS_vm_mem_changes: sys_vm_mem_changes,
 ];
 
 /// What a system-call filter may never deny.

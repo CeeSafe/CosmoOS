@@ -97,6 +97,8 @@ PORTS = [
      "Guest memory from a memory file (hv_internal.h)", None, True),
     ("kernel-services/virtualization/memprot.cee", "kernel-services/virtualization/memprot.c",
      "What a guest may do with its memory: SYS_vm_mem_protect (VM5)", None, True),
+    ("kernel-services/virtualization/changes.cee", "kernel-services/virtualization/changes.c",
+     "The log of a guest's changed pages: SYS_vm_mem_changes (VIRT-4)", None, True),
     ("kernel-services/virtualization/vcpustate.cee", "kernel-services/virtualization/vcpustate.c",
      "A vCPU's and a VM's whole state: SYS_vcpu_state, SYS_vm_state (VIRT-5)", None, True),
     ("kernel-services/virtualization/evchan.cee", "kernel-services/virtualization/evchan.c",

@@ -1,6 +1,6 @@
 // vmmtest.cee - roadmap 2.0 VM0's acceptance, as a VM engine would use /dev/vmm: guest memory backed by a memory file
 // the program maps, the guest's code written through that mapping, the guest's doorbell taken as an ioevent with no
-// exit, and an MSI the guest's handler receives. Run by rc.test; prints "HVTEST: vmm ok" (tests/boot/run_boot_test.py
+// exit, an MSI the guest's handler receives, and the log of the pages the guest changed (VIRT-4). Run by rc.test; prints "HVTEST: vmm ok" (tests/boot/run_boot_test.py
 // requires it on x86-64). AArch64 has no x86 guest to run and no MSI without the GIC ITS: it says so and passes.
 //
 // The guest is tests/hv/x86_64/guest_evchan.S: it writes its handler into IVT[0x41], rings port 0x92, and halts with
@@ -39,6 +39,14 @@ extern "C" {
     const SYS_VM_MSI: i64 = 114;
     @cvalue("SYS_vm_ioevent")
     const SYS_VM_IOEVENT: i64 = 115;
+    @cvalue("SYS_vm_mem_changes")
+    const SYS_VM_MEM_CHANGES: i64 = 126;
+    @cvalue("COSMO_VM_CHANGES_START")
+    const CHANGES_START: i64 = 1;
+    @cvalue("COSMO_VM_CHANGES_TAKE")
+    const CHANGES_TAKE: i64 = 2;
+    @cvalue("COSMO_VM_CHANGES_STOP")
+    const CHANGES_STOP: i64 = 3;
     @cvalue("SYS_eventfd")
     const SYS_EVENTFD: i64 = 117;
     @cvalue("COSMO_O_RDWR")
@@ -86,6 +94,35 @@ fn fail(why: StringView) -> i32 {
     say(why);
     say("\n");
     return 1;
+}
+
+/// What SYS_vm_mem_changes says of the guest's 1 MiB, after a run that wrote its first page (the IVT) alone.
+/// Safety: `vm` is a VM's handle, with a log.
+unsafe fn changes(vm: i64) -> StringView? {
+    var bits = [~0u64; 4];
+    let to = addr(borrow mut bits as *mut [u64; 4] as usize);
+    let size = addr(MEM);
+    if (sys(SYS_VM_MEM_CHANGES, vm, CHANGES_START, 0, 0, 0) != -16 ||
+        sys(SYS_VM_MEM_CHANGES, vm, CHANGES_TAKE, 0x1000, size, to) != -22 ||
+        sys(SYS_VM_MEM_CHANGES, vm, CHANGES_TAKE, 0, 0x1000, to) != -22 ||
+        sys(SYS_VM_MEM_CHANGES, vm, CHANGES_TAKE, 0, 0, to) != -22 ||
+        sys(SYS_VM_MEM_CHANGES, vm, CHANGES_STOP, 0, size, 0) != -22 || sys(SYS_VM_MEM_CHANGES, vm, 9, 0, 0, 0) != -22) {
+        return Some("SYS_vm_mem_changes accepted a call it should refuse");
+    }
+    if (sys(SYS_VM_MEM_CHANGES, vm, CHANGES_TAKE, 0, size, to) != 1 || bits[0] != 1 ||
+        (bits[1] | bits[2] | bits[3]) != 0) {
+        return Some("the set of changed pages is not the one page the guest wrote");
+    }
+    // A set that cannot be given is not lost: every page is in the next.
+    if (sys(SYS_VM_MEM_CHANGES, vm, CHANGES_TAKE, 0, size, 8) != -14 ||
+        sys(SYS_VM_MEM_CHANGES, vm, CHANGES_TAKE, 0, size, to) != 256 || bits[3] != ~0u64) {
+        return Some("a set that could not be written to the program was lost");
+    }
+    if (sys(SYS_VM_MEM_CHANGES, vm, CHANGES_STOP, 0, 0, 0) != 0 ||
+        sys(SYS_VM_MEM_CHANGES, vm, CHANGES_TAKE, 0, size, to) != -22) {
+        return Some("the log of changed pages did not end");
+    }
+    return null;
 }
 
 /// The checks, once the ramfs is mounted; the caller unmounts it.
@@ -144,6 +181,9 @@ unsafe fn checks() -> i32 {
     if (sys(SYS_VCPU_REGS, vcpu as i64, addr(borrow mut regs as *mut [u64; REGS_WORDS] as usize), 1, 0, 0) != 0) {
         return fail("the vCPU's entry could not be set");
     }
+    if (sys(SYS_VM_MEM_CHANGES, vm as i64, CHANGES_START, 0, 0, 0) != 0) {
+        return fail("SYS_vm_mem_changes started no log");
+    }
     var exit = [0u64; 8];
     let exitp = addr(borrow mut exit as *mut [u64; 8] as usize);
     if (sys(SYS_VCPU_RUN, vcpu as i64, exitp, 0, 0, 0) != 0 || (exit[0] & 0xFFFFFFFF) != EXIT_HLT) {
@@ -157,6 +197,10 @@ unsafe fn checks() -> i32 {
     let ivt = Ptr.toBorrow((mem as usize + 0x104) as *u16);
     if (ivt == 0) {
         return fail("the guest's write did not appear in the program's mapping");
+    }
+    let logged = changes(vm as i64);
+    if (!logged.isNull()) {
+        return fail(logged ?? "");
     }
     if (sys(SYS_VM_MSI, vm as i64, 0xFEE00000, 0x41, 0, 0) != 0) {
         return fail("SYS_vm_msi refused an MSI to vCPU 0");

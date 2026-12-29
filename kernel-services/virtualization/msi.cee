@@ -54,6 +54,8 @@ extern "C" {
     fn kobject_tryget(obj: *mut kobject) -> bool;
     fn vcpu_inject(v: *mut vcpu, vector: u32) -> i32;
     fn ipi_send(cpu: u32, kind: u32);
+    fn vm_raise_spi(vm: *mut vm, intid: u32) -> i32;
+    fn vm_lower_spi(vm: *mut vm, intid: u32) -> i32;
 }
 
 const EBADF: i32 = 9;
@@ -124,10 +126,16 @@ unsafe fn vmMsi(vm: *mut vm, address: u64, data: u64) -> i32 {
     return rc;
 }
 
-/// SYS_vm_msi(vm, address, data) -> 0.
+/// What an interrupt call of the owner's does.
+enum Call {
+    Msi,
+    Raise,
+    Lower,
+}
+
+/// An interrupt of a device in the owner: the VM, then an MSI's address and data or a shared interrupt's number.
 /// Safety: the syscall layer's arguments.
-@export("sys_vm_msi")
-unsafe fn sysVmMsi(a: *mut syscall_args) -> i64 {
+unsafe fn deviceCall(a: *mut syscall_args, what: Call) -> i64 {
     let args = Ptr.toBorrow(a as *syscall_args);
     let p = Ptr.toBorrowMut(process_current());
     var noRights = false;
@@ -139,7 +147,29 @@ unsafe fn sysVmMsi(a: *mut syscall_args) -> i64 {
         return (if (noRights) -EPERM else -EBADF) as i64;
     }
     let vm = vm_from_kobject(obj);
-    let rc = if (vm.isNull()) -EBADF else vmMsi(vm, args.a[1], args.a[2]);
+    let intid = truncate<u32>(args.a[1]);
+    let rc = if (vm.isNull()) -EBADF else match (what) {
+        Call.Msi => vmMsi(vm, args.a[1], args.a[2]),
+        Call.Raise => vm_raise_spi(vm, intid),
+        Call.Lower => vm_lower_spi(vm, intid),
+    };
     kobject_put(obj);
     return rc as i64;
 }
+
+/// SYS_vm_msi(vm, address, data) -> 0.
+/// Safety: the syscall layer's arguments.
+@export("sys_vm_msi")
+unsafe fn sysVmMsi(a: *mut syscall_args) -> i64 => deviceCall(a, Call.Msi);
+
+/// SYS_vm_raise_spi(vm, intid) -> 0: a device in the owner (a virtio-blk, the serial line) asserts a shared interrupt
+/// into the guest's distributor, which routes it by the guest's own enable, group and affinity, unlike SYS_vcpu_irq's
+/// direct injection. The console UART raises its SPI from the kernel, a virtio device from here.
+/// Safety: the syscall layer's arguments.
+@export("sys_vm_raise_spi")
+unsafe fn sysVmRaiseSpi(a: *mut syscall_args) -> i64 => deviceCall(a, Call.Raise);
+
+/// SYS_vm_lower_spi(vm, intid) -> 0: the device dropped its line.
+/// Safety: the syscall layer's arguments.
+@export("sys_vm_lower_spi")
+unsafe fn sysVmLowerSpi(a: *mut syscall_args) -> i64 => deviceCall(a, Call.Lower);
