@@ -170,7 +170,7 @@ def free_port():
                 continue
         _given.add(port)
         return port
-    raise OSError(f"no free port between {PORTS.start} and {PORTS.stop - 1}")
+    raise OSError(f"no free port between {PORTS[0]} and {PORTS[-1]}")
 
 
 class NetTest:

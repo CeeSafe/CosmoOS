@@ -76,13 +76,13 @@ def ports():
     if os.path.exists("/proc/sys/net/ipv4/ip_local_port_range"):
         low = int(open("/proc/sys/net/ipv4/ip_local_port_range").read().split()[0])
     check(max(given) < low, f"every port is below the {low} from which the system gives them out")
-    first = given[0]
-    old, nettest.PORTS = nettest.PORTS, range(first, first + 3)
+    old = nettest.PORTS
     nettest._given.clear()
     with socket.socket() as t, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
-        t.bind(("127.0.0.1", first))
-        u.bind(("127.0.0.1", first + 1))
-        check(nettest.free_port() == first + 2, "a port that somebody has, for TCP or for UDP, is not given")
+        t.bind(("127.0.0.1", 0))   # held here for the whole check, whatever else this computer runs
+        u.bind(("127.0.0.1", 0))
+        nettest.PORTS = [t.getsockname()[1], u.getsockname()[1], given[-1]]
+        check(nettest.free_port() == given[-1], "a port that somebody has, for TCP or for UDP, is not given")
         try:
             nettest.free_port()
             check(False, "with none left, that is said")
