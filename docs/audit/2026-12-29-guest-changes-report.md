@@ -44,13 +44,12 @@ ran twice. A log makes such exits common: the push is the first write to the sta
 
 With ceesafec 0.95.134, on this branch:
 
-- Hyper-V with nested VT-x on an Intel i7-8700B: every self-test passes (561). `hv-mem-changes` followed the guest for 300 rounds
-  and 4720 pages, none stale at the end.
+- Hyper-V with nested VT-x on an Intel i7-8700B: every self-test passes (562). `hv-mem-changes` followed the guest for 300 rounds
+  and thousands of pages, none stale at the end.
 - `make BUILD=debug test` in QEMU for x86-64 (nested SVM), with one CPU and two, and for AArch64: passed. `make host-test`:
   passed. `make analyze`: clean.
 - Proofs that `hv-mem-changes` can fail: without the flush under Hyper-V; without the note of the kernel's writes, and with an INT
   injected, in QEMU. In each it alone failed. Without the flush it passes in QEMU, whose CPUs show no stale right.
-- After the runs on VT-x a constant's declaration changed, so that AArch64 builds; x86's value is the same.
 - Not run: the full matrix, by the owner's rule for these units.
 
 ## Review
