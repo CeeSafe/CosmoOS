@@ -46,6 +46,10 @@ Usage:
     python3 scripts/cee-gen.py --out out/cee --check   # compare only (make cee-check)
     python3 scripts/cee-gen.py --list                  # the generated files' paths (no ceesafec needed)
     python3 scripts/cee-gen.py --pinned                # print the pinned version
+    python3 scripts/cee-gen.py --stack FILE.c --cc clang -- FLAGS...
+                                                       # refuse the generated FILE.c when a call path of its source takes
+                                                       # more than a kernel stack, or its recursion has no stated depth
+                                                       # (build/rules.mk, before it compiles the object)
 The ceesafec used is $CEESAFEC, else `ceesafec` on PATH. To install the pinned one:
     curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | CEESAFE_VERSION=v<pinned> sh
 """
@@ -1034,6 +1038,73 @@ def refused(exe: str) -> list[str]:
     return wrong
 
 
+# A kernel thread's stack (kernel/thread.h's THREAD_STACK_SIZE), which no call path inside one source may take more of.
+STACK_LIMIT = 16384
+
+# Sources whose paths the report counts past that although they fit. A recursion of several functions counts as the sum of
+# all their frames, times the sum of their stated depths and one (tooling.md §15.1), and no source is let off stating them.
+STACK_LIMITS = {
+    # 41 functions, whose depths add up to 22: 109,512 bytes on x86-64 and 200,288 on AArch64. With each function only as
+    # deep as its own check lets it, the deepest path takes 3,280 and 4,192 (docs/audit/2026-12-29-stack-check-report.md).
+    "drivers/acpi/aml.cee": 256 * 1024,
+}
+
+# Sources that the stack check must refuse and accept: a check that no longer checks would pass everything else.
+STACK_TESTS = {"tests/ceesafe/stack/unbounded.cee": False, "tests/ceesafe/stack/stated.cee": True}
+
+
+def stack(exe: str, sources: list[str], cc: str, cflags: list[str], kernel: bool, header: str = "",
+          floats: bool = False) -> subprocess.CompletedProcess:
+    """ceesafec stack over what `build` makes of the sources, compiled with cc and cflags. It fails past the limit.
+
+    The limit is named although 16 KiB is the kernel profile's own: only a named one makes a recursion with no stated depth
+    an error (CeeSafe's tooling.md §15.4), and in 0.95.134 --deny-warnings does not. The comments that ceesafec writes
+    into this C move its columns, which -Wmisleading-indentation goes by; and it turns -Wpedantic on, which the kernel is not
+    compiled with."""
+    with tempfile.TemporaryDirectory() as temp:
+        return subprocess.run(
+            [exe, "stack", "--limit", str(STACK_LIMITS.get(sources[-1], STACK_LIMIT)), "--top", "1", "--profile", "freestanding",
+             *([] if floats else ["--no-float"]), *(["--kernel", "cosmoos"] if kernel else []),
+             *(["--exports-header", header] if header else []), "--emit", "lib", "--cc", cc,
+             *(arg for flag in [*cflags, "-Wno-misleading-indentation", "-Wno-pedantic"] for arg in ("--cflag", flag)),
+             "-o", str(Path(temp) / "stack"), *sources], cwd=ROOT, capture_output=True, text=True)
+
+
+def check_stack(exe: str, target: str, cc: str, cflags: list[str]) -> int:
+    """The stack check of one generated C file: 0, or 1 with what is wrong. A file that no source of its own makes (the
+    runtime's) has nothing to check."""
+    for source, made, _, header, kernel in PORTS:
+        if made == target:
+            include = "" if header is None else str(Path(header).relative_to("kernel/include"))
+            run = stack(exe, [source], cc, cflags, kernel, include, source in FLOATS)
+            break
+    else:
+        for _, source, made, _, _, _, _ in MODULES:
+            if made == target:
+                run = stack(exe, [*DEVICE_API, source], cc, cflags, True)
+                break
+        else:
+            return 0
+    if run.returncode == 0:
+        return 0
+    # The report, with the path and the error under it, is on stdout; what the C compiler said is on stderr.
+    sys.stderr.write(run.stdout + run.stderr)
+    print(f"cee-gen: {source}: the stack check failed (docs/build/ceesafe.md, \"The kernel's stack\")", file=sys.stderr)
+    return 1
+
+
+def stack_tests(exe: str) -> list[str]:
+    """What the stack check got wrong of the sources made for it; empty when nothing."""
+    wrong = []
+    for source, accepted in STACK_TESTS.items():
+        run = stack(exe, [source], os.environ.get("CC", "cc"), [], False)
+        if accepted and run.returncode != 0:
+            wrong.append(f"{source}: the stack check refused it: {(run.stdout + run.stderr).strip()[-300:]}")
+        elif not accepted and (run.returncode != 1 or "recursion, whose depth is not known" not in run.stdout):
+            wrong.append(f"{source}: the stack check did not refuse its recursion: {(run.stdout + run.stderr).strip()[-300:]}")
+    return wrong
+
+
 def outputs() -> list[str]:
     """Every generated file's path, relative to the tree, without running ceesafec (make's list)."""
     paths = [target for _, target, _, _, _ in PORTS] + [h for _, _, _, h, _ in PORTS if h] + [p for _, p in RUNTIME]
@@ -1051,7 +1122,12 @@ def main() -> int:
     parser.add_argument("--list", action="store_true", help="print each generated file's path and exit (no ceesafec)")
     parser.add_argument("--no-negative", action="store_true", help="skip the negative sources (the build's own run)")
     parser.add_argument("--pinned", action="store_true", help="print the pinned ceesafec version and exit")
+    parser.add_argument("--stack", metavar="FILE.c", help="check the stack of one generated file's source, and exit")
+    parser.add_argument("--cc", default="clang", help="with --stack: the C compiler")
+    parser.add_argument("cflags", nargs="*", help="with --stack: the flags the file is compiled with, after --")
     args = parser.parse_args()
+    if args.stack:
+        return check_stack(ceesafec(), args.stack, args.cc, args.cflags)
     if args.pinned:
         print(CEESAFEC_VERSION)
         return 0
@@ -1078,11 +1154,12 @@ def main() -> int:
         print(f"cee-gen: {len(files)} generated files under {where} match their CeeSafe sources (ceesafec {CEESAFEC_VERSION})")
     elif args.check:
         print(f"cee-gen: {where} is not what the pinned ceesafec makes of the CeeSafe sources")
-    wrong = [] if args.no_negative else refused(exe)
+    wrong = [] if args.no_negative else refused(exe) + stack_tests(exe)
     for line in wrong:
         print(f"cee-gen: {line}")
     if not wrong and not args.no_negative:
-        print(f"cee-gen: {len(NEGATIVE)} negative source(s) refused as their annotations say; {TEMPLATE} compiles")
+        print(f"cee-gen: {len(NEGATIVE)} negative source(s) refused as their annotations say; {TEMPLATE} compiles; "
+              f"the stack check refuses and accepts what it should")
     return 1 if (args.check and stale) or wrong else 0
 
 

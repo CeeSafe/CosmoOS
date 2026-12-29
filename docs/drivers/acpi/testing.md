@@ -84,6 +84,11 @@ of its own, under ASan and UBSan, on tables compiled from `tests/host/aml/*.asl`
 `test_aml TABLE.aml PATH...` loads any compiled table and prints what the
 names are: for a look at a machine's own tables by hand.
 
+"aml nesting" has terms that iasl would not write: a device whose address is a
+field in its own PCI settings, one whose address a method gives, and a chain of
+bank registers. `tools/aml-nesting-probe.py` shows the first using up the stack
+without the limit (`--old`).
+
 ## Host test of the devices and events
 
 `tests/host/test_acpi_devices.c` runs `acpi_ns.cee`, `acpi_bus.cee`,

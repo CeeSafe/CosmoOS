@@ -5783,3 +5783,10 @@ See the [history index](README.md).
   - Self-tests `hv-mem-changes` (`guest_changes.S`) and `hv-mem-unmap` (`guest_unmap.S`), `vmmtest`, host tests `test_hv` and `test_vmx`;
     `tools/guest-changes-probe.py`.
   - Backlog VIRT-4: ballooning and AArch64 are left. Report: `docs/audit/2026-12-29-guest-changes-report.md`.
+- **The stack check is the build's** (2026-12-29, `stack-check`):
+  - The build runs `ceesafec stack` over each CeeSafe source of the kernel and its modules, and stops at a recursion with no
+    stated depth or a path past 16 KiB (`scripts/cee-gen.py --stack`, `build/rules.mk`; `CEE_STACK=0` leaves it out).
+  - It found three sources that stated none. `aml_hw.cee` and `cosmofscrash.cee` had a limit; `aml.cee` had two recursions
+    that a firmware table could drive without end, which now end in an error.
+  - `make cee-check` (`tests/ceesafe/stack/`), `test_aml` ("aml nesting"), `tools/aml-nesting-probe.py`.
+  - Backlog DRV-46 closed. Report: `docs/audit/2026-12-29-stack-check-report.md`.

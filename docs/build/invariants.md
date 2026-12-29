@@ -68,6 +68,13 @@ enforce the rule in hardware.
 depends on it; a frameless function silently truncates every stack trace
 through it.
 
+## B9a. A recursion in the kernel's CeeSafe has a stated depth
+
+`build/rules.mk` runs `ceesafec stack` over a CeeSafe source of the kernel or of a module before its object is compiled, and
+a recursion without `@recursionDepth`, or a path past 16 KiB, stops the build. `make cee-check` holds the check itself to
+one source it must refuse and one it must accept (`tests/ceesafe/stack/`). It sees one source at a time
+([`ceesafe.md`](ceesafe.md), "The kernel's stack").
+
 ## B10. Test results do not depend on the accelerator
 
 `QEMU_ACCEL=tcg` is the default and what CI runs. A test that passes

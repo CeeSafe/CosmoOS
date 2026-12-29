@@ -129,7 +129,9 @@ unsafe fn windowOf(pa: u64, owner: Whose) -> usize {
 }
 
 /// One access to memory, in one piece where it is aligned.
+/// Recursion depth: 2. Only an access that is not aligned calls it again, for one byte at a time, and a byte is aligned.
 /// Safety: as windowOf; `value` is writable.
+@recursionDepth(2)
 unsafe fn memory(pa: u64, bits: u32, write: bool, value: *mut u64) -> i32 {
     let n = (bits / 8) as u64;
     if (pa > ~0u64 - n) {

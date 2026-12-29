@@ -202,6 +202,33 @@ pointer and a length; references, optionals and CeeSafe strings do not cross.
 - **No hidden C calls.** Generated C has no compiler-rt libcalls. CeeSafe has
   no 128-bit integer; exact wide arithmetic is written out
   (`cputime.cee`'s `scale`).
+- **A recursion states its depth.** `@recursionDepth(N)` on a function of every cycle, with a `/// Recursion depth:`
+  comment saying why no more than N of its frames are active at once. The build refuses one that does not (below).
+
+### The kernel's stack
+
+A kernel thread has 16 KiB. Before an object of the kernel or of a module is compiled from a CeeSafe source, the build runs
+`ceesafec stack` over that source with the object's own flags (`scripts/cee-gen.py --stack`, from `build/rules.mk`), and stops
+when
+
+- a recursion has no stated depth: `error: the deepest path from <f> reaches recursion, whose depth is not known`; or
+- a call path inside the source takes more than 16 KiB, each recursion counted at its stated depth.
+
+The report above the error names the path. What to do, in this order: make the recursion a loop; give it a limit that the
+code checks, and state that; state the limit that its data has (a page table's levels). The compiler does not check the
+number, so the comment is what a reviewer goes by. A limit that nothing enforces is not one.
+
+`STACK_LIMITS` in `scripts/cee-gen.py` lets a named source past the 16 KiB, never past stating its depths: the report counts
+a recursion of many functions as all their frames times all their depths, which for `aml.cee` is far more than it can take.
+An entry says what the deepest path really takes, and how that was found.
+
+What the check does not see: a call that leaves the source (another object's function, a driver's `submit`) is counted as
+nothing, so a recursion through two sources passes, and so does a path that is too deep only with its callers. C sources have
+only `-Wframe-larger-than` (`design.md`, "Stack frames").
+
+`CEE_STACK=0` leaves the check out. The test images that are the same sources with one setting changed (`test-chaos`,
+`test-crash` and the like) and `make reproducible` are built so. An object made without it is not checked by a later
+`make`. A source tarball has no ceesafec and is not checked.
 
 ## Testing a port
 
@@ -231,6 +258,7 @@ cheap to drive from the host:
 | a borrow-taking parameter called without `mut` | N0249 | `f(mut x)`: a call that lends mutably says so |
 | copying an imported struct out of a field | N0294, N0251 | borrow it; act on each field in place |
 | `unsafe fn` without `/// Safety:` | N0283 | state the C caller's obligations |
+| a recursion without `@recursionDepth` | the build stops: `reaches recursion, whose depth is not known` | a loop, or a limit the code checks, stated |
 | a float, or a hosted library call | refused by `--no-float` and the profile | integers; a C function declared in `extern "C"` |
 
 ## Upgrading the compiler

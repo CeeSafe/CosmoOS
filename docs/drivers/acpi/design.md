@@ -304,8 +304,15 @@ with a minimum-length check and a field in one of the static records.
 
 The DSDT and the SSDTs are programs in AML (ACPI 6.5, 5.3 and 20). `aml.cee`
 runs them. A run is an explicit machine: a stack of terms being worked on
-(192), one of values (256) and one of method calls (32), so nothing in the
-interpreter recurses on what a table says. Objects and names live in two
+(192), one of values (256) and one of method calls (32), so terms and calls
+do not nest the interpreter. What does nest has a limit that the code checks,
+and is an error (`E_LIMIT`) past it: a field reached through other fields
+(index and bank registers), 4 deep; a package copied with its packages, 8;
+and a number that a PCI address needs (`_ADR`, `_BBN`, `_SEG`) and that a
+method or a field has to give, 1. Such a number may reach PCI settings
+itself, but the address of those has to be plain numbers: a device whose
+`_ADR` is a field in its own settings would have no end. The deepest path is
+about 4 KiB of the 16 KiB stack. Objects and names live in two
 pools of at most 65,536 each, known by number, with a count of holders.
 
 What it takes: every operator of ACPI 6.5 but the ones that load tables at

@@ -52,6 +52,7 @@
 #   make check-docs   every subsystem in docs/README.md has its five documentation files
 #   make cee             generate the C of the kernel's CeeSafe sources into out/cee with the pinned ceesafec (the build does)
 #   make cee-check       the same, and the negative sources (tests/ceesafe/negative) refused as they say
+#   CEE_STACK=0          with any build: leave out the stack check of CeeSafe sources (docs/build/ceesafe.md)
 #   make dist         a source tarball with the generated C beside each source, which builds with no ceesafec
 #   make test-stackprot BUILD-1: a stack buffer overrun on purpose must panic as one (the stack protector)
 #   make clang-eval   roadmap 1.2 A1: a static musl clang+lld for ARCH, for the evaluation (tools/clang-eval/)
@@ -518,7 +519,7 @@ endif
 # COSMOFS_STOP=1 (as test-crash builds CRASH_TEST=1). (CI: BUILD=release,
 # in the install job.)
 test-snapshot: $(IMAGE)
-	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=$(BUILD) COSMOFS_STOP=1 OUT=$(OUT)-stop image
+	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=$(BUILD) COSMOFS_STOP=1 CEE_STACK=0 OUT=$(OUT)-stop image
 	$(Q)QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) \
 		$(PYTHON) $(ROOT)/tests/boot/snapshot_test.py --image $(IMAGE) --workdir $(OUT)/test-snapshot \
 		--timeout $(BOOT_TIMEOUT) --key $(MODSIGN_KEY) \
@@ -756,7 +757,7 @@ test-desktop: $(IMAGE) $(DESKTOP_REPO)/INDEX $(LINUX_TEST_OUT)/lxwin.elf
 
 test-display: $(IMAGE)
 ifeq ($(ARCH),x86_64)
-	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=$(BUILD) CRASH_TEST=1 OUT=$(OUT)-crash image
+	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=$(BUILD) CRASH_TEST=1 CEE_STACK=0 OUT=$(OUT)-crash image
 	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=debug CRASH_TEST=3 \
 		OUT=$(ROOT)/out/$(ARCH)-debug-paniclock image
 endif
@@ -845,7 +846,7 @@ endif
 # AArch64 CI boots over the 40 runs measured then took at most 217.9 s.)
 test-chaos:
 	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=debug \
-		SCHED_CHAOS=1 OUT=$(OUT)-chaos image
+		SCHED_CHAOS=1 CEE_STACK=0 OUT=$(OUT)-chaos image
 	$(Q)COSMO_ARCH=$(ARCH) QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) QEMU_EXTRA="$(QEMU_EXTRA)" \
 		$(PYTHON) $(ROOT)/tests/boot/run_boot_test.py --chaos --timeout $(BOOT_TIMEOUT) \
 		--image $(OUT)-chaos/cosmoos.img --log $(OUT)-chaos/boot-test-chaos.log \
@@ -863,7 +864,7 @@ matrix:
 # (docs/audit/next-subsystem-nettest-retry.md).
 test-harness-retry:
 	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=debug \
-		HARNESS_BREAK=1 OUT=$(OUT)-hbreak image
+		HARNESS_BREAK=1 CEE_STACK=0 OUT=$(OUT)-hbreak image
 	$(Q)COSMO_ARCH=$(ARCH) QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) QEMU_EXTRA="$(QEMU_EXTRA)" \
 		$(PYTHON) $(ROOT)/tests/boot/run_boot_test.py --harness-retry --timeout $(BOOT_TIMEOUT) \
 		--image $(OUT)-hbreak/cosmoos.img --log $(OUT)-hbreak/boot-test-hbreak.log \
@@ -873,7 +874,7 @@ test-harness-retry:
 # verify that the panic path reports properly and the harness sees FAIL.
 test-crash:
 	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=$(BUILD) \
-		CRASH_TEST=1 OUT=$(OUT)-crash image
+		CRASH_TEST=1 CEE_STACK=0 OUT=$(OUT)-crash image
 	$(Q)COSMO_ARCH=$(ARCH) QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) QEMU_EXTRA="$(QEMU_EXTRA)" \
 		$(PYTHON) $(ROOT)/tests/boot/run_boot_test.py --expect-panic fault --timeout $(CRASH_TIMEOUT) \
 		--image $(OUT)-crash/cosmoos.img --log $(OUT)-crash/boot-test-crash.log \
@@ -884,7 +885,7 @@ test-crash:
 # not a fault from the corrupted return. Both architectures.
 test-stackprot:
 	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=$(BUILD) \
-		CRASH_TEST=4 OUT=$(OUT)-stackprot image
+		CRASH_TEST=4 CEE_STACK=0 OUT=$(OUT)-stackprot image
 	$(Q)COSMO_ARCH=$(ARCH) QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) QEMU_EXTRA="$(QEMU_EXTRA)" \
 		$(PYTHON) $(ROOT)/tests/boot/run_boot_test.py --expect-panic smash --timeout $(CRASH_TIMEOUT) \
 		--image $(OUT)-stackprot/cosmoos.img --log $(OUT)-stackprot/boot-test-stackprot.log \
@@ -895,7 +896,7 @@ test-stackprot:
 # CeeSafe's panic naming that file and the line it marks. Both architectures.
 test-crash-cee:
 	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=$(BUILD) \
-		CRASH_TEST=5 OUT=$(OUT)-crash-cee image
+		CRASH_TEST=5 CEE_STACK=0 OUT=$(OUT)-crash-cee image
 	$(Q)COSMO_ARCH=$(ARCH) QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) QEMU_EXTRA="$(QEMU_EXTRA)" \
 		$(PYTHON) $(ROOT)/tests/boot/run_boot_test.py --expect-panic ceesafe --timeout $(CRASH_TIMEOUT) \
 		--image $(OUT)-crash-cee/cosmoos.img --log $(OUT)-crash-cee/boot-test-crash-cee.log \
@@ -908,7 +909,7 @@ test-crash-cee:
 test-wxn:
 ifeq ($(ARCH),aarch64)
 	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=$(BUILD) \
-		CRASH_TEST=2 OUT=$(OUT)-wxn image
+		CRASH_TEST=2 CEE_STACK=0 OUT=$(OUT)-wxn image
 	$(Q)COSMO_ARCH=$(ARCH) QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) QEMU_EXTRA="$(QEMU_EXTRA)" \
 		$(PYTHON) $(ROOT)/tests/boot/run_boot_test.py --expect-panic wxn --timeout $(CRASH_TIMEOUT) \
 		--image $(OUT)-wxn/cosmoos.img --log $(OUT)-wxn/boot-test-wxn.log \

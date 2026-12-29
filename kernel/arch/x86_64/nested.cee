@@ -93,6 +93,8 @@ unsafe fn tableAlloc() -> u64 {
 
 /// The table at `table` and all below it, at most four deep. A large leaf points at guest memory, not at a table.
 /// Safety: a tree in `format` that no CPU walks any more.
+/// Recursion depth: 4. A table has four levels: the callers start at level 3, each call goes one down, and 0 calls none.
+@recursionDepth(4)
 unsafe fn destroyLevel(format: u64, table: u64, level: u32) {
     if (level > 0) {
         for (i in 0..ENTRIES) {
@@ -107,6 +109,8 @@ unsafe fn destroyLevel(format: u64, table: u64, level: u32) {
 
 /// How many tables there are from `table` down.
 /// Safety: a live tree in `format`.
+/// Recursion depth: 4. A table has four levels: the callers start at level 3, each call goes one down, and 0 calls none.
+@recursionDepth(4)
 unsafe fn countLevel(format: u64, table: u64, level: u32) -> u32 {
     var n: u32 = 1;
     if (level > 0) {
