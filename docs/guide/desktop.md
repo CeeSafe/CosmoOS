@@ -1,6 +1,6 @@
 # The desktop
 
-A desktop with windows, a menu bar and a dock, as a package of the release after v1.1.3: no image has it. It
+A desktop with windows, a menu bar and a dock, as a package from v1.2.0 on: no image has it. It
 draws with the processor, so it needs no graphics driver, only a screen: the one that the firmware left, or
 a virtual machine's.
 

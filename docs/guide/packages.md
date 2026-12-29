@@ -13,7 +13,7 @@ sshd on port 22 in dropbear's place. `ceessh`, an ssh server written in
 CeeSafe, takes the port the same way (`pkg install ceessh`, then `svc
 start ceesshd`); it has had no outside review.
 
-The release after v1.1.3 adds more:
+From v1.2.0 there are more:
 
 - `tmux`: a session that outlives your ssh connection. `tmux new -s work`
   starts one, `^B d` leaves it, `tmux attach -t work` finds it again.
