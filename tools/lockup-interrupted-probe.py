@@ -102,7 +102,7 @@ OLD_FORCE = """    CHECK(t != NULL);
 
     uint64_t t0;
     cpumask_t m = 0;
-    bool ok = sample_until(k, &m, &t0);
+    bool ok = sample_until(k, &m, &t0, &s);
 """
 NEW_FORCE = r"""    CHECK(t != NULL);
     struct thread *lp_th = NULL;   /* LIPROBE --force */
@@ -125,7 +125,7 @@ NEW_FORCE = r"""    CHECK(t != NULL);
 
     uint64_t t0;
     cpumask_t m = 0;
-    bool ok = sample_until(k, &m, &t0);
+    bool ok = sample_until(k, &m, &t0, &s);
     bool lp_was_parked = lp_parked == 1;   /* LIPROBE --force: still inside the handler at the sample */
     lp_release = 1;
     if (lp_th)
