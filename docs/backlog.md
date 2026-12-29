@@ -38,12 +38,12 @@ Open lines (struck lines are not counted):
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
-| Drivers and platforms | 11 | 0 | 2 | 16 | 29 |
+| Drivers and platforms | 11 | 0 | 3 | 16 | 30 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
 | Linux personality | 6 | 0 | 7 | 10 | 23 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
-| Network | 3 | 2 | 5 | 10 | 20 |
+| Network | 3 | 2 | 6 | 10 | 21 |
 | Observability | 1 | 0 | 0 | 6 | 7 |
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **49** | **12** | **36** | **123** | **220** |
+| **all** | **49** | **12** | **38** | **123** | **222** |
 
 ## Block devices
 
@@ -186,7 +186,7 @@ Open lines (struck lines are not counted):
 - **DRV-13** nice-to-have, S. Restart: a memory-space FADT reset register is not written; Ctrl-Alt-Del is not reported (`CAD_ON` changes nothing).
 - **DRV-14** nice-to-have, S. `/dev/rtc0` has no alarms or update interrupts.
 - **DRV-15** nice-to-have, S. QEMU `-accel hvf` stops on an MMIO access without ISV; use ISV-reporting accessors. Seen 2026-11-12 in `gicv3_init`: post-index stores into the distributor (`str w12, [x10], #4`). HVF also has no GICv2 and, on an M1, no EL2.
-- **DRV-16** nice-to-have, L. A desktop, which the owner asked for on 2026-12-28: windows, drawn by the processor, designed with CeeUI (https://github.com/CeeSafe/CeeUI). Done: `/dev/display` is any screen, a driver's too (`screen-any`, docs/audit/2026-12-28-screen-any-report.md); the desktop with a Terminal, Files and Settings, as a package (`desktop` and `desktop-apps`, docs/audit/2026-12-28-desktop-report.md and docs/audit/2026-12-28-desktop-apps-report.md); Linux's programs with windows, copy and paste with them, and starting with the login (`desktop-linux`, docs/audit/2026-12-28-desktop-linux-report.md). Open: an X11 server's stand-in, input methods, a scale for sharp screens, more than one screen, sound for programs of a distribution, and the desktop for an account that is not root. 3D, Wi-Fi and Bluetooth wait until hardware and a use case exist.
+- **DRV-16** nice-to-have, L. A desktop, which the owner asked for on 2026-12-28: windows, drawn by the processor, designed with CeeUI (https://github.com/CeeSafe/CeeUI). Done: `/dev/display` is any screen, a driver's too (`screen-any`, docs/audit/2026-12-28-screen-any-report.md); the desktop with a Terminal, Files and Settings, as a package (`desktop` and `desktop-apps`, docs/audit/2026-12-28-desktop-report.md and docs/audit/2026-12-28-desktop-apps-report.md); Linux's programs with windows, copy and paste with them, and starting with the login (`desktop-linux`, docs/audit/2026-12-28-desktop-linux-report.md). Open: an X11 server's stand-in, input methods, a scale for sharp screens, more than one screen, sound for programs of a distribution, and the desktop for an account that is not root. 3D and Bluetooth wait until hardware and a use case exist; Wi-Fi is DRV-48.
 - **DRV-17** nice-to-have, M. Hot-removal of a device that is not on PCIe (a USB disk under a mounted pool is handled by its own driver's disconnect only); roadmap 1.2 B3 did PCIe (out of its scope).
 - **DRV-18** correctness, M. x86-64 under QEMU `-accel kvm` with the emulated VT-d (`QEMU_IOMMU=1`, the default): the virtio block driver's first interrupt-driven queue never completes and the boot stops there (`docs/audit/2026-11-12-t2-faster-boot-report.md`). Cause not established; real hardware has a VT-d.
 - ~~**DRV-19** correctness, S. The framebuffer console ignores `ESC [ J` and `ESC [ 1J` (`kernel/core/fbrules.cee` clears only for `2J`/`3J`), so BusyBox `clear` (`ESC [ H ESC [ J`) homes the cursor and erases nothing on a virtual machine's window; seen on Parallels 2026-11-15. `cosmo-welcome` clears with `2J` and is unaffected.~~ Done by the `console-keys` unit: the screen is the Linux console's terminal (`docs/kernel/diagnostics/design.md`).
@@ -218,6 +218,7 @@ Open lines (struck lines are not counted):
 - **DRV-45** correctness, M. With `QEMU_NIC=igb` the AHCI controller's commands do not complete: IDENTIFY DEVICE times out after 5 s on each port with a disk (`ahci0: port 0: command 0xec did not complete`), the disks are missing, `ahci-stop-ack` and `ahci-probe-rollback` take 22 and 12 s, and the boot test fails by that alone. The same boot with the usual network cards is right. Seen on main `c6c6c602` and in `docs/audit/2026-12-28-guest-on-lan-report.md`; the cause is not looked into
 - ~~**DRV-46** robustness, S. A firmware table could use up the kernel's stack: a device whose `_ADR` is a field in its own PCI settings made the AML interpreter evaluate it without end, and a chain of bank registers nested it once for each.~~ Found by the build's stack check and fixed 2026-12-29: both have a limit and end in `E_LIMIT` (docs/audit/2026-12-29-stack-check-report.md).
 - ~~**DRV-47** correctness, S. `hub_remove` (`drivers/usb/usb_hub.c`) let the hub's worker free the hub and then woke it by a queue in the hub: a worker that was awake at that moment could have freed it, and the wake wrote into memory that was somebody else's by then. The error path of `hub_probe` too.~~ Found by reading and fixed 2026-12-28 (`usb-hub-free`): a completion says it ([report](audit/2026-12-28-usb-hub-free-report.md)).
+- **DRV-48** usability, L. Wi-Fi, which the owner asked for on 2026-12-29: the MSI GE60's adapter is an Intel 3160 (`8086:08b3`), and nothing drove it. Done: what the kernel needed that is not Wi-Fi's own, a device's firmware file read for its driver, a link that comes and goes, and WPA2's hashes and ciphers (`wifi-groundwork`, docs/audit/2026-12-29-wifi-groundwork-report.md). Open: the Wi-Fi layer (scanning, joining, the WPA2 handshake, CCMP), the Intel driver, and a `wifi` command; scanning first in the layer and the driver, so that the adapter itself is tried early. The adapter runs only with Intel's firmware file, whose licence is Intel's: whether a CosmoOS image carries it is the owner's to decide. `aes.cee` does about 40 Mb/s of CCMP on one core, enough for the first rates; the adapter can do a station's own frames itself.
 
 ## Kernel modules
 
@@ -361,6 +362,7 @@ Open lines (struck lines are not counted):
 - ~~**NET-39** correctness, S. A UDP socket that asked for its errors (`IP_RECVERR`) could be told one twice: once by the error queue, and again by `SO_ERROR` or the next call (seen once on CI, 2026-12-26).~~ Fixed 2026-12-26: the pending error is noted before the record waits ([report](audit/2026-12-24-page-isolation-report.md)).
 - ~~**NET-40** correctness, S. A connected raw socket sent to the broadcast address without the permission, and one of ICMPv6 said that its protocol was 1.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-storage-report.md).
 - ~~**NET-41** robustness, S. `sendBatch` called itself, through `shorten`, each time the interface's MTU had fallen again while a connection cut its data anew, and `tcp_send` itself after each growth of its buffer.~~ Found by `ceesafec stack` and fixed 2026-12-28: both are loops (docs/audit/2026-12-28-unbounded-recursion-report.md).
+- **NET-42** usability, S. No Ethernet driver reports a link that is lost (`netif_set_carrier`): with the cable out the interface stays up, keeps its lease, and is still the route. Each has a worker that reads the link already.
 
 ## Observability
 

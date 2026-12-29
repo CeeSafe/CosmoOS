@@ -1,0 +1,178 @@
+// firmware.cee - A device's firmware: a file under /lib/firmware, read whole into memory for the driver that asks
+// (docs/kernel/device/design.md, "Firmware files"), in CeeSafe. Its C interface is generated from its exports:
+// kernel/include/kernel/firmware.h.
+//
+// Some devices run a program of their maker's that the driver has to hand them each time they are switched on, and
+// that program is a file somebody put on the disk, since its licence is the maker's and the system does not always
+// ship it. A driver is a module and a module has no files (docs/kernel/module/api.md), so this is the one call it has:
+// a name, and the bytes of /lib/firmware/<name> come back, to be given back when the device has them.
+//
+// The root at boot is the one in memory, and the disk's root is there only once init has switched to it. A driver
+// therefore asks when its device is first used, not when it is found: a file on the disk is not there yet at probe.
+//
+// The name is a file's name and no more: letters, digits, '.', '_' and '-', not beginning with a dot, so no name
+// leaves the directory. The walk starts at the system's root, whoever asks, and a file larger than FIRMWARE_MAX is
+// refused before any of it is read.
+
+@header("kernel/errno.h", "kernel/kmalloc.h", "kernel/string.h", "kernel/vfs.h")
+extern "C" {
+    struct vnode {
+        @cname("type") kind: u32;
+        size: u64;
+    }
+    struct file {
+        vn: *mut vnode;
+    }
+    const ENOENT: i32 = 2;
+    const EIO: i32 = 5;
+    const ENOMEM: i32 = 12;
+    const EISDIR: i32 = 21;
+    const EINVAL: i32 = 22;
+    const EFBIG: i32 = 27;
+    const COSMO_O_RDONLY: u32 = 0;
+    @cvalue("VNODE_REG")
+    const VNODE_REG: u32 = 1;
+    @cvalue("KMALLOC_MAX_SIZE")
+    const KMALLOC_MAX_SIZE: usize = 4194304;
+
+    @effects(alloc)
+    fn kmalloc(size: usize, flags: u32) -> *mut void;
+    fn kfree(p: *mut void);
+    fn vfs_root() -> *mut vnode;
+    fn vnode_put(vn: *mut vnode);
+    @effects(sleep, alloc)
+    fn vfs_open(start: *mut vnode, path: *CChar, flags: u32, mode: u32, out: *mut *mut file) -> i32;
+    @effects(sleep, alloc)
+    fn file_pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64;
+    fn file_put(f: *mut file);
+}
+
+/// A firmware file in memory: `size` bytes at `data`, from firmware_load until firmware_release.
+@repr(C)
+struct firmware {
+    data: *mut u8;
+    size: usize;
+}
+
+/// The largest file taken: what one allocation holds.
+const FIRMWARE_MAX: usize = KMALLOC_MAX_SIZE;
+/// The longest name, without the directory.
+const NAME_MAX: usize = 63;
+
+/// Under the system's root, with no leading slash: the walk is given the root to start from.
+const DIRECTORY: StringView = "lib/firmware/";
+
+/// Whether `c` may be in a firmware file's name.
+fn nameByte(c: u8) -> bool =>
+    (c >= 'a' as u8 && c <= 'z' as u8) || (c >= 'A' as u8 && c <= 'Z' as u8) || (c >= '0' as u8 && c <= '9' as u8) ||
+        c == '.' as u8 || c == '_' as u8 || c == '-' as u8;
+
+/// The path of the file called `name` into `path`, with its NUL: false for a name that is not a firmware file's.
+/// Safety: `name` is a NUL-terminated string.
+unsafe fn pathOf(name: *CChar, path: borrow mut [u8; 80]) -> bool {
+    let from = name as *u8;
+    var at: usize = 0;
+    for (i in 0..DIRECTORY.length) {
+        path[at] = DIRECTORY.byteAt(i);
+        at += 1;
+    }
+    var n: usize = 0;
+    loop {
+        let c = from.add(n).read();
+        if (c == 0) {
+            break;
+        }
+        if (n == NAME_MAX || !nameByte(c) || (n == 0 && c == '.' as u8)) {
+            return false;
+        }
+        path[at] = c;
+        at += 1;
+        n += 1;
+    }
+    path[at] = 0;
+    return n != 0;
+}
+
+/// All `size` bytes of `f` into `to`: 0, the file system's error, or -EIO for a file that ends before its size.
+/// Safety: `f` is an open file; `to` has `size` writable bytes.
+@effects(sleep, alloc)
+unsafe fn readWhole(f: *mut file, to: *mut u8, size: usize) -> i32 {
+    var done: usize = 0;
+    while (done < size) {
+        let n = file_pread(f, to.add(done) as *mut void, size - done, done as u64);
+        if (n < 0) {
+            return truncate<i32>(n);
+        }
+        if (n == 0) {
+            return -EIO;
+        }
+        done += truncate<usize>(n);
+    }
+    return 0;
+}
+
+/// The file /lib/firmware/<name>, whole, in memory of the kernel's: 0 with `out` filled, and firmware_release gives it
+/// back. -EINVAL for a name that is not a file's name alone or is longer than 63 bytes; -ENOENT when there is no such
+/// file (and what else opening one can say); -EISDIR for what is not a regular file; -EINVAL for an empty one; -EFBIG
+/// for one over FIRMWARE_MAX (4 MiB); -ENOMEM; -EIO or the file system's error from reading. `out` is empty after any
+/// of them. Sleeps: a kernel thread's call or a probe's, with no lock held, never an interrupt's. A file on the disk is
+/// there only after init has switched to the disk's root, so a driver asks when its device is first used.
+/// Safety: `name` is a NUL-terminated string; `out` is writable.
+@export("firmware_load")
+@effects(sleep, alloc)
+unsafe fn load(name: *CChar, out: *mut firmware) -> i32 {
+    let fw = Ptr.toBorrowMut(out);
+    fw.data = 0 as *mut u8;
+    fw.size = 0;
+    var path = [0u8; 80];
+    if (!pathOf(name, borrow mut path)) {
+        return -EINVAL;
+    }
+    let root = vfs_root();
+    var f = 0 as *mut file;
+    var rc = vfs_open(root, borrow path[0] as *u8 as *CChar, COSMO_O_RDONLY, 0, borrow mut f as *mut *mut file);
+    vnode_put(root);
+    if (rc != 0) {
+        return rc;
+    }
+    let vn = Ptr.toBorrow(Ptr.toBorrow(f as *file).vn as *vnode);
+    let size = vn.size;
+    if (vn.kind != VNODE_REG) {
+        rc = -EISDIR;
+    } else if (size == 0) {
+        rc = -EINVAL;
+    } else if (size > FIRMWARE_MAX as u64) {
+        rc = -EFBIG;
+    }
+    if (rc != 0) {
+        file_put(f);
+        return rc;
+    }
+    let bytes = truncate<usize>(size);
+    let data = kmalloc(bytes, 0) as *mut u8;
+    if (data.isNull()) {
+        file_put(f);
+        return -ENOMEM;
+    }
+    rc = readWhole(f, data, bytes);
+    file_put(f);
+    if (rc != 0) {
+        kfree(data as *mut void);
+        return rc;
+    }
+    fw.data = data;
+    fw.size = bytes;
+    return 0;
+}
+
+/// Gives back what firmware_load returned, and empties `fw`; an empty one is left alone.
+/// Safety: `fw` is one that firmware_load filled, or an empty one, and nothing reads its bytes any more.
+@export("firmware_release")
+unsafe fn release(fw: *mut firmware) {
+    let x = Ptr.toBorrowMut(fw);
+    if (!x.data.isNull()) {
+        kfree(x.data as *mut void);
+    }
+    x.data = 0 as *mut u8;
+    x.size = 0;
+}

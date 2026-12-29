@@ -5798,3 +5798,15 @@ See the [history index](README.md).
     that a firmware table could drive without end, which now end in an error.
   - `make cee-check` (`tests/ceesafe/stack/`), `test_aml` ("aml nesting"), `tools/aml-nesting-probe.py`.
   - Backlog DRV-46 closed. Report: `docs/audit/2026-12-29-stack-check-report.md`.
+- **Wi-Fi's groundwork** (2026-12-29, `wifi-groundwork`):
+  - The owner asked for Wi-Fi on the MSI GE60, whose adapter is an Intel 3160. This is the part that is not Wi-Fi's own.
+  - `firmware_load` reads `/lib/firmware/<name>` whole for a driver, which is a module and has no files
+    (`kernel/device/firmware.cee`; self-test `firmware`).
+  - A driver can say that its interface has no link: `NETIF_NOCARRIER`, `netif_set_carrier`. Such an interface is
+    `NETIF_DORMANT`, not `NETIF_UP`, and its address is asked for when the link comes (`test_netif`, "a link that comes and
+    goes").
+  - SHA-1, HMAC, PBKDF2, AES-128 without tables, CCM and the key wrap, for WPA2 alone (`kernel/security/sha1.cee`, `aes.cee`;
+    `test_wpa_crypto`, self-test `wpa-crypto`).
+  - `crc32c.h` is generated from `crc32c.cee`, which pays for the C lines the above adds to `kernel/`.
+  - Backlog DRV-48 (the Wi-Fi layer, the driver and the command are open), NET-42. Report:
+    `docs/audit/2026-12-29-wifi-groundwork-report.md`.

@@ -213,6 +213,9 @@ KERNEL_GENERIC_SRCS := \
 	kernel/device/device.c \
 	kernel/device/dma.c \
 	kernel/device/devtest.c \
+	kernel/device/firmware.c \
+	kernel/device/firmware_floor.c \
+	kernel/device/firmwaretest.c \
 	kernel/block/blk.c \
 	kernel/block/blk_floor.c \
 	kernel/block/blkserial.c \
@@ -239,6 +242,9 @@ KERNEL_GENERIC_SRCS := \
 	kernel/core/lz4_decode.c \
 	kernel/security/chacha20.c \
 	kernel/security/blake2b.c \
+	kernel/security/sha1.c \
+	kernel/security/aes.c \
+	kernel/security/wpatest.c \
 	kernel/security/programs.c \
 	kernel/core/fwcfg.c \
 	kernel/core/cmdline.c \

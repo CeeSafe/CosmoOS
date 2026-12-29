@@ -1,0 +1,158 @@
+// wpatest.cee - The self-test wpa-crypto: what WPA2 is built from (sha1.cee, aes.cee), in the kernel as it is compiled
+// for the machine it runs on. One vector of each standard; tests/host/test_wpa_crypto.c has them all.
+
+@header("kernel/sha1.h", "kernel/aes.h")
+extern "C" {
+    struct aes128_key {
+        rk: [u32; 88];
+    }
+    fn sha1(out: *mut u8, input: *void, n: usize);
+    fn hmac_sha1(key: *void, keylen: usize, input: *void, n: usize, out: *mut u8);
+    fn pbkdf2_hmac_sha1(
+        password: *void, passwordLen: usize, salt: *void, saltLen: usize, iterations: u32, out: *mut u8,
+        outlen: usize,
+    );
+    fn aes128_set_key(k: *mut aes128_key, key: *u8);
+    fn aes128_encrypt(k: *aes128_key, block: *mut u8);
+    fn aes128_decrypt(k: *aes128_key, block: *mut u8);
+    fn aes128_wipe(k: *mut aes128_key);
+    fn aes_ccm_seal(
+        k: *aes128_key, nonce: *u8, nonceLen: usize, aad: *u8, aadLen: usize, data: *mut u8, n: usize,
+        tag: *mut u8, tagLen: usize,
+    ) -> bool;
+    fn aes_ccm_open(
+        k: *aes128_key, nonce: *u8, nonceLen: usize, aad: *u8, aadLen: usize, data: *mut u8, n: usize,
+        tag: *u8, tagLen: usize,
+    ) -> bool;
+    fn aes_key_wrap(k: *aes128_key, plain: *u8, n: usize, out: *mut u8) -> bool;
+    fn aes_key_unwrap(k: *aes128_key, wrapped: *u8, n: usize, out: *mut u8) -> bool;
+}
+
+/// Safety: `reason` is writable; `why` ends in a zero byte.
+unsafe fn failed(reason: *mut *CChar, why: StringView) -> bool {
+    reason.write(why.ptr as *CChar);
+    return false;
+}
+
+fn same(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    var differs: u8 = 0;
+    for (i in 0..a.length) {
+        differs |= a[i] ^ b[i];
+    }
+    return differs == 0;
+}
+
+/// FIPS 180-4's "abc".
+const SHA1_ABC: [u8; 20] = [
+    0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8,
+    0x9d,
+];
+/// RFC 2202's test case 2.
+const HMAC_JEFE: [u8; 20] = [
+    0xef, 0xfc, 0xdf, 0x6a, 0xe5, 0xeb, 0x2f, 0xa2, 0xd2, 0x74, 0x16, 0xd5, 0xf1, 0x84, 0xdf, 0x9c, 0x25, 0x9a, 0x7c,
+    0x79,
+];
+/// IEEE 802.11-2020 J.4.2: the passphrase "password" on the network "IEEE".
+const PSK_IEEE: [u8; 32] = [
+    0xf4, 0x2c, 0x6f, 0xc5, 0x2d, 0xf0, 0xeb, 0xef, 0x9e, 0xbb, 0x4b, 0x90, 0xb3, 0x8a, 0x5f, 0x90, 0x2e, 0x83, 0xfe,
+    0x1b, 0x13, 0x5a, 0x70, 0xe2, 0x3a, 0xed, 0x76, 0x2e, 0x97, 0x10, 0xa1, 0x2e,
+];
+/// FIPS 197 C.1: the key 00 01 .. 0f, the block 00 11 .. ff.
+const AES_PLAIN: [u8; 16] = [
+    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+];
+const AES_CIPHER: [u8; 16] = [
+    0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a,
+];
+/// RFC 3610's packet vector 1: the key c0 .. cf, the packet 00 .. 1e with eight bytes of header.
+const CCM_NONCE: [u8; 13] = [0x00, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5];
+const CCM_SEALED: [u8; 31] = [
+    0x58, 0x8c, 0x97, 0x9a, 0x61, 0xc6, 0x63, 0xd2, 0xf0, 0x66, 0xd0, 0xc2, 0xc0, 0xf9, 0x89, 0x80, 0x6d, 0x5f, 0x6b,
+    0x61, 0xda, 0xc3, 0x84, 0x17, 0xe8, 0xd1, 0x2c, 0xfd, 0xf9, 0x26, 0xe0,
+];
+/// RFC 3394 4.1: FIPS 197 C.1's block wrapped with its key.
+const WRAPPED: [u8; 24] = [
+    0x1f, 0xa6, 0x8b, 0x0a, 0x81, 0x12, 0xb4, 0x47, 0xae, 0xf3, 0x4b, 0xd8, 0xfb, 0x5a, 0x7b, 0x82, 0x9d, 0x3e, 0x86,
+    0x23, 0x71, 0xd2, 0xcf, 0xe5,
+];
+
+/// Safety: `reason` is writable.
+@export("selftest_wpa_crypto")
+unsafe fn selftestWpaCrypto(reason: *mut *CChar) -> bool {
+    var digest = [0u8; 20];
+    sha1(borrow mut digest[0] as *mut u8, "abc\0".ptr as *void, 3);
+    if (!same(digest[..], SHA1_ABC[..])) {
+        return failed(reason, "SHA-1 of \"abc\" is not FIPS 180-4's\0");
+    }
+    let text = "what do ya want for nothing?\0";
+    hmac_sha1("Jefe\0".ptr as *void, 4, text.ptr as *void, 28, borrow mut digest[0] as *mut u8);
+    if (!same(digest[..], HMAC_JEFE[..])) {
+        return failed(reason, "HMAC-SHA1 is not RFC 2202's test case 2\0");
+    }
+    var psk = [0u8; 32];
+    pbkdf2_hmac_sha1("password\0".ptr as *void, 8, "IEEE\0".ptr as *void, 4, 4096, borrow mut psk[0] as *mut u8, 32);
+    if (!same(psk[..], PSK_IEEE[..])) {
+        return failed(reason, "the key from the passphrase \"password\" on \"IEEE\" is not IEEE 802.11's\0");
+    }
+
+    var keyBytes = [0u8; 16];
+    for (i in 0..16usize) {
+        keyBytes[i] = truncate<u8>(i);
+    }
+    var key: aes128_key;
+    let k = borrow mut key as *mut aes128_key;
+    aes128_set_key(k, borrow keyBytes[0] as *u8);
+    var block = AES_PLAIN;
+    aes128_encrypt(k as *aes128_key, borrow mut block[0] as *mut u8);
+    if (!same(block[..], AES_CIPHER[..])) {
+        return failed(reason, "AES-128 does not encrypt FIPS 197 C.1's block to its cipher text\0");
+    }
+    aes128_decrypt(k as *aes128_key, borrow mut block[0] as *mut u8);
+    if (!same(block[..], AES_PLAIN[..])) {
+        return failed(reason, "AES-128 does not decrypt FIPS 197 C.1's cipher text to its block\0");
+    }
+    var wrapped = [0u8; 24];
+    var unwrapped = [0u8; 16];
+    if (!aes_key_wrap(k as *aes128_key, borrow AES_PLAIN[0] as *u8, 16, borrow mut wrapped[0] as *mut u8) ||
+        !same(wrapped[..], WRAPPED[..])) {
+        return failed(reason, "the key wrap is not RFC 3394 4.1's\0");
+    }
+    if (!aes_key_unwrap(k as *aes128_key, borrow wrapped[0] as *u8, 24, borrow mut unwrapped[0] as *mut u8) ||
+        !same(unwrapped[..], AES_PLAIN[..])) {
+        return failed(reason, "a wrapped key does not unwrap to itself\0");
+    }
+    wrapped[23] ^= 1;
+    if (aes_key_unwrap(k as *aes128_key, borrow wrapped[0] as *u8, 24, borrow mut unwrapped[0] as *mut u8)) {
+        return failed(reason, "a wrapped key with a bit changed was unwrapped\0");
+    }
+
+    for (i in 0..16usize) {
+        keyBytes[i] = truncate<u8>(0xc0 + i);
+    }
+    aes128_set_key(k, borrow keyBytes[0] as *u8);
+    var packet = [0u8; 31];
+    for (i in 0..packet.length) {
+        packet[i] = truncate<u8>(i);
+    }
+    var tag = [0u8; 8];
+    let nonce = borrow CCM_NONCE[0] as *u8;
+    let header = borrow packet[0] as *u8;
+    let body = borrow mut packet[8] as *mut u8;
+    if (!aes_ccm_seal(k as *aes128_key, nonce, 13, header, 8, body, 23, borrow mut tag[0] as *mut u8, 8) ||
+        !same(packet[8..], CCM_SEALED[..23]) || !same(tag[..], CCM_SEALED[23..])) {
+        return failed(reason, "CCM does not seal RFC 3610's packet vector 1 as it is given\0");
+    }
+    if (!aes_ccm_open(k as *aes128_key, nonce, 13, header, 8, body, 23, borrow tag[0] as *u8, 8) || packet[8] != 8 ||
+        packet[30] != 30) {
+        return failed(reason, "CCM does not open what it sealed\0");
+    }
+    tag[0] ^= 0x80;
+    if (aes_ccm_open(k as *aes128_key, nonce, 13, header, 8, body, 23, borrow tag[0] as *u8, 8) || packet[8] != 0) {
+        return failed(reason, "CCM opened a packet whose tag is not its own, or left its text\0");
+    }
+    aes128_wipe(k);
+    return true;
+}

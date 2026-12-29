@@ -156,6 +156,7 @@ extern "C" {
     fn dhcp_client_start(nif: *mut netif) -> i32;
     fn dhcp_client_stop(nif: *mut netif);
     fn dhcp_client_kick(nif: *mut netif);
+    fn dhcp_client_restart(nif: *mut netif) -> bool;
     fn ipv4_routes_drop(index: u32, leaseOnly: bool);
     fn ipv4_frag_flush(index: u32);
     fn ipv4_pmtu_flush();
@@ -247,6 +248,8 @@ const NETIF_ARP_NOTIFY: u32 = 0x800;
 const NETIF_MASQUERADE: u32 = 64;
 const NETIF_AUTOCONF: u32 = 128;
 const NETIF_MANY: u32 = 256;
+const NETIF_NOCARRIER: u32 = 0x2000;
+const NETIF_DORMANT: u32 = 0x4000;
 /// What says of an interface that it is the network's own, or forwards for it: a loopback, a bridge, a guest's tap.
 const NETIF_STAYS: u32 = NETIF_LOOPBACK | NETIF_FORWARD | NETIF_MASQUERADE | NETIF_MANY;
 const NETIF_CAP_TXCSUM: u32 = 1;
@@ -549,7 +552,10 @@ unsafe fn register(nif: *mut netif) -> i32 {
     let obj = borrow mut b.obj as *mut kobject;
     kobject_init(obj, borrow NETIF_TYPE as *kobject_type);
     kobject_track_code(obj, Ptr.toBorrow(ops).release as usize);
-    b.flags.storeWith(b.flags.loadWith(LoadOrdering.Relaxed) & (NETIF_GONE ^ 0xffffffff), StoreOrdering.Relaxed);
+    b.flags.storeWith(
+        linked(b.flags.loadWith(LoadOrdering.Relaxed) & (NETIF_GONE ^ 0xffffffff)),
+        StoreOrdering.Relaxed,
+    );
     b.mtu_max = b.mtu.loadWith(LoadOrdering.Relaxed);
     b.index = NEXT_INDEX;
     NEXT_INDEX += 1;
@@ -598,7 +604,8 @@ unsafe fn register(nif: *mut netif) -> i32 {
     line.text(")");
     info(line);
     let flags = b.flags.loadWith(LoadOrdering.Relaxed);
-    if ((flags & NETIF_AUTOCONF) != 0 && (flags & NETIF_LOOPBACK) == 0 &&
+    // Without a link nothing can answer: its address is asked for when the link comes (netif_set_carrier).
+    if ((flags & (NETIF_AUTOCONF | NETIF_LOOPBACK | NETIF_NOCARRIER)) == NETIF_AUTOCONF &&
         b.ip4.addr.loadWith(LoadOrdering.Relaxed) == 0) {
         autoconfig(nif);
     }
@@ -715,7 +722,7 @@ unsafe fn unregister(nif: *mut netif) {
     let lock = borrow mut b.lock as *mut spinlock_t;
     var s = spin_lock_irqsave(lock);
     let flags = b.flags.loadWith(LoadOrdering.Relaxed);
-    b.flags.storeWith((flags & (NETIF_UP ^ 0xffffffff)) | NETIF_GONE, StoreOrdering.Release);
+    b.flags.storeWith((flags & ((NETIF_UP | NETIF_DORMANT) ^ 0xffffffff)) | NETIF_GONE, StoreOrdering.Release);
     spin_unlock_irqrestore(lock, s);
     // 2. Out of the registry: no new lookups.
     s = spin_lock_irqsave(registryLock());
@@ -860,7 +867,7 @@ unsafe fn rename_(b: borrow mut netif, net: u32, name: *CChar, now: bool) -> i32
 @export("netif_rename")
 unsafe fn rename(nif: *mut netif, name: *CChar) -> i32 {
     let b = Ptr.toBorrowMut(nif);
-    if ((b.flags.loadWith(LoadOrdering.Relaxed) & NETIF_UP) != 0) {
+    if ((b.flags.loadWith(LoadOrdering.Relaxed) & (NETIF_UP | NETIF_DORMANT)) != 0) {
         return -EBUSY;
     }
     let s = spin_lock_irqsave(registryLock());
@@ -1183,20 +1190,76 @@ unsafe fn setFlag(nif: *mut netif, bit: u32, on: bool) {
     spin_unlock_irqrestore(lock, s);
 }
 
-/// netif.h's netif_set_up. Down drops the interface's neighbours, as unregister does: a MAC learned over a link that is
-/// down is not known to be there when it comes back. Up kicks a DHCP client whose first DISCOVER the down link lost.
+/// The flag word with NETIF_UP and NETIF_DORMANT as its other flags have them: an interface that is set up (either of
+/// the two) is up when its driver reports a link, or never said that it has none, and dormant when it has none. So
+/// NETIF_UP alone says that packets go, which is what every reader of it asks.
+fn linked(flags: u32) -> u32 {
+    let rest = flags & ((NETIF_UP | NETIF_DORMANT) ^ 0xffffffff);
+    if ((flags & (NETIF_UP | NETIF_DORMANT)) == 0) {
+        return rest;
+    }
+    return rest | (if ((flags & NETIF_NOCARRIER) != 0) NETIF_DORMANT else NETIF_UP);
+}
+
+/// The flag word with `set` set and `clear` cleared, then UP and DORMANT put right (linked), stored under the
+/// interface's lock and published with a release store. Returns what it was.
+/// Safety: `nif` is a registered interface.
+unsafe fn changeFlags(nif: *mut netif, set: u32, clear: u32) -> u32 {
+    let b = Ptr.toBorrowMut(nif);
+    let lock = borrow mut b.lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let flags = b.flags.loadWith(LoadOrdering.Relaxed);
+    b.flags.storeWith(linked((flags | set) & (clear ^ 0xffffffff)), StoreOrdering.Release);
+    spin_unlock_irqrestore(lock, s);
+    return flags;
+}
+
+/// What an interface that stops being up loses: its neighbours, as unregister drops them (a MAC learned over a link
+/// that is down is not known to be there when it comes back), and the IPv6 addresses its routers gave it.
+/// Safety: `nif` is a registered interface; no lock held.
+unsafe fn wentDown(nif: *mut netif) {
+    arp_flush(nif);
+    nd_flush(nif);
+    addr6_forget(Ptr.toBorrow(nif as *netif).index, false);
+}
+
+/// netif.h's netif_set_up. Down drops the interface's neighbours and its routers' addresses. Up kicks a DHCP client
+/// whose first DISCOVER the down link lost; without a link (NETIF_NOCARRIER) it is NETIF_DORMANT until there is one.
 /// Safety: `nif` is a registered interface.
 @export("netif_set_up")
 unsafe fn setUp(nif: *mut netif, up: bool) {
-    setFlag(nif, NETIF_UP, up);
     if (!up) {
-        arp_flush(nif);
-        nd_flush(nif);
-        addr6_forget(Ptr.toBorrow(nif as *netif).index, false);
-    } else {
+        let _ = changeFlags(nif, 0, NETIF_UP | NETIF_DORMANT);
+        wentDown(nif);
+    } else if ((changeFlags(nif, NETIF_UP, 0) & NETIF_NOCARRIER) == 0) {
         addr6_start(nif);
         dhcp_client_kick(nif);
         notify(nif);
+    }
+    rtnetlink_changed();
+}
+
+/// netif.h's netif_set_carrier. A link lost makes an interface that is up dormant, with what going down loses. A link
+/// found makes a dormant one up, and its address is asked for anew where the interface configures itself: a lease is
+/// of the link it was given on, and this one may be another network's. An address that was set by hand stays.
+/// Safety: `nif` is a registered interface; thread context, no lock held.
+@export("netif_set_carrier")
+unsafe fn setCarrier(nif: *mut netif, on: bool) {
+    if (!on) {
+        if ((changeFlags(nif, NETIF_NOCARRIER, 0) & NETIF_UP) != 0) {
+            wentDown(nif);
+        }
+    } else {
+        let was = changeFlags(nif, 0, NETIF_NOCARRIER);
+        if ((was & NETIF_DORMANT) != 0) {
+            let b = Ptr.toBorrow(nif as *netif);
+            if ((was & (NETIF_AUTOCONF | NETIF_LOOPBACK)) == NETIF_AUTOCONF && !dhcp_client_restart(nif) &&
+                b.ip4.addr.loadWith(LoadOrdering.Relaxed) == 0) {
+                autoconfig(nif);
+            }
+            addr6_start(nif);
+            notify(nif);
+        }
     }
     rtnetlink_changed();
 }
@@ -1959,7 +2022,9 @@ unsafe fn dump() {
         var buffer: [u8; 192] = [0; 192];
         var line = TextWriter.create(mut buffer[..]);
         line.bytes(cText(n.name[..]));
-        line.text(if ((n.flags.loadWith(LoadOrdering.Relaxed) & NETIF_UP) != 0) ": up mtu " else ": down mtu ");
+        let state = n.flags.loadWith(LoadOrdering.Relaxed);
+        line.text(if ((state & NETIF_UP) != 0) ": up mtu " else if ((state & NETIF_DORMANT) != 0) ": no link mtu "
+            else ": down mtu ");
         line.decimal(n.mtu.loadWith(LoadOrdering.Relaxed) as u64);
         line.text("  ");
         dotted(mut line, n.ip4.addr.loadWith(LoadOrdering.Relaxed));

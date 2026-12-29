@@ -1,7 +1,8 @@
-// Table-driven CRC-32C (Castagnoli, polynomial 0x1EDC6F41, reflected as 0x82F63B78; kernel/include/kernel/crc32c.h):
-// cosmofs's integrity checksum. In CeeSafe since 2026-10-31 (roadmap 2.0 SA1's offset for the lockup self-test's reaper
-// wait). The table is a constant, the C's table built at first use: so no first call builds it unsynchronised.
-// crc32c("123456789") == 0xE3069283 (the self-test crc32c).
+// Table-driven CRC-32C (Castagnoli, polynomial 0x1EDC6F41, reflected as 0x82F63B78): the integrity checksum for on-disk
+// metadata, cosmofs's. Detection only; it is not authenticity (constitution section 31). Any context. In CeeSafe since
+// 2026-10-31 (roadmap 2.0 SA1's offset for the lockup self-test's reaper wait), and since 2026-12-29 its C interface is
+// generated from its exports too: kernel/include/kernel/crc32c.h. The table is a constant, the C's table built at
+// first use: so no first call builds it unsynchronised. crc32c("123456789") == 0xE3069283 (the self-test crc32c).
 
 /// table[i]: i's eight shifts through the reflected polynomial.
 const TABLE: [u32; 256] = [
@@ -49,7 +50,8 @@ fn steps(v: u64, n: u32) -> u64 {
     return c;
 }
 
-/// Continues a CRC over `len` more bytes; crc32c_update(0, ...) starts one. The bytes are read eight at a time: one
+/// Continues a CRC over `len` more bytes: `crc` is the result so far (the raw, un-finalised form is handled inside),
+/// and crc32c_update(0, ...) starts one. The bytes are read eight at a time: one
 /// at a time, each byte's read and the table's evict each other where the two pages share a slot of a direct-mapped
 /// TLB, as QEMU's is (TEST-29), and the checksum took half as long again.
 /// Safety: `data` points to `len` readable bytes (any, when `len` is 0).
@@ -73,6 +75,7 @@ unsafe fn update(crc: u32, data: *void, len: usize) -> u32 {
     return truncate<u32>(c) ^ 0xFFFFFFFF;
 }
 
+/// The standard CRC-32C of `len` bytes: init 0xFFFFFFFF, reflected, final xor.
 /// Safety: as update.
 @export("crc32c")
 unsafe fn crc32c(data: *void, len: usize) -> u32 => update(0, data, len);

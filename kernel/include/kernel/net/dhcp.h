@@ -130,6 +130,9 @@ void dhcp_client_stop(struct netif *nif);
  * is sent now (one sent while the link was down was lost). A no-op without
  * a client or in any other state. Thread context. */
 void dhcp_client_kick(struct netif *nif);
+/* netif_set_carrier(true): its lease was another link's, so the client lets go of it and discovers anew. Sleeps. False,
+ * and nothing done, without a client. */
+bool dhcp_client_restart(struct netif *nif);
 /* ipv4_input, for a UDP datagram arriving on a non-loopback interface,
  * before the address checks: true when it is a server-to-client DHCP
  * datagram for an interface with a client (the packet taken), false

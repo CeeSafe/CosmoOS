@@ -73,6 +73,7 @@ extern "C" {
     const NETIF_INFO_SIZE: usize = 144;
     const NETIF_MAX: u32 = 32;
     const NETIF_UP: u32 = 1;
+    const NETIF_DORMANT: u32 = 0x4000;
     const NETIF_LOOPBACK: u32 = 2;
     const NETIF_NOARP: u32 = 4;
 
@@ -963,7 +964,7 @@ unsafe fn interfaceText(n: borrow Node, w: borrow mut TextWriter) -> bool {
     } else if (f == N_FLAGS) {
         w.text("0x");
         w.hex(
-            ((if (up) 1u32 else 0) | (if (loopback) 8u32 else 0x1002) |
+            ((if (up || (i.flags & NETIF_DORMANT) != 0) 1u32 else 0) | (if (loopback) 8u32 else 0x1002) |
                 (if ((i.flags & NETIF_NOARP) != 0) 0x80u32 else 0)) as u64,
             0,
         );

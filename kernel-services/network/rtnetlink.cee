@@ -100,6 +100,7 @@ extern "C" {
     struct net_work;
     const PRIV_NET: u32 = 4;
     const NETIF_UP: u32 = 1;
+    const NETIF_DORMANT: u32 = 0x4000;
     const NETIF_LOOPBACK: u32 = 2;
     const NETIF_NOARP: u32 = 4;
     const NETIF_MAX: u32 = 32;
@@ -429,7 +430,9 @@ fn isZero(a: borrow [u8; 16]) -> bool {
 }
 
 fn linkFlags(flags: u32) -> u32 {
-    var v: u32 = if ((flags & NETIF_UP) != 0) IFF_UP | IFF_RUNNING | IFF_LOWER_UP else 0;
+    // Set up without a link (netif_set_carrier): UP alone, as Linux shows NO-CARRIER.
+    var v: u32 = if ((flags & NETIF_UP) != 0) IFF_UP | IFF_RUNNING | IFF_LOWER_UP
+        else if ((flags & NETIF_DORMANT) != 0) IFF_UP else 0;
     v |= if ((flags & NETIF_LOOPBACK) != 0) IFF_LOOPBACK else IFF_BROADCAST | IFF_MULTICAST;
     return if ((flags & NETIF_NOARP) != 0) v | IFF_NOARP else v;
 }
@@ -748,7 +751,7 @@ unsafe fn writeLink(w: borrow mut Writer, kind: u16, flags: u16, i: borrow Item)
     put32(f, 8, i.state);
     attributeName(mut w, IFLA_IFNAME, borrow i.name);
     attribute32(mut w, IFLA_TXQLEN, 1000);
-    attribute8(mut w, IFLA_OPERSTATE, if (loopback) 0 else if ((i.state & IFF_UP) != 0) 6 else 2);
+    attribute8(mut w, IFLA_OPERSTATE, if (loopback) 0 else if ((i.state & IFF_RUNNING) != 0) 6 else 2);
     attribute(mut w, IFLA_LINKMODE, 1);
     attribute32(mut w, IFLA_MTU, i.mtu);
     attribute32(mut w, IFLA_GROUP, 0);

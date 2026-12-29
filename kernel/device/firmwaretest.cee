@@ -1,0 +1,192 @@
+// firmwaretest.cee - The self-test firmware: a file put under /lib/firmware comes back whole from firmware_load
+// (firmware.cee), and every name and file it must refuse is refused with its own error.
+
+@header("kernel/errno.h", "kernel/firmware.h", "kernel/vfs.h", "uapi/cosmo/syscall.h")
+extern "C" {
+    struct vnode;
+    struct file;
+    struct firmware {
+        data: *mut u8;
+        size: usize;
+    }
+    const ENOENT: i32 = 2;
+    const EEXIST: i32 = 17;
+    const EISDIR: i32 = 21;
+    const EINVAL: i32 = 22;
+    const EFBIG: i32 = 27;
+    @cvalue("COSMO_O_WRONLY | COSMO_O_CREAT | COSMO_O_TRUNC")
+    const WRITE_NEW: u32 = 0x241;
+
+    @effects(sleep, alloc)
+    fn firmware_load(name: *CChar, out: *mut firmware) -> i32;
+    fn firmware_release(fw: *mut firmware);
+    @effects(sleep, alloc)
+    fn vfs_mkdir(start: *mut vnode, path: *CChar, mode: u32) -> i32;
+    @effects(sleep, alloc)
+    fn vfs_rmdir(start: *mut vnode, path: *CChar) -> i32;
+    @effects(sleep, alloc)
+    fn vfs_unlink(start: *mut vnode, path: *CChar) -> i32;
+    @effects(sleep, alloc)
+    fn vfs_open(start: *mut vnode, path: *CChar, flags: u32, mode: u32, out: *mut *mut file) -> i32;
+    @effects(sleep, alloc)
+    fn vfs_truncate(start: *mut vnode, path: *CChar, size: u64) -> i32;
+    @effects(sleep, alloc)
+    fn file_write(f: *mut file, buf: *void, len: usize) -> i64;
+    fn file_put(f: *mut file);
+}
+
+/// The file's length: more than a page cache page or two, and not a whole number of them.
+const LENGTH: usize = 70001;
+/// One byte more than firmware_load takes (FIRMWARE_MAX, 4 MiB).
+const TOO_LONG: u64 = 4194305;
+
+/// Safety: `reason` is writable; `why` ends in a zero byte.
+unsafe fn failed(reason: *mut *CChar, why: StringView) -> bool {
+    reason.write(why.ptr as *CChar);
+    return false;
+}
+
+fn c(s: StringView) -> *CChar => s.ptr as *CChar;
+
+/// Byte `i` of the test's file.
+fn pattern(i: usize) -> u8 => truncate<u8>((i * 131 + i / 251) % 256);
+
+/// Makes `path` a file of `length` bytes of the pattern: 0, or the first error.
+/// Safety: `path` ends in a zero byte; thread context.
+@effects(sleep, alloc)
+unsafe fn writeFile(path: *CChar, length: usize) -> i32 {
+    var f = 0 as *mut file;
+    let rc = vfs_open(0 as *mut vnode, path, WRITE_NEW, 0x180, borrow mut f as *mut *mut file);
+    if (rc != 0) {
+        return rc;
+    }
+    var chunk = [0u8; 512];
+    var done: usize = 0;
+    while (done < length) {
+        let n = if (length - done < chunk.length) length - done else chunk.length;
+        for (i in 0..n) {
+            chunk[i] = pattern(done + i);
+        }
+        let wrote = file_write(f, borrow chunk[0] as *u8 as *void, n);
+        if (wrote < 0 || truncate<usize>(wrote) != n) {
+            file_put(f);
+            return if (wrote < 0) truncate<i32>(wrote) else -EINVAL;
+        }
+        done += n;
+    }
+    file_put(f);
+    return 0;
+}
+
+/// What firmware_load says of `name`, which it must not load: the error, with `out` checked to be empty.
+/// Safety: `name` ends in a zero byte; thread context.
+@effects(sleep, alloc)
+unsafe fn refusal(name: *CChar) -> i32 {
+    var fw: firmware;
+    let slot = borrow mut fw as *mut firmware;
+    Ptr.toBorrowMut(slot).data = 1 as *mut u8;
+    Ptr.toBorrowMut(slot).size = 1;
+    let rc = firmware_load(name, slot);
+    if (rc == 0) {
+        firmware_release(slot);
+        return 0;
+    }
+    let left = Ptr.toBorrow(slot as *firmware);
+    return if (left.data.isNull() && left.size == 0) rc else 1;
+}
+
+/// The checks, with the directory there: null, or what did not hold.
+/// Safety: thread context.
+@effects(sleep, alloc)
+unsafe fn checks() -> StringView {
+    let none = 0 as *mut vnode;
+    if (writeFile(c("/lib/firmware/selftest.bin\0"), LENGTH) != 0) {
+        return "the test's file could not be written\0";
+    }
+    var storage: firmware;
+    let slot = borrow mut storage as *mut firmware;
+    let fw = Ptr.toBorrow(slot as *firmware);
+    if (firmware_load(c("selftest.bin\0"), slot) != 0) {
+        return "a file under /lib/firmware was not loaded\0";
+    }
+    var whole = fw.size == LENGTH && !fw.data.isNull();
+    if (whole) {
+        let bytes = Slice.fromRaw(fw.data as *u8, LENGTH);
+        for (i in 0..LENGTH) {
+            if (bytes[i] != pattern(i)) {
+                whole = false;
+                break;
+            }
+        }
+    }
+    firmware_release(slot);
+    if (!whole) {
+        return "the loaded bytes are not the file's\0";
+    }
+    if (!fw.data.isNull() || fw.size != 0) {
+        return "firmware_release left its bytes named\0";
+    }
+    firmware_release(slot); // an empty one: nothing
+
+    if (refusal(c("selftest-none.bin\0")) != -ENOENT) {
+        return "a file that is not there was not -ENOENT\0";
+    }
+    if (refusal(c("\0")) != -EINVAL || refusal(c(".selftest.bin\0")) != -EINVAL ||
+        refusal(c("../firmware/selftest.bin\0")) != -EINVAL || refusal(c("sub/selftest.bin\0")) != -EINVAL ||
+        refusal(c("/lib/firmware/selftest.bin\0")) != -EINVAL || refusal(c("selftest bin\0")) != -EINVAL ||
+        refusal(c("0123456789012345678901234567890123456789012345678901234567890123\0")) != -EINVAL) {
+        return "a name that is not a file's name alone was not -EINVAL\0";
+    }
+    if (vfs_mkdir(none, c("/lib/firmware/selftest.d\0"), 0x1ed) != 0) {
+        return "the test's directory could not be made\0";
+    }
+    let directory = refusal(c("selftest.d\0"));
+    if (vfs_rmdir(none, c("/lib/firmware/selftest.d\0")) != 0 || directory != -EISDIR) {
+        return "a directory was not -EISDIR\0";
+    }
+    if (writeFile(c("/lib/firmware/selftest.bin\0"), 0) != 0 || refusal(c("selftest.bin\0")) != -EINVAL) {
+        return "an empty file was not -EINVAL\0";
+    }
+    if (vfs_truncate(
+        none,
+        c("/lib/firmware/selftest.bin\0"),
+        TOO_LONG,
+    ) != 0 || refusal(c("selftest.bin\0")) != -EFBIG) {
+        return "a file over 4 MiB was not -EFBIG\0";
+    }
+    if (vfs_truncate(none, c("/lib/firmware/selftest.bin\0"), TOO_LONG - 1) != 0 ||
+        firmware_load(c("selftest.bin\0"), slot) != 0) {
+        return "a file of 4 MiB was not loaded\0";
+    }
+    let largest = fw.size as u64 == TOO_LONG - 1;
+    firmware_release(slot);
+    if (!largest) {
+        return "a file of 4 MiB was not loaded whole\0";
+    }
+    return "";
+}
+
+/// Safety: `reason` is writable; the self-tests' thread.
+@export("selftest_firmware")
+@effects(sleep, alloc)
+unsafe fn selftestFirmware(reason: *mut *CChar) -> bool {
+    let none = 0 as *mut vnode;
+    // The directories may be the system's own already: only what this test made is taken away again.
+    let madeLib = vfs_mkdir(none, c("/lib\0"), 0x1ed);
+    let madeFirmware = vfs_mkdir(none, c("/lib/firmware\0"), 0x1ed);
+    if ((madeLib != 0 && madeLib != -EEXIST) || (madeFirmware != 0 && madeFirmware != -EEXIST)) {
+        return failed(reason, "/lib/firmware could not be made\0");
+    }
+    let why = checks();
+    let _ = vfs_unlink(none, c("/lib/firmware/selftest.bin\0"));
+    if (madeFirmware == 0 && vfs_rmdir(none, c("/lib/firmware\0")) != 0) {
+        return failed(reason, "/lib/firmware, which the test made, could not be removed\0");
+    }
+    if (madeLib == 0 && vfs_rmdir(none, c("/lib\0")) != 0) {
+        return failed(reason, "/lib, which the test made, could not be removed\0");
+    }
+    if (why.length != 0) {
+        return failed(reason, why);
+    }
+    return true;
+}

@@ -1228,6 +1228,21 @@ unsafe fn stop(nif: *mut netif) {
     kobject_put(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject); // netif_put
 }
 
+/// dhcp.h's dhcp_client_restart: netif_set_carrier(true)'s. The link that came may be another network's, where the
+/// lease means nothing: the client stops, the interface gives the address up, and a new client discovers. False without
+/// a client, with nothing done.
+/// Safety: `nif` is a registered interface; thread context, no lock held.
+@export("dhcp_client_restart")
+unsafe fn clientRestart(nif: *mut netif) -> bool {
+    if (clientOf(nif as *netif).isNull()) {
+        return false;
+    }
+    stop(nif);
+    netif_set_ipv4(nif, 0, 0, 0);
+    let _ = start(nif);
+    return true;
+}
+
 /// dhcp.h's dhcp_client_kick: netif_set_up(true)'s. A DISCOVER or REQUEST waiting for its retransmission goes now.
 /// Queued under the lock lockClient found the client live under: stop sets `stopping` under it before its barrier, so
 /// no kick queues the work after the barrier (or into a reused slot).

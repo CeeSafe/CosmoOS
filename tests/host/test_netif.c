@@ -71,9 +71,11 @@ static void mix(const void *bytes, size_t n)
 
 static void mix32(uint32_t v) { mix(&v, sizeof(v)); }
 
-/* A call to a stub: which, and a value. */
+/* A call to a stub: which, and a value. g_seen counts them by which, for the tests that are not a digest. */
+static unsigned g_seen[32];
 static void note(uint32_t which, uint64_t value)
 {
+    g_seen[which]++;
     mix32(0x5700u + which);
     mix(&value, sizeof(value));
 }
@@ -184,6 +186,8 @@ static uint32_t slot_of(const struct netif *nif)
 int dhcp_client_start(struct netif *nif) { note(8, slot_of(nif)); return 0; }
 void dhcp_client_stop(struct netif *nif) { note(9, slot_of(nif)); }
 void dhcp_client_kick(struct netif *nif) { note(10, slot_of(nif)); }
+static bool g_dhcp_client;   /* whether the interface has a DHCP client, for dhcp_client_restart to say */
+bool dhcp_client_restart(struct netif *nif) { note(24, slot_of(nif)); return g_dhcp_client; }
 void arp_flush(struct netif *nif) { note(11, slot_of(nif)); }
 void ipv4_routes_drop(uint32_t index, bool lease_only) { (void)index, (void)lease_only; }
 void ipv4_frag_flush(uint32_t index) { (void)index; }
@@ -532,6 +536,136 @@ static void test_digest(void)
     EXPECT(g_live == 0);
 }
 
+/* A link that comes and goes (netif_set_carrier), after the digest has left the registry empty. */
+static struct netif *carrier_nif(const char *name, unsigned flags)
+{
+    struct netif *nif = &g_nifs[0];
+    memset(nif, 0, sizeof(*nif));
+    memcpy(nif->name, name, strlen(name) + 1);
+    nif->mtu = 1500;
+    nif->flags = flags;
+    nif->ops = &g_ops;
+    nif->mac[5] = 7;
+    return nif;
+}
+
+static int carrier_send(struct netif *nif)
+{
+    struct mbuf *m = m_getcl();
+    static const uint8_t frame60[60] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    m_append(m, frame60, sizeof(frame60));
+    return netif_transmit(nif, m);
+}
+
+static void test_carrier(void)
+{
+    const unsigned state = NETIF_UP | NETIF_DORMANT | NETIF_NOCARRIER;
+    g_fwcfg = NULL;
+    g_tx_rc = 0;
+    g_dhcp_client = false;
+
+    /* A Wi-Fi interface is registered before it has joined a network: no address is asked for, and none is waited for. */
+    struct netif *nif = carrier_nif("wlan0", NETIF_AUTOCONF | NETIF_NOCARRIER);
+    memset(g_seen, 0, sizeof(g_seen));
+    EXPECT(netif_register(nif) == 0);
+    EXPECT((nif->flags & state) == NETIF_NOCARRIER);
+    EXPECT(g_seen[8] == 0);
+
+    /* Set up, it is dormant: not up, nothing is sent on it, no route is through it, and DHCP is not kicked. */
+    netif_set_up(nif, true);
+    EXPECT((nif->flags & state) == (NETIF_DORMANT | NETIF_NOCARRIER));
+    EXPECT(g_seen[10] == 0 && g_seen[8] == 0);
+    EXPECT(carrier_send(nif) == -ENETUNREACH);
+    EXPECT(g_seen[20] == 0);
+    EXPECT(netif_default(0) == NULL);
+    struct netif_info info;
+    EXPECT(netif_info_by_name("wlan0", &info) && (info.flags & state) == (NETIF_DORMANT | NETIF_NOCARRIER));
+
+    /* The link comes: it is up, and only now is an address asked for. */
+    netif_set_carrier(nif, true);
+    EXPECT((nif->flags & state) == NETIF_UP);
+    EXPECT(g_seen[24] == 1 && g_seen[8] == 1);
+    EXPECT(carrier_send(nif) == 0);
+    EXPECT(g_seen[20] == 1);
+    struct netif *way = netif_default(0);
+    EXPECT(way == nif);
+    if (way != NULL)
+        kobject_put(&way->obj);
+    /* Told again, nothing happens again. */
+    netif_set_carrier(nif, true);
+    EXPECT((nif->flags & state) == NETIF_UP);
+    EXPECT(g_seen[24] == 1 && g_seen[8] == 1);
+
+    /* The link goes: dormant again, with its neighbours forgotten, and an address it had is kept. */
+    netif_set_ipv4(nif, 0x0f02000a, 0x00ffffff, 0x0202000a);
+    unsigned flushed = g_seen[11];
+    netif_set_carrier(nif, false);
+    EXPECT((nif->flags & state) == (NETIF_DORMANT | NETIF_NOCARRIER));
+    EXPECT(g_seen[11] == flushed + 1 && g_seen[12] >= 1);
+    EXPECT(nif->ip4.addr == 0x0f02000a);
+    EXPECT(carrier_send(nif) == -ENETUNREACH);
+    EXPECT(netif_connected(0, 0x2002000a) == NULL);
+    netif_set_carrier(nif, false);
+    EXPECT(g_seen[11] == flushed + 1);
+
+    /* It comes back with a DHCP client running: the client starts over, and no second one is made. */
+    g_dhcp_client = true;
+    netif_set_carrier(nif, true);
+    EXPECT((nif->flags & state) == NETIF_UP);
+    EXPECT(g_seen[24] == 2 && g_seen[8] == 1);
+    /* And with an address that was set by hand and no client: it stays, and DHCP is not started. */
+    g_dhcp_client = false;
+    netif_set_carrier(nif, false);
+    netif_set_carrier(nif, true);
+    EXPECT(g_seen[24] == 3 && g_seen[8] == 1 && nif->ip4.addr == 0x0f02000a);
+
+    /* Set down while there is no link, it is down, and a link does not bring it up. */
+    netif_set_carrier(nif, false);
+    netif_set_up(nif, false);
+    EXPECT((nif->flags & state) == NETIF_NOCARRIER);
+    netif_set_carrier(nif, true);
+    EXPECT((nif->flags & state) == 0);
+    EXPECT(g_seen[24] == 3);
+    /* Set up with a link it is up at once, as an interface that never spoke of its link is. */
+    netif_set_up(nif, true);
+    EXPECT((nif->flags & state) == NETIF_UP);
+    /* Down, the link lost, then up: dormant. */
+    netif_set_up(nif, false);
+    netif_set_carrier(nif, false);
+    netif_set_up(nif, true);
+    EXPECT((nif->flags & state) == (NETIF_DORMANT | NETIF_NOCARRIER));
+    /* Unregistered while dormant, a late word of its link changes nothing: it is gone. */
+    netif_unregister(nif);
+    netif_set_carrier(nif, true);
+    EXPECT((nif->flags & (state | NETIF_GONE)) == NETIF_GONE);
+
+    /* One registered as up without a link is dormant; a boot's own address is given when the link comes, not DHCP's. */
+    nif = carrier_nif("wlan0", NETIF_AUTOCONF | NETIF_NOCARRIER | NETIF_UP);
+    memset(g_seen, 0, sizeof(g_seen));
+    g_fwcfg = "10.0.2.15/24,10.0.2.2";
+    EXPECT(netif_register(nif) == 0);
+    EXPECT((nif->flags & state) == (NETIF_DORMANT | NETIF_NOCARRIER));
+    EXPECT(nif->ip4.addr == 0);
+    netif_set_carrier(nif, true);
+    EXPECT((nif->flags & state) == NETIF_UP);
+    EXPECT(nif->ip4.addr == 0x0f02000a && g_seen[8] == 0);
+    netif_unregister(nif);
+    g_fwcfg = NULL;
+
+    /* An Ethernet interface, which says nothing of its link, is as it was: an address asked for at once, up when set. */
+    nif = carrier_nif("eth0", NETIF_AUTOCONF);
+    memset(g_seen, 0, sizeof(g_seen));
+    EXPECT(netif_register(nif) == 0);
+    EXPECT(g_seen[8] == 1);
+    netif_set_up(nif, true);
+    EXPECT((nif->flags & state) == NETIF_UP && g_seen[10] == 1);
+    netif_unregister(nif);
+
+    struct mbuf_stats s;
+    mbuf_get_stats(&s);
+    EXPECT(s.mbufs_alive == 0 && s.clusters_alive == 0);
+}
+
 /* NETIF_BENCH=1: best of 15 runs of each path. */
 static double ns_since(const struct timespec *t0)
 {
@@ -620,6 +754,7 @@ static void netif_bench(void)
 
 static const struct host_test tests[] = {
     { "netif digest", test_digest },
+    { "a link that comes and goes", test_carrier },
 };
 
 int main(void)

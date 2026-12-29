@@ -238,7 +238,17 @@ after the transmit.
 **`void netif_set_ipv4(nif, addr, mask, gateway)`** Sets the addresses
 (network order) and logs them. **`void netif_set_up(nif, bool up)`**
 Sets or clears `NETIF_UP`; output through a down interface fails with
-`-ENETUNREACH`. Any context.
+`-ENETUNREACH`. An interface whose driver reports no link
+(`NETIF_NOCARRIER`) becomes `NETIF_DORMANT` instead, and up when the link
+comes. Thread context.
+**`void netif_set_carrier(nif, bool on)`** The driver's word on its link,
+for one whose link comes and goes (design.md, "A link that comes and
+goes"). Off: an up interface becomes dormant and loses its neighbours and
+its routers' IPv6 addresses. On: a dormant one becomes up, and where it
+configures itself its IPv4 address is asked for anew
+(`dhcp_client_restart`, or the configuration `netif_register` put off).
+Thread context; sleeps. Not exported to modules: a Wi-Fi driver's link is
+reported by the kernel's Wi-Fi layer.
 
 **`bool netif_owns_ipv4(uint32_t addr)`, `bool netif_owns_ipv6(const struct in6_addr *a)`**
 True when the address belongs to a registered interface (loopback
@@ -991,6 +1001,11 @@ configured by their creator.
 **`void dhcp_client_stop(struct netif *nif)`** (`netif_unregister`, step
 2a): no timer or work item of the client runs after it returns, and its
 interface reference is put. Sleeps. No-op without a client.
+**`bool dhcp_client_restart(struct netif *nif)`** (`netif_set_carrier(true)`):
+the interface's client is stopped, the interface gives its address up,
+and a new client discovers, since the link that came may be another
+network's. False, with nothing done, without a client. Sleeps.
+
 **`void dhcp_client_kick(struct netif *nif)`** (`netif_set_up(true)`):
 a DISCOVER or REQUEST awaiting its retransmission goes now.
 **`bool dhcp_client_input(struct netif *nif, struct mbuf *m, unsigned ihl)`**

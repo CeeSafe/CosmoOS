@@ -27,6 +27,8 @@
 #define NETIF_RP_LOOSE (1u << 10)  /* one whose source nothing here could answer at all is (rp_filter 2) */
 #define NETIF_ARP_NOTIFY (1u << 11) /* its address is told to the link when it gets one or comes up (arp_notify) */
 #define NETIF_GUEST (1u << 12)     /* /dev/net/port's: a bridge's port or nothing, never an interface of the machine's own */
+#define NETIF_NOCARRIER (1u << 13) /* its driver's word: no link (a Wi-Fi interface that has joined no network) */
+#define NETIF_DORMANT (1u << 14)   /* set up, and not NETIF_UP only for want of a link: up when the link comes */
 
 /* nif->caps, set by the driver before netif_register (unit 11). */
 #define NETIF_CAP_TXCSUM (1u << 0)   /* finishes NET_CSUM_* transport checksums (virtio NEEDS_CSUM) */
@@ -139,6 +141,9 @@ static inline void netif_get(struct netif *nif) { kobject_get(&nif->obj); }
 static inline void netif_put(struct netif *nif) { kobject_put(&nif->obj); }
 void netif_set_ipv4(struct netif *nif, uint32_t addr, uint32_t mask, uint32_t gateway);
 void netif_set_up(struct netif *nif, bool up);
+/* The driver's word on its link, for one whose link comes and goes (design.md, "A link that comes and goes"); one that
+ * never calls this has a link. Without one an interface that was set up is NETIF_DORMANT, not NETIF_UP. Sleeps. */
+void netif_set_carrier(struct netif *nif, bool on);
 void netif_set_forward(struct netif *nif, bool on);   /* NETIF_FORWARD: forward not-for-us datagrams that arrive here */
 void netif_set_masquerade(struct netif *nif, bool on);   /* NETIF_MASQUERADE: source-NAT flows forwarded from here */
 bool netif_owns_ipv4(uint32_t net, uint32_t addr);   /* one of that network's addresses (any interface) */

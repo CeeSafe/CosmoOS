@@ -87,6 +87,7 @@ extern "C" {
     const LX_ARPHRD_LOOPBACK: u16 = 772;
     const LX_AF_INET: u16 = 2;
     const NETIF_UP: u32 = 1;
+    const NETIF_DORMANT: u32 = 0x4000;
     const NETIF_LOOPBACK: u32 = 2;
     const NETIF_NOARP: u32 = 4;
     const NETIF_MAX: u32 = 32;
@@ -152,12 +153,14 @@ fn put32(b: SliceMut<u8>, at: usize, v: u32) {
     }
 }
 
-/// The flags Linux would report for this interface. RUNNING (the carrier) follows UP: no driver here reports a link
-/// state of its own.
+/// The flags Linux would report for this interface. UP is that it was set up, RUNNING that it also has a link, which
+/// only an interface whose driver says otherwise is ever without (netif_set_carrier: NETIF_DORMANT).
 fn lxFlags(f: borrow netif_info) -> u16 {
     var v: u32 = 0;
     if ((f.flags & NETIF_UP) != 0) {
         v |= LX_IFF_UP | LX_IFF_RUNNING;
+    } else if ((f.flags & NETIF_DORMANT) != 0) {
+        v |= LX_IFF_UP;
     }
     if ((f.flags & NETIF_LOOPBACK) != 0) {
         v |= LX_IFF_LOOPBACK;
@@ -295,7 +298,7 @@ unsafe fn setOne(req: u32, r: borrow Ifreq, f: borrow netif_info) -> i64 {
             rc = -EINVAL as i64;
         } else {
             let up = (want as u32 & LX_IFF_UP) != 0;
-            if (up != ((f.flags & NETIF_UP) != 0)) {
+            if (up != ((f.flags & (NETIF_UP | NETIF_DORMANT)) != 0)) {
                 netif_set_up(nif, up);
             }
         }

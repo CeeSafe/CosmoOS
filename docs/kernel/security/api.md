@@ -40,6 +40,50 @@ QEMU TCG is a few milliseconds per call plus the hash of the message.
 Verified against RFC 8032 section 7.1 vectors on the host
 (`tests/host/test_crypto.c`).
 
+## `kernel/sha1.h`, `kernel/aes.h` (generated from `kernel/security/sha1.cee`, `aes.cee`)
+
+What WPA2 is built from (design.md, "What WPA2 is built from"), and for
+nothing else: a new use takes BLAKE2b, SHA-512 or ChaCha20-Poly1305.
+Checked against the standards' vectors on the host
+(`tests/host/test_wpa_crypto.c`) and one of each in every debug boot (the
+self-test `wpa-crypto`).
+
+### `void sha1_init(struct sha1_state *)`, `sha1_update(s, data, n)`, `sha1_final(s, uint8_t out[20])`, `void sha1(uint8_t out[20], data, n)`
+
+FIPS 180-4's SHA-1. `sha1_final` wipes the state.
+
+### `void hmac_sha1_init(struct hmac_sha1_state *, key, keylen)`, `hmac_sha1_update(m, data, n)`, `hmac_sha1_final(m, uint8_t out[20])`, `void hmac_sha1(key, keylen, data, n, uint8_t out[20])`
+
+RFC 2104's HMAC with SHA-1; a key longer than 64 bytes is hashed first.
+`hmac_sha1_final` wipes the state.
+
+### `void pbkdf2_hmac_sha1(password, password_len, salt, salt_len, uint32_t iterations, uint8_t *out, size_t outlen)`
+
+RFC 8018's PBKDF2. A WPA2 network's key is 32 bytes from its passphrase,
+its name as the salt and 4096 iterations: 16,384 compressions, a few
+milliseconds.
+
+### `void aes128_set_key(struct aes128_key *, const uint8_t key[16])`, `aes128_encrypt(k, uint8_t block[16])`, `aes128_decrypt(k, uint8_t block[16])`, `aes128_wipe(k)`
+
+FIPS 197's AES-128, a block in place. Bit-sliced: no table and no branch
+that the key or the data selects, so the same work for every input.
+
+### `bool aes_ccm_seal(k, nonce, nonce_len, aad, aad_len, uint8_t *data, size_t n, uint8_t *tag, size_t tag_len)`, `bool aes_ccm_open(...)`
+
+CCM (NIST SP 800-38C, RFC 3610) over `data` in place. `seal` writes the
+tag; `open` returns true only if `tag` is the tag of `data` and `aad`,
+compared in constant time, and leaves zeros otherwise. False with nothing
+written for lengths CCM has no form for: a nonce of 7 to 13 bytes, a tag
+of 4 to 16, even, associated data under 0xff00 bytes, a text whose length
+the nonce leaves room to state. A nonce must never be used twice with one
+key: the caller's rule (CCMP's packet number).
+
+### `bool aes_key_wrap(k, plain, n, uint8_t *out)`, `bool aes_key_unwrap(k, wrapped, n, uint8_t *out)`
+
+RFC 3394. `n` is a multiple of 8; `wrap` writes `n + 8` bytes, `unwrap`
+`n - 8`, and returns false, with zeros written, when the bytes were not
+wrapped with this key or were changed since.
+
 ## `kernel/include/kernel/keyring.h`
 
 ### `struct trusted_key { uint8_t id[8]; uint8_t pub[32]; const char *name; }`
