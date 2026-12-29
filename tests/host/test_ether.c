@@ -28,8 +28,9 @@
 #include <string.h>
 #include <time.h>
 
-/* The digest of the C (ether.c, 2026-11-01), which the CeeSafe port gives. */
-#define ETHER_DIGEST 0xd21f822ad04f292aull
+/* The digest of the CeeSafe port as it was when it gave the C's (ether.c, 2026-11-01: 0xd21f822ad04f292a), with no
+ * checksum asked for in a runt. */
+#define ETHER_DIGEST 0x0bb8b3b96ed553b9ull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B000Aull
 
@@ -113,9 +114,16 @@ void ipv6_input(struct netif *nif, struct mbuf *m) { (void)nif; arrived(3, m); }
 static int g_tx_rc;
 static unsigned g_nomem;
 
+static uint8_t g_sent[160];   /* the last frame given to the interface */
+static uint32_t g_sent_len;
+static uint16_t g_sent_flags;
+
 int netif_transmit(struct netif *nif, struct mbuf *m)
 {
     (void)nif;
+    g_sent_flags = m->pkt.csum_flags;
+    g_sent_len = m_length(m);
+    m_copydata(m, 0, g_sent_len < sizeof(g_sent) ? g_sent_len : (uint32_t)sizeof(g_sent), g_sent);
     if (!g_benching) {
         uint8_t frame[160];
         uint32_t n = m_length(m);
@@ -197,6 +205,8 @@ static void test_output(unsigned r)
     m->flags |= M_PKTHDR;
     m_append(m, payload, len);
     m->pkt.csum_flags = (uint16_t)(next() % 4);
+    if (len < ETH_ZLEN - ETH_HLEN)
+        m->pkt.csum_flags = 0;   /* finished here, unlike in the C: test_runt_checksum */
     m->pkt.csum_start = (uint16_t)(next() % 64);
     m->pkt.csum_offset = (uint16_t)(next() % 32);
     uint8_t dst[ETH_ALEN];
@@ -241,6 +251,48 @@ static void test_digest(void)
     printf("  ether digest 0x%016llx over %u rounds: %u frames delivered, %llu receive errors, %u ENOMEM\n",
            (unsigned long long)g_digest, ROUNDS, g_delivered, (unsigned long long)g_nif.stats.rx_errors, g_nomem);
     EXPECT(g_digest == ETHER_DIGEST);
+    EXPECT(g_live == 0);
+}
+
+/* A segment of `len` bytes, its pseudo-header's sum (here `seed`) in its checksum's place, sent behind an IPv4 header:
+ * whether what left has its checksum finished over the segment alone. */
+static bool finished(uint32_t len, uint32_t seed)
+{
+    uint8_t packet[120] = { 0x45 };
+    for (uint32_t i = 20; i < 20 + len; i++)
+        packet[i] = (uint8_t)(i * 7 + 1);
+    packet[36] = (uint8_t)(seed >> 8);
+    packet[37] = (uint8_t)seed;
+    struct mbuf *m = m_getcl();
+    m->flags |= M_PKTHDR;
+    m_append(m, packet, 20 + len);
+    m->pkt.csum_flags = NET_CSUM_TCP;
+    m->pkt.csum_start = 20;
+    m->pkt.csum_offset = 16;
+    g_tx_rc = 0;
+    EXPECT(ether_output(&g_nif, m, eth_broadcast, ETH_P_IP) == 0);
+    /* RFC 1071, written out here: the segment's words and the field's old value sum to all ones with the new one. */
+    uint32_t sum = seed;
+    for (uint32_t i = 0; i < len; i++)
+        sum += (uint32_t)g_sent[34 + i] << (i % 2 == 0 ? 8 : 0);
+    while (sum >> 16)
+        sum = (sum & 0xffff) + (sum >> 16);
+    return sum == 0xffff;
+}
+
+/* A frame that is padded leaves with its checksum finished: a device that takes the segment's length from the frame's
+ * (QEMU's 82576) would count the padding. A longer one is left to the device. */
+static void test_runt_checksum(void)
+{
+    setup();
+    for (uint32_t len = 20; len < 26; len++) {
+        EXPECT(finished(len, 0x1234 + len));
+        EXPECT(g_sent_len == 60 && g_sent_flags == 0);
+        for (uint32_t i = 34 + len; i < 60; i++)
+            EXPECT(g_sent[i] == 0);
+    }
+    EXPECT(!finished(26, 0x1234));
+    EXPECT(g_sent_len == 60 && g_sent_flags == NET_CSUM_TCP);
     EXPECT(g_live == 0);
 }
 
@@ -291,6 +343,7 @@ static void ether_bench(void)
 
 static const struct host_test tests[] = {
     { "ether digest", test_digest },
+    { "runt checksum", test_runt_checksum },
 };
 
 int main(void)

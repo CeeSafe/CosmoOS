@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove DRV-45's defect: a table of the firmware's could use up the
+"""Prove DRV-46's defect: a table of the firmware's could use up the
 kernel's stack (docs/audit/2026-12-29-stack-check-report.md).
 
     aml-nesting-probe.py [--old] [--tree REV] [--fix REV]

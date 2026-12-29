@@ -97,7 +97,8 @@ PROG_EXTRA_SRCS_mkfs.cosmofs := userland/system/blkdevs.c
 
 # Test-only programs: built and archived under SELFTEST, so a release
 # image carries none of them.
-USER_TEST_PROGRAMS := thrtest tptest cwdtest mathtest
+USER_TEST_PROGRAMS := thrtest tptest cwdtest mathtest porttest
+PROG_DIR_porttest := tests
 PROG_DIR_tptest := tests
 PROG_DIR_mathtest := tests
 PROG_DIR_thrtest := tests
@@ -121,7 +122,7 @@ PROG_EXTRA_SRCS_svc := userland/lib/signedfile.c
 # CeeSafe has no main, so it exports cosmo_program_main and the link names that main. CeeSafe's runtime and the
 # programs' panic hook are in libc.a (libc/libc.mk), for these and for a C program with a CeeSafe part.
 USER_CEE_PROGRAMS := hostname cosmo-tpm cosmo-done cosmo-programs cosmo-grow cosmo-seed cosmo-shrink netcfg nft ip pkgpack sync syslogd vmmtest polltest screentest trunctest \
-	locktest mathtest tptest
+	locktest mathtest tptest porttest
 prog_srcs = userland/$(PROG_DIR_$(1))/$(1).c $(PROG_EXTRA_SRCS_$(1))
 prog_ldflags = $(if $(filter $(1),$(USER_CEE_PROGRAMS)),--defsym=main=cosmo_program_main)
 prog_elf  = $(OUT)/userland/$(1).elf

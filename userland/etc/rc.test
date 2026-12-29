@@ -176,6 +176,8 @@ umount /tmp/snapmnt 2> /tmp/shtest/snap.err2
 /boot/tests/native/thrtest || FAILS=1
 # The thread pointer SYS_thread_create is given.
 /boot/tests/native/tptest || FAILS=1
+# A virtual machine's place on the network of the first card (/dev/net/port): this program is the machine.
+/boot/tests/native/porttest || FAILS=1
 # SYS_poll: several handles' readiness at once, a timeout, a skipped and an unknown handle.
 polltest || FAILS=1
 # SYS_ftruncate: a file grown, cut and grown again, and what the call refuses.

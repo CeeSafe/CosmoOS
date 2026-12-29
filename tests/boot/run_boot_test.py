@@ -800,6 +800,8 @@ EPOLL_MUSL_MARKER = r"^epoll musl: auto-removal ok$"
 THREAD_MARKERS = [
     r"^THREADTEST: PASS$",
     r"^TPTEST: PASS$",     # a thread pointer that is no address (userland/tests/tptest.cee)
+    # A guest on eth0's network (userland/tests/porttest.cee): of these NICs igb's driver can.
+    r"^PORTTEST: PASS$" if NIC == "igb" else r"^PORTTEST: SKIP ",
     r"^TRUNCTEST: PASS$",  # SYS_ftruncate as a program calls it (userland/system/trunctest.cee)
     r"^LOCKTEST: PASS$",   # SYS_file_lock between open files and between processes (userland/system/locktest.cee)
     r"^MATHTEST: PASS$",   # <math.h>, printf's doubles and strtod on this processor (userland/tests/mathtest.cee)

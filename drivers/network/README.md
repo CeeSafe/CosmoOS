@@ -144,6 +144,7 @@ function each step follows.
 - One MSI, at most 20,000 a second. A worker reads the link when the device says it changed and once a second, takes what
   an interrupt left in the rings every 100 ms, and restarts the device after another port's reset of the whole adapter or
   a transmit hung for 5 s.
+- Frames for any address while the card is a bridge's port (`promisc`, `RCTL.UPE`), after a restart of the device too.
 - The PHY is shared with the adapter's management firmware, so it is reached under their semaphore. A PHY the firmware
   keeps is left as the adapter's settings have it, with a line in the log: it negotiates by itself.
 

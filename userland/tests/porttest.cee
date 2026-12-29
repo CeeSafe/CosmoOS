@@ -1,0 +1,407 @@
+// porttest.cee - A guest's place on the network of a card (/dev/net/port, kernel-services/network/netport.cee), with
+// the real network behind the card answering. This program is the guest: it takes an address of its own by DHCP, asks who
+// has the router's and the host's, pings the host and hears its answer, and a second guest on the same card reaches the
+// first. Then the host itself has the address it had. Run by rc.test on the first card, eth0, or on the one that is
+// named. Prints "PORTTEST: PASS", "PORTTEST: SKIP" when the card has no driver that can (or there is no card), or
+// "PORTTEST: FAIL" and the check that failed.
+
+@header("cosmo/syscall.h", "unistd.h", "fcntl.h", "errno.h", "stdio.h", "sys/socket.h")
+extern "C" {
+    struct sockaddr;
+    fn cosmo_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
+    fn open(path: *CChar, flags: i32, ...) -> i32;
+    fn read(fd: i32, buf: *mut void, n: usize) -> isize;
+    fn write(fd: i32, buf: *void, n: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64;
+    fn puts(s: *CChar) -> i32;
+    fn socket(family: i32, kind: i32, proto: i32) -> i32;
+    fn connect(fd: i32, sa: *sockaddr, len: u32) -> i32;
+    fn getsockname(fd: i32, sa: *mut sockaddr, len: *mut u32) -> i32;
+    fn __errno_location() -> *mut i32;
+    @cvalue("O_RDWR")
+    const O_RDWR: i32 = 2;
+    @cvalue("EOPNOTSUPP")
+    const EOPNOTSUPP: i32 = 95;
+    @cvalue("ENODEV")
+    const ENODEV: i32 = 19;
+    @cvalue("EADDRINUSE")
+    const EADDRINUSE: i32 = 98;
+    @cvalue("AF_INET")
+    const AF_INET: i32 = 2;
+    @cvalue("SOCK_DGRAM")
+    const SOCK_DGRAM: i32 = 2;
+    @cvalue("SYS_clock_ns")
+    const SYS_CLOCK_NS: i64 = 6;
+    @cvalue("SYS_poll")
+    const SYS_POLL: i64 = 120;
+    @cvalue("COSMO_IO_READABLE")
+    const READABLE: u16 = 1;
+    @cvalue("sizeof(struct sockaddr) == 28")
+    const ADDRESS_LAYOUT: bool = true;
+}
+
+/// A struct cosmo_pollfd.
+struct PollFd {
+    handle: i32;
+    events: u16;
+    revents: u16;
+}
+
+const SECOND: i64 = 1000000000;
+const MS: i64 = 1000000;
+const TRIES: usize = 10;
+const ARP: u8 = 6;  // the second byte of the frame's type, 0x0806
+const IPV4: u8 = 0; // and 0x0800
+const MAC_A: [u8; 6] = [0x52, 0x54, 0x00, 0x70, 0x6f, 0x0a];
+const MAC_B: [u8; 6] = [0x52, 0x54, 0x00, 0x70, 0x6f, 0x0b];
+
+/// A struct sockaddr (ADDRESS_LAYOUT).
+struct Address {
+    family: u16;
+    port: u16;
+    flow: u32;
+    bytes: [u8; 16];
+    scope: u32;
+}
+
+/// A guest: its handle, its addresses and the last frame it heard.
+struct Station {
+    fd: i32;
+    mac: [u8; 6];
+    ip: [u8; 4];
+    router: [u8; 4];
+    server: [u8; 4];
+    frame: [u8; 2048];
+    length: usize;
+}
+
+fn station(fd: i32, mac: [u8; 6]) -> Station => Station {
+    fd: fd,
+    mac: mac,
+    ip: [0; 4],
+    router: [0; 4],
+    server: [0; 4],
+    frame: [0; 2048],
+    length: 0,
+};
+
+/// Safety: the calls take the program's own memory.
+fn now() -> i64 => unsafe { cosmo_syscall6(SYS_CLOCK_NS, 0, 0, 0, 0, 0, 0) };
+
+/// The next frame, until `until`: false when none came.
+/// Safety: the calls take the program's own memory, and its size.
+fn hear(s: borrow mut Station, until: i64) -> bool {
+    let left = until - now();
+    if (left <= 0) {
+        return false;
+    }
+    var fds = [PollFd { handle: s.fd, events: READABLE, revents: 0 }; 1];
+    let at = truncate<i64>(borrow mut fds as *mut [PollFd; 1] as usize);
+    if (unsafe { cosmo_syscall6(SYS_POLL, at, 1, left, 0, 0, 0) } <= 0) {
+        return false;
+    }
+    let n = unsafe { read(s.fd, borrow mut s.frame as *mut [u8; 2048] as *mut void, 2048) };
+    s.length = if (n > 0) truncate<usize>(n) else 0;
+    return n > 0;
+}
+
+/// Safety: `frame` is that many readable bytes.
+fn say(s: borrow Station, frame: Slice<u8>) -> bool =>
+    unsafe { write(s.fd, frame.ptr as *void, frame.length) } == truncate<isize>(frame.length);
+
+fn put(at: borrow mut [u8; 400], from: usize, bytes: Slice<u8>) {
+    at[from..from + bytes.length].copyFrom(bytes);
+}
+
+/// The internet checksum of `bytes`.
+fn sum(bytes: Slice<u8>) -> [u8; 2] {
+    var total: u32 = 0;
+    for (i in 0..bytes.length) {
+        total += if (i % 2 == 0) (bytes[i] as u32) << 8 else bytes[i] as u32;
+    }
+    total = (total & 0xffff) + (total >> 16);
+    total = (total & 0xffff) + (total >> 16);
+    let c = ~total & 0xffff;
+    return [truncate<u8>(c >> 8), truncate<u8>(c)];
+}
+
+/// An IPv4 packet in `f` behind the Ethernet header, its header filled in: `length` bytes after that header.
+fn ipv4(f: borrow mut [u8; 400], s: borrow Station, toMac: [u8; 6], to: [u8; 4], proto: u8, length: usize) {
+    put(mut f, 0, toMac[..]);
+    put(mut f, 6, s.mac[..]);
+    f[12] = 8;
+    f[13] = IPV4;
+    f[14] = 0x45;
+    f[16] = truncate<u8>((length + 20) >> 8);
+    f[17] = truncate<u8>(length + 20);
+    f[22] = 64;
+    f[23] = proto;
+    put(mut f, 26, s.ip[..]);
+    put(mut f, 30, to[..]);
+    let c = sum(f[14..34]);
+    put(mut f, 24, c[..]);
+}
+
+/// Asks for an address, or for the one that was offered; the server's answer of `kind` (2 an offer, 5 yes) gives it.
+fn dhcp(s: borrow mut Station, kind: u8) -> bool {
+    let offered = s.ip;
+    s.ip = [0; 4];
+    var f: [u8; 400] = [0; 400];
+    f[42] = 1;
+    f[43] = 1;
+    f[44] = 6;
+    put(mut f, 46, s.mac[2..]); // the transaction
+    f[52] = 0x80;               // answered to everybody: the guest has no address yet
+    put(mut f, 70, s.mac[..]);
+    put(mut f, 278, [0x63u8, 0x82, 0x53, 0x63, 53, 1, if (kind == 2) 1 else 3][..]);
+    var at: usize = 285;
+    if (kind == 5) {
+        put(mut f, at, [50u8, 4][..]);
+        put(mut f, at + 2, offered[..]);
+        put(mut f, at + 6, [54u8, 4][..]);
+        put(mut f, at + 8, s.server[..]);
+        at += 12;
+    }
+    put(mut f, at, [55u8, 2, 1, 3, 255][..]);
+    f[35] = 68;
+    f[37] = 67;
+    let udp: usize = 350 - 34;
+    f[38] = truncate<u8>(udp >> 8);
+    f[39] = truncate<u8>(udp);
+    ipv4(mut f, s, [0xff; 6], [0xff; 4], 17, udp);
+    for (_ in 0..TRIES) {
+        if (!say(s, f[..350])) {
+            return false;
+        }
+        let until = now() + SECOND;
+        while (hear(mut s, until)) {
+            let n = s.length;
+            if (n < 285 || s.frame[13] != IPV4 || s.frame[23] != 17 || s.frame[37] != 68 || s.frame[42] != 2 ||
+                s.frame[46..50] != s.mac[2..]) {
+                continue;
+            }
+            var got: u8 = 0;
+            var o: usize = 282;
+            while (o + 2 <= n && s.frame[o] != 255) {
+                if (s.frame[o] == 0) {
+                    o += 1;
+                    continue;
+                }
+                let l = s.frame[o + 1] as usize;
+                if (o + 2 + l > n) {
+                    break;
+                }
+                if (s.frame[o] == 53 && l == 1) {
+                    got = s.frame[o + 2];
+                } else if (s.frame[o] == 3 && l >= 4) {
+                    s.router.copyFrom(s.frame[o + 2..o + 6]);
+                } else if (s.frame[o] == 54 && l == 4) {
+                    s.server.copyFrom(s.frame[o + 2..o + 6]);
+                }
+                o += 2 + l;
+            }
+            if (got == kind) {
+                s.ip.copyFrom(s.frame[58..62]);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Who has `ip`: its hardware address, or null when nobody says so.
+fn whoHas(s: borrow mut Station, ip: [u8; 4]) -> [u8; 6]? {
+    var f: [u8; 400] = [0; 400];
+    put(mut f, 0, [0xffu8; 6][..]);
+    put(mut f, 6, s.mac[..]);
+    put(mut f, 12, [8u8, ARP, 0, 1, 8, 0, 6, 4, 0, 1][..]);
+    put(mut f, 22, s.mac[..]);
+    put(mut f, 28, s.ip[..]);
+    put(mut f, 38, ip[..]);
+    for (_ in 0..TRIES) {
+        if (!say(s, f[..60])) {
+            return null;
+        }
+        let until = now() + SECOND;
+        while (hear(mut s, until)) {
+            if (s.length >= 42 && s.frame[12] == 8 && s.frame[13] == ARP && s.frame[21] == 2 &&
+                s.frame[28..32] == ip[..]) {
+                var mac: [u8; 6] = [0; 6];
+                mac.copyFrom(s.frame[22..28]);
+                return Some(mac);
+            }
+        }
+    }
+    return null;
+}
+
+/// Pings `ip` at `mac`, and hears the answer.
+fn ping(s: borrow mut Station, mac: [u8; 6], ip: [u8; 4]) -> bool {
+    var f: [u8; 400] = [0; 400];
+    put(mut f, 34, [8u8, 0, 0, 0, 0x70, 0x6f, 0, 1][..]);
+    for (i in 42..98usize) {
+        f[i] = truncate<u8>(i);
+    }
+    let c = sum(f[34..98]);
+    put(mut f, 36, c[..]);
+    ipv4(mut f, s, mac, ip, 1, 64);
+    for (_ in 0..TRIES) {
+        if (!say(s, f[..98])) {
+            return false;
+        }
+        let until = now() + SECOND;
+        while (hear(mut s, until)) {
+            if (s.length >= 98 && s.frame[13] == IPV4 && s.frame[23] == 1 && s.frame[34] == 0 &&
+                s.frame[26..30] == ip[..] &&
+                s.frame[38..98] == f[38..98]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// The address the host itself uses towards `to`: a datagram socket's, which sends nothing.
+/// Safety: the calls take the function's own address and its size.
+fn hostAddress(to: [u8; 4]) -> [u8; 4]? {
+    var sa = Address { family: truncate<u16>(AF_INET), port: 9, flow: 0, bytes: [0; 16], scope: 0 };
+    sa.bytes[..4].copyFrom(to[..]);
+    var length: u32 = truncate<u32>(layoutOf<Address>().size);
+    unsafe {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd < 0) {
+            return null;
+        }
+        let ok = connect(fd, borrow sa as *Address as *sockaddr, length) == 0 &&
+            getsockname(fd, borrow mut sa as *mut Address as *mut sockaddr, borrow mut length as *mut u32) == 0;
+        let _ = close(fd);
+        if (!ok) {
+            return null;
+        }
+    }
+    return Some([sa.bytes[0], sa.bytes[1], sa.bytes[2], sa.bytes[3]]);
+}
+
+/// A handle that has a place on `card`'s network as `mac`, or the errno, negative.
+/// Safety: the path ends with a NUL, and the line is the function's own.
+fn plugIn(card: Slice<u8>, mac: [u8; 6]) -> i32 {
+    let hex = "0123456789abcdef".bytes();
+    var line: [u8; 64] = [0; 64];
+    if (card.length > 15) {
+        return -ENODEV;
+    }
+    line[..card.length].copyFrom(card);
+    var at = card.length;
+    for (i in 0..6usize) {
+        line[at] = if (i == 0) 32 else 58;
+        line[at + 1] = hex[(mac[i] >> 4) as usize];
+        line[at + 2] = hex[(mac[i] & 15) as usize];
+        at += 3;
+    }
+    unsafe {
+        let fd = open("/dev/net/port\0".ptr as *CChar, O_RDWR);
+        if (fd < 0) {
+            return -(__errno_location().read());
+        }
+        if (write(fd, borrow line as *[u8; 64] as *void, at) == truncate<isize>(at)) {
+            return fd;
+        }
+        let why = -(__errno_location().read());
+        let _ = close(fd);
+        return why;
+    }
+}
+
+/// Safety: `why` ends with a NUL.
+unsafe fn fail(why: StringView) -> i32 {
+    let _ = puts("PORTTEST: FAIL\0".ptr as *CChar);
+    let _ = puts(why.ptr as *CChar);
+    return 1;
+}
+
+/// Safety: crt0's call: `argv` has `argc` strings.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, prog_ldflags)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    var card = "eth0".bytes();
+    if (argc > 1) {
+        let name = argv.offset(1).read() as *u8;
+        var n: usize = 0;
+        while (n < 16 && name.offset(truncate<isize>(n)).read() != 0) {
+            n += 1;
+        }
+        card = Slice.fromRaw(name, n);
+    }
+    let fd = plugIn(card, MAC_A);
+    if (fd == -EOPNOTSUPP || fd == -ENODEV) {
+        let _ = puts("PORTTEST: SKIP (no such card, or its driver takes no frames for others)\0".ptr as *CChar);
+        return 0;
+    }
+    if (fd < 0) {
+        return fail("a place on the card's network\0");
+    }
+    // CeeSafe's File.writeAt, by which CeeVM's engine speaks here, sets the position first.
+    if (lseek(fd, 0, 1) != 0 || lseek(fd, 0, 0) != 0) {
+        return fail("a position that can be set\0");
+    }
+    var a = station(fd, MAC_A);
+    if (!dhcp(mut a, 2) || !dhcp(mut a, 5)) {
+        return fail("an address by DHCP\0");
+    }
+    let before = hostAddress(a.router) ?? { return fail("the host's own address\0"); };
+    if (a.ip == before) {
+        return fail("an address that is not the host's\0");
+    }
+    let _ = whoHas(mut a, a.router) ?? { return fail("the router's hardware address\0"); };
+    let host = whoHas(mut a, before) ?? { return fail("the host's hardware address\0"); };
+    if (!ping(mut a, host, before)) {
+        return fail("the host's answer to a ping\0");
+    }
+
+    // A second guest: what it says to the first arrives there, though no cable is between them.
+    let second = plugIn(card, MAC_B);
+    if (second < 0) {
+        return fail("a second guest's place\0");
+    }
+    var b = station(second, MAC_B);
+    if (!dhcp(mut b, 2) || !dhcp(mut b, 5) || b.ip == a.ip) {
+        return fail("a second guest's address\0");
+    }
+    var f: [u8; 400] = [0; 400];
+    put(mut f, 34, "to the first".bytes());
+    ipv4(mut f, b, MAC_A, a.ip, 253, 40);
+    var there = false;
+    for (_ in 0..TRIES) {                 // the first one's queue may be full of what the network says to everybody
+        let drained = now() + SECOND / 5; // no longer: the network may never be quiet
+        while (now() < drained && hear(mut a, now() + MS)) {}
+        if (!say(b, f[..74])) {
+            break;
+        }
+        let until = now() + SECOND;
+        while (!there && hear(mut a, until)) {
+            there = a.length == 74 && a.frame[..74] == f[..74];
+        }
+        if (there) {
+            break;
+        }
+    }
+    if (!there) {
+        return fail("a frame from one guest to the other\0");
+    }
+    let _ = close(a.fd);
+    let _ = close(b.fd);
+    let after = hostAddress(a.router) ?? { return fail("the host's own address afterwards\0"); };
+    if (after != before) {
+        return fail("the host's own address changed\0");
+    }
+    // With the last guest its bridge is gone, and the card is free: it takes a guest again by a bridge made anew.
+    if (plugIn("br-eth0".bytes(), MAC_A) != -ENODEV) {
+        return fail("the bridge stayed after the last guest\0");
+    }
+    let taken = plugIn(card, host);
+    if (taken != -EADDRINUSE) {
+        return fail("a guest with the host's own hardware address\0");
+    }
+    let _ = puts("PORTTEST: PASS\0".ptr as *CChar);
+    return 0;
+}

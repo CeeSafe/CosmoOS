@@ -1,7 +1,7 @@
 # The stack check is the build's, 2026-12-29
 
 Branch `build/stack-check`, from main `4eea3c5d`. Closes the gap that `2026-12-28-unbounded-recursion-report.md` left: nothing
-in the build ran `ceesafec stack`, so a new recursion was not refused. Backlog DRV-45.
+in the build ran `ceesafec stack`, so a new recursion was not refused. Backlog DRV-46.
 
 ## What it does
 

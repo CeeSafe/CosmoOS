@@ -39,7 +39,10 @@ int veth_make(uint32_t net, const char *name, const uint8_t *mac, uint32_t there
 int bridge_make(uint32_t net, const char *name, const uint8_t *mac);
 int bridge_join(struct netif *bridge, struct netif *nif);
 void bridge_part(struct netif *nif);
+void bridge_sweep(void);
 int netdev_remove(struct netif *nif);
+int bridge_attach(const char *name, struct netif *tap, const uint8_t *mac);
+void bridge_detach(struct netif *tap);
 bool netdev_forwards(void);
 void netdev_set_forwards(bool on);
 void netdev_addressed(struct netif *nif);
@@ -396,6 +399,239 @@ static int dev_sends(struct netif *nif, struct mbuf *m) { (void)nif; m_freem(m);
 static const struct netif_ops g_dev_ops = { .transmit = dev_sends, .release = netif_release_static };
 static struct netif g_dev[3];
 
+/* One whose driver can take every frame, as a network card's does: what went out by it is written down. */
+static char g_wire[200];
+static int g_promisc, g_promisc_rc, g_wire_sums;
+static int card_sends(struct netif *nif, struct mbuf *m)
+{
+    uint8_t c;
+    (void)nif;
+    EXPECT(m_copydata(m, ETH_HLEN, 1, &c));
+    size_t n = strlen(g_wire);
+    snprintf(g_wire + n, sizeof(g_wire) - n, "%c ", c);
+    g_wire_sums += m->pkt.csum_flags != 0;
+    m_freem(m);
+    return 0;
+}
+static int card_promisc(struct netif *nif, bool on)
+{
+    (void)nif;
+    EXPECT(on || g_promisc == 1);
+    if (g_promisc_rc != 0)
+        return g_promisc_rc;
+    g_promisc = on;
+    return 0;
+}
+static const struct netif_ops g_card_ops = { .transmit = card_sends, .release = netif_release_static, .promisc = card_promisc };
+
+static bool wire(const char *want)
+{
+    bool ok = strcmp(g_wire, want) == 0;
+    if (!ok)
+        printf("on the wire \"%s\", expected \"%s\"\n", g_wire, want);
+    g_wire[0] = '\0';
+    return ok;
+}
+
+/* A frame that the card took from the wire, `size` bytes. */
+static void arrives(struct netif *card, const uint8_t dst[6], const uint8_t src[6], char what, size_t size)
+{
+    static uint8_t b[1600];
+    memcpy(b, dst, 6);
+    memcpy(b + 6, src, 6);
+    b[12] = 8;
+    b[ETH_HLEN] = (uint8_t)what;
+    struct mbuf *m = m_getcl();
+    EXPECT(m != NULL && m_append(m, b, (uint32_t)size) == 0);
+    g_came = card;
+    netif_rx(card, m);
+    for (int i = 0; i < 4; i++)
+        run(g_worker, g_worker_arg, &g_worker_thread);
+    g_came = NULL;
+}
+
+static bool sends(struct netif *n, const uint8_t dst[6], const uint8_t src[6], char what, uint32_t size)
+{
+    static uint8_t b[1600];
+    memcpy(b, dst, 6);
+    memcpy(b + 6, src, 6);
+    b[12] = 8;
+    b[ETH_HLEN] = (uint8_t)what;
+    struct mbuf *m = m_getcl();
+    EXPECT(m != NULL && m_append(m, b, size) == 0);
+    int rc = netif_transmit(n, m);
+    for (int i = 0; i < 4; i++)
+        run(g_worker, g_worker_arg, &g_worker_thread);
+    return rc == 0;
+}
+
+/* A card as a port (NET-17): the machine keeps its place on that network, and a guest gets one of its own there. */
+static void test_bridge_card(void)
+{
+    static const uint8_t FAR[6] = { 2, 0, 0, 0, 0, 9 }, OTHER[6] = { 2, 0, 0, 0, 0, 8 };
+    static struct netif card;
+    setup();
+    long live = g_live;
+    g_wire[0] = '\0';
+    card = (struct netif){ .name = "eth0", .mac = { 2, 0, 0, 0, 0, 1 }, .mtu = 1500, .ops = &g_card_ops };
+    EXPECT(netif_register(&card) == 0 && bridge_make(0, "br", NULL) == 0 && veth_make(0, "p", NULL, 0, "g", NULL) == 0);
+    struct netif *br = found(0, "br"), *p = found(0, "p"), *g = found(0, "g");
+    netif_set_up(&card, true);
+    netif_set_up(br, true);
+    netif_set_up(p, true);
+    netif_set_up(g, true);
+    EXPECT(bridge_join(br, p) == 0);
+
+    /* A driver that cannot, one that fails, and one that is a port already. */
+    g_dev[0] = (struct netif){ .name = "plain", .mtu = 1500, .ops = &g_dev_ops };
+    EXPECT(netif_register(&g_dev[0]) == 0 && bridge_join(br, &g_dev[0]) == -EOPNOTSUPP);
+    netif_unregister(&g_dev[0]);
+    g_promisc_rc = -EIO;
+    EXPECT(bridge_join(br, &card) == -EIO && card.port == 0 && g_promisc == 0);
+    g_promisc_rc = 0;
+    EXPECT(bridge_join(br, &card) == 0 && g_promisc == 1 && bridge_join(br, &card) == -EBUSY && g_promisc == 1);
+
+    /* The guest and the wire: neither passes through the machine's own interface. */
+    EXPECT(send(g, FAR, 'a') && wire("a ") && heard(""));
+    arrives(&card, g->mac, FAR, 'b', 60);
+    EXPECT(heard("g:b ") && wire(""));
+    arrives(&card, ALL, FAR, 'c', 60);
+    EXPECT(heard("eth0:c br:c g:c ") && wire(""));   /* and none of it goes back */
+    EXPECT(send(g, ALL, 'd') && wire("d ") && heard("eth0:d br:d "));
+    arrives(&card, FAR, OTHER, 'e', 60);
+    EXPECT(heard("") && wire(""));   /* between two others on the wire, once both are known */
+
+    /* The machine's own place: what is for it, by the wire and from the guest; and what it sends. */
+    arrives(&card, card.mac, FAR, 'f', 60);
+    EXPECT(heard("eth0:f ") && send(g, card.mac, 'g') && heard("eth0:g ") && wire(""));
+    EXPECT(send(&card, FAR, 'h') && wire("h ") && heard("") && send(&card, g->mac, 'i') && wire("") && heard("g:i "));
+    EXPECT(send(&card, ALL, 'j') && wire("j ") && heard("g:j "));
+    uint8_t nobody[6] = { 2, 9, 9, 9, 9, 9 };
+    EXPECT(send(&card, nobody, 'k') && wire("k ") && heard("g:k "));
+    /* Nobody else has the machine's address, and nobody learns that it is elsewhere. */
+    EXPECT(sends(g, FAR, card.mac, 'l', 60) && wire("") && heard("") && send(&card, FAR, 'm') && wire("m ") && heard(""));
+    /* A frame that the card cannot send. */
+    EXPECT(sends(g, FAR, g->mac, 'n', ETH_HLEN + 1500) && wire("n ") && sends(g, FAR, g->mac, 'o', ETH_HLEN + 1501) && wire(""));
+    EXPECT(g_wire_sums == 0);
+
+    /* A bridge that is down is no obstacle for the machine; a guest has nothing then. */
+    netif_set_up(br, false);
+    arrives(&card, card.mac, FAR, 'p', 60);
+    EXPECT(heard("eth0:p ") && send(&card, FAR, 'q') && wire("q ") && send(g, FAR, 'r') && wire("") && heard(""));
+    netif_set_up(br, true);
+    /* A bridge that goes lets the card go, which hears only its own again. */
+    EXPECT(netdev_remove(br) == 0 && card.port == 0 && g_promisc == 0);
+    arrives(&card, card.mac, FAR, 's', 60);
+    EXPECT(heard("eth0:s ") && send(&card, FAR, 't') && wire("t ") && heard(""));
+    /* A card that goes leaves by itself. */
+    EXPECT(bridge_make(0, "br", NULL) == 0 && bridge_join(found(0, "br"), &card) == 0 && g_promisc == 1);
+    netif_unregister(&card);
+    EXPECT(g_promisc == 0 && netdev_remove(found(0, "br")) == 0 && netdev_remove(p) == 0);
+    EXPECT(g_live == live && g_cached == 0);
+}
+
+/* Guests on a card's network (netport.cee): its bridge comes with the first and goes with the last. */
+static int guest_sends(struct netif *nif, struct mbuf *m)
+{
+    size_t n = strlen(g_heard);
+    uint8_t c;
+    EXPECT(m_copydata(m, ETH_HLEN, 1, &c));
+    snprintf(g_heard + n, sizeof(g_heard) - n, "%s>%c ", nif->name, c);
+    m_freem(m);
+    return 0;
+}
+static const struct netif_ops g_guest_ops = { .transmit = guest_sends, .release = netif_release_static };
+
+static void test_guests(void)
+{
+    static const uint8_t FAR[6] = { 2, 0, 0, 0, 0, 9 };
+    static const uint8_t G[2][6] = { { 2, 5, 5, 5, 5, 1 }, { 2, 5, 5, 5, 5, 3 } };
+    static struct netif card, plain, port[2];
+    setup();
+    long live = g_live;
+    unsigned was = interfaces(0);
+    g_wire[0] = '\0';
+    card = (struct netif){ .name = "eth0", .mac = { 2, 0, 0, 0, 0, 1 }, .mtu = 1500, .ops = &g_card_ops };
+    plain = (struct netif){ .name = "eth1", .mac = { 2, 0, 0, 0, 0, 2 }, .mtu = 1500, .ops = &g_dev_ops };
+    EXPECT(netif_register(&card) == 0 && netif_register(&plain) == 0);
+    netif_set_up(&card, true);
+    for (int i = 0; i < 2; i++) {
+        port[i] = (struct netif){ .mac = { 2, 0, 0, 0, 1, (uint8_t)i }, .mtu = 1500, .flags = NETIF_NODEFAULT, .ops = &g_guest_ops };
+        snprintf(port[i].name, sizeof(port[i].name), "port%d", i);
+        EXPECT(netif_register(&port[i]) == 0);
+        netif_set_up(&port[i], true);
+    }
+    /* What cannot be, and leaves nothing behind. */
+    EXPECT(bridge_attach("eth9", &port[0], G[0]) == -ENODEV && bridge_attach("eth1", &port[0], G[0]) == -EOPNOTSUPP);
+    EXPECT(bridge_attach("lo", &port[0], G[0]) == -EOPNOTSUPP);
+    g_promisc_rc = -EIO;
+    EXPECT(bridge_attach("eth0", &port[0], G[0]) == -EIO && card.port == 0);
+    g_promisc_rc = 0;
+    g_fail_in = 0;
+    EXPECT(bridge_attach("eth0", &port[0], G[0]) == -ENOMEM);
+    g_fail_in = -1;
+    EXPECT(port[0].port == 0 && g_promisc == 0 && interfaces(0) == was + 4);
+
+    EXPECT(bridge_attach("eth0", &port[0], G[0]) == 0 && g_promisc == 1 && card.port != 0);
+    struct netif *br = found(0, "br-eth0");
+    EXPECT(br != NULL && (br->flags & NETIF_UP) != 0 && bridge_attach("eth0", &port[0], G[0]) == -EBUSY);
+    EXPECT(bridge_attach("br-eth0", &port[1], G[1]) == 0 && interfaces(0) == was + 5);
+    arrives(&card, ALL, FAR, 'a', 60);
+    EXPECT(strstr(g_heard, "eth0:a ") && strstr(g_heard, "port0>a ") && strstr(g_heard, "port1>a ") && strlen(g_heard) == 23);
+    g_heard[0] = '\0';
+    uint8_t one[6] = { 2, 5, 5, 5, 5, 1 }, two[6] = { 2, 5, 5, 5, 5, 3 };
+    arrives(&port[0], FAR, one, 'b', 60);
+    EXPECT(wire("b ") && heard(""));
+    arrives(&port[1], one, two, 'c', 60);
+    EXPECT(wire("") && heard("port0>c "));
+    arrives(&port[1], card.mac, two, 'd', 60);
+    EXPECT(wire("") && heard("eth0:d ") && send(&card, two, 'e') && heard("port1>e ") && wire(""));
+
+    bridge_detach(&port[0]);
+    EXPECT(port[0].port == 0 && card.port != 0 && found(0, "br-eth0") == br);
+    bridge_detach(&port[1]);
+    EXPECT(card.port == 0 && g_promisc == 0 && found(0, "br-eth0") == NULL && interfaces(0) == was + 4);
+    bridge_detach(&port[1]);   /* once is enough */
+
+    /* A bridge that somebody else made stays, and one that is taken away under a guest is no harm to it. */
+    EXPECT(bridge_make(0, "br-eth0", NULL) == 0 && bridge_attach("eth0", &port[0], G[0]) == 0 && found(0, "br-0") != NULL);
+    netdev_remove(found(0, "br-0"));
+    EXPECT(port[0].port == 0 && card.port == 0);
+    bridge_detach(&port[0]);
+    EXPECT(bridge_join(found(0, "br-eth0"), &card) == 0 && bridge_attach("eth0", &port[0], G[0]) == 0 && found(0, "br-0") == NULL);
+    bridge_detach(&port[0]);
+    EXPECT(card.port != 0 && netdev_remove(found(0, "br-eth0")) == 0 && g_promisc == 0);
+    /* An address that somebody has there: the card's, another guest's, the bridge's. It is given back with its guest. */
+    EXPECT(bridge_attach("eth0", &port[0], card.mac) == -EADDRINUSE && card.port == 0 && found(0, "br-eth0") == NULL);
+    EXPECT(bridge_attach("eth0", &port[0], G[0]) == 0 && bridge_attach("eth0", &port[1], G[0]) == -EADDRINUSE);
+    EXPECT(bridge_attach("eth0", &port[1], found(0, "br-eth0")->mac) == -EADDRINUSE && port[1].port == 0);
+    bridge_detach(&port[0]);
+    EXPECT(bridge_attach("eth0", &port[1], G[0]) == 0);
+    /* The bridge goes with its last guest however that one leaves, and when a stranger to it was the last. */
+    bridge_part(&port[1]);
+    EXPECT(card.port == 0 && g_promisc == 0 && found(0, "br-eth0") == NULL);
+    EXPECT(bridge_attach("eth0", &port[1], G[0]) == 0 && veth_make(0, "v", NULL, 0, "w", NULL) == 0);
+    EXPECT(bridge_join(found(0, "br-eth0"), found(0, "v")) == 0);
+    bridge_detach(&port[1]);
+    EXPECT(card.port != 0 && netdev_remove(found(0, "v")) == 0);
+    EXPECT(card.port == 0 && found(0, "br-eth0") == NULL && interfaces(0) == was + 4);
+    /* And when that stranger is moved to another network, by whoever moved it (rtnetlink). */
+    EXPECT(bridge_attach("eth0", &port[1], G[0]) == 0 && veth_make(0, "v", NULL, 0, "w", NULL) == 0);
+    struct netif *v = found(0, "v");
+    EXPECT(bridge_join(found(0, "br-eth0"), v) == 0);
+    bridge_sweep();
+    bridge_detach(&port[1]);
+    EXPECT(card.port != 0 && g_promisc == 1 && netif_move(v, 0, "u") == 0 && v->port == 0);
+    bridge_sweep();
+    EXPECT(card.port == 0 && g_promisc == 0 && found(0, "br-eth0") == NULL && netdev_remove(v) == 0 && interfaces(0) == was + 4);
+    EXPECT((port[0].flags & NETIF_GUEST) != 0 && (port[1].flags & NETIF_GUEST) != 0 && (card.flags & NETIF_GUEST) == 0);
+    netif_unregister(&port[0]);
+    netif_unregister(&port[1]);
+    netif_unregister(&plain);
+    netif_unregister(&card);
+    EXPECT(g_live == live && g_cached == 0 && interfaces(0) == was);
+}
+
 static void test_networks(void)
 {
     setup();
@@ -495,6 +731,8 @@ int main(void)
     static const struct host_test tests[] = {
         { "a pair", test_pair },
         { "a bridge", test_bridge },
+        { "a bridge with a card", test_bridge_card },
+        { "guests of a card", test_guests },
         { "networks", test_networks },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));

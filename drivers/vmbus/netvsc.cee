@@ -46,6 +46,7 @@ extern "C" {
         transmit: extern "C" fn(*mut netif, *mut mbuf) -> i32;
         release: extern "C" fn(*mut netif);
         tx_pending: extern "C" fn(*mut netif, *mut u32) -> u32;
+        promisc: extern "C" fn(*mut netif, bool) -> i32;
     }
     struct netif_stats {
         rx_dropped: AtomicU64;
@@ -93,6 +94,7 @@ const EINVAL: i32 = 22;
 const EMSGSIZE: i32 = 90;
 const ENETUNREACH: i32 = 101;
 const ENOBUFS: i32 = 105;
+const EIO: i32 = 5;
 const DMA_ZERO: u32 = 1;
 const PAGE: usize = 4096;
 
@@ -142,6 +144,9 @@ const OID_MEDIA_STATUS: u32 = 0x00010114; // 0: connected
 const OID_PERMANENT_ADDRESS: u32 = 0x01010101;
 /// Frames to the station, to every multicast group (IPv6 needs its own) and broadcast.
 const FILTER: u32 = 0x1 | 0x4 | 0x8;
+/// And frames for any address. The host passes them only to an adapter that may use other addresses than its own
+/// (Hyper-V's "MAC address spoofing", which is the host's owner's to allow), and sends such an adapter's as they are.
+const FILTER_ALL: u32 = 0x20;
 
 const ETH_HEADER: u32 = 14;
 const MTU: u32 = 1500;
@@ -180,6 +185,7 @@ struct Nic {
     controlPa: u64;
     controlSent: AtomicU32; // the host has read it
     request: AtomicU32;     // the RNDIS request id waited for, or 0
+    requests: u32;          // how many there were: each one's id
     nvsDone: AtomicU32;
     nvsAnswer: [u8; 64];
     answer: [u8; 128];
@@ -272,7 +278,7 @@ unsafe fn waitFor(flag: borrow AtomicU32) -> bool {
 
 /// Runs an RNDIS request: `kind`, its words after the id, and `data` behind them. Its answer is then in `answer`; false
 /// when none came, or it says the request failed.
-/// Safety: from netvsc_start only (one at a time).
+/// Safety: thread context, one at a time: netvsc_start, and then promisc, which netif_change_begin keeps to one.
 unsafe fn ask(raw: *mut Nic, kind: u32, words: Slice<u32>, data: Slice<u8>) -> bool {
     let n = Ptr.toBorrow(raw as *Nic);
     let page = SliceMut.fromRaw(n.control, 256);
@@ -280,13 +286,16 @@ unsafe fn ask(raw: *mut Nic, kind: u32, words: Slice<u32>, data: Slice<u8>) -> b
     page.fill(0);
     put32(page, 0, kind);
     put32(page, 4, truncate<u32>(length));
-    put32(page, 8, kind); // the request's id: one is in hand at a time, and no two of a kind follow a lost one
+    let count = borrow mut Ptr.toBorrowMut(raw).requests;
+    count = if (count == 0xffffffff) 1 else count + 1;
+    let id = count;
+    put32(page, 8, id); // one is in hand at a time, and an answer that comes too late is no other's
     for (i in 0..words.length) {
         put32(page, 12 + 4 * i, words[i]);
     }
     page[12 + 4 * words.length..length].copyFrom(data);
     n.controlSent.storeWith(0, StoreOrdering.SequentiallyConsistent);
-    n.request.storeWith(kind, StoreOrdering.SequentiallyConsistent);
+    n.request.storeWith(id, StoreOrdering.SequentiallyConsistent);
     let lock = borrow mut Ptr.toBorrowMut(raw).lock as *mut spinlock_t;
     let s = spin_lock_irqsave(lock);
     let sent = sendRndis(n, RNDIS_CONTROL, n.controlPa, truncate<u32>(length), CONTROL_ID);
@@ -549,7 +558,31 @@ unsafe fn release(nif: *mut netif) {
     let _ = nif;
 }
 
-static OPS: netif_ops = netif_ops { transmit: transmit, release: release, tx_pending: pending };
+/// Which frames the host hands over: false when it refuses, or does not answer.
+/// Safety: as ask.
+unsafe fn setFilter(raw: *mut Nic, wanted: u32) -> bool {
+    var word: [u8; 4] = [0; 4];
+    put32(mut word[..], 0, wanted);
+    let filter: [u32; 4] = [OID_PACKET_FILTER, 4, 20, 0];
+    return ask(raw, RNDIS_SET, filter[..], word[..]);
+}
+
+/// Frames for any address, or for this one alone (netif.h).
+/// Safety: as transmit; thread context; one call at a time (netif_change_begin), after setup.
+@callback
+unsafe fn promisc(nif: *mut netif, on: bool) -> i32 {
+    let raw = Ptr.toBorrow(nif as *netif).priv as *mut Nic;
+    if (setFilter(raw, if (on) FILTER | FILTER_ALL else FILTER)) {
+        return 0;
+    }
+    if (on) {
+        let _ = setFilter(raw, FILTER); // the host may have done it, and its answer been lost
+    }
+    return -EIO;
+}
+
+static OPS: netif_ops =
+    netif_ops { transmit: transmit, release: release, tx_pending: pending, promisc: promisc };
 
 // ---- Setting up ----
 
@@ -706,9 +739,7 @@ unsafe fn start(relid: u32, connection: u32) {
     if (query(raw, OID_LINK_SPEED, mut word[..])) {
         speed = get32(word[..], 0) / 10000;
     }
-    put32(mut word[..], 0, FILTER);
-    let filter: [u32; 4] = [OID_PACKET_FILTER, 4, 20, 0];
-    if (!ask(raw, RNDIS_SET, filter[..], word[..])) {
+    if (!setFilter(raw, FILTER)) {
         klog(KLOG_WARN, "netvsc: channel %u: the packet filter was refused\0".ptr as *CChar, relid);
         return;
     }

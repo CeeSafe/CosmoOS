@@ -108,6 +108,11 @@ as the buffer has, so the outbound ring keeps room for that many answers
 (`spare`) and transmit may not use it: an answer always fits. An adapter
 whose buffer has more pieces than half the ring could answer is refused.
 
+**Frames for others** (`promisc`, for a bridge: `netns.md`): the packet
+filter once more, with NDIS's promiscuous bit. The host obeys it only for an
+adapter with "MAC address spoofing" on, and without it also drops what goes
+out from another address; it does not say so.
+
 **The link** follows RNDIS's MEDIA_CONNECT and MEDIA_DISCONNECT.
 
 **What is trusted.** The host can already read and write the whole guest,

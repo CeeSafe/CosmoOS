@@ -34,6 +34,7 @@ extern "C" {
     fn m_adj(m: *mut mbuf, n: i32);
     fn m_append(m: *mut mbuf, src: *void, len: u32) -> i32;
     fn m_freem(m: *mut mbuf);
+    fn m_csum_complete(m: *mut mbuf) -> bool;
     fn netif_transmit(nif: *mut netif, m: *mut mbuf) -> i32;
     fn ipv4_input(nif: *mut netif, m: *mut mbuf);
     fn ipv6_input(nif: *mut netif, m: *mut mbuf);
@@ -61,8 +62,9 @@ const ETH_P_IPV6: u16 = 0x86DD;
 const M_BCAST: u32 = 4;
 const M_MCAST: u32 = 8;
 const NET_CSUM_TX: u16 = 3;
-/// kernel/errno.h's ENOMEM.
+/// kernel/errno.h's.
 const ENOMEM: i32 = 12;
+const EINVAL: i32 = 22;
 
 /// ether.h's eth_broadcast: the all-ones address.
 @export("eth_broadcast")
@@ -133,6 +135,12 @@ unsafe fn outputC(nif: *mut netif, packet: *mut mbuf, dst: *u8, etype: u16) -> i
     // Minimum frame size (60 bytes before the FCS): switches and virtual backends drop runts, and QEMU's user-mode
     // network is one of them.
     if (length < ETH_ZLEN) {
+        // A checksum left to the interface is finished before the padding is there: a device that takes the segment's
+        // length from the frame's (QEMU's 82576) would count the padding in it.
+        if ((Ptr.toBorrow(m as *mbuf).pkt.csum_flags & NET_CSUM_TX) != 0 && !m_csum_complete(m)) {
+            m_freem(m);
+            return -EINVAL;
+        }
         if (m_append(m, borrow ZEROS as *[u8; 60] as *void, ETH_ZLEN - length) != 0) {
             m_freem(m);
             return -ENOMEM;

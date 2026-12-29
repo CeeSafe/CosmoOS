@@ -29,6 +29,7 @@ quiet=''
 disks=''
 dvd=''
 switch=''
+spoof=''
 while [ $# -gt 0 ]; do
     case "$1" in
         --dir) dir="$2"; shift 2 ;;
@@ -42,7 +43,8 @@ while [ $# -gt 0 ]; do
         --disk) disks="${disks:+$disks,}$2"; shift 2 ;;   # a VHDX (Windows path) on the SCSI controller: storvsc (DRV-20)
         --dvd) dvd="$2"; shift 2 ;;   # an ISO (Windows path) in a SCSI DVD drive
         --switch) switch="$2"; shift 2 ;;   # a Hyper-V virtual switch to put a network adapter on: netvsc (DRV-22)
-        *) echo "usage: $0 [--dir WINDOWS_DIR] [--name VM] [--cpus N] [--memory GiB] [--no-build] [--disk VHDX]... [--dvd ISO] [--switch NAME] [--until REGEX] [--timeout S] [--quiet S]" >&2; exit 2 ;;
+        --mac-spoofing) spoof=1; shift ;;   # that adapter may use other addresses than its own: a guest on the LAN (netns.md)
+        *) echo "usage: $0 [--dir WINDOWS_DIR] [--name VM] [--cpus N] [--memory GiB] [--no-build] [--disk VHDX]... [--dvd ISO] [--switch NAME [--mac-spoofing]] [--until REGEX] [--timeout S] [--quiet S]" >&2; exit 2 ;;
     esac
 done
 [ -n "$until" ] && [ -z "$timeout" ] && timeout=600
@@ -61,9 +63,16 @@ ps1() { powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$
 cp tools/hyperv-vmx-run.ps1 "$wdir/"
 # The VM must be off before its disk is replaced: the script turns it off first, so stop it through a short run.
 powershell.exe -NoProfile -Command "Stop-VM -Name '$name' -TurnOff -Force -ErrorAction SilentlyContinue" >/dev/null 2>&1 || true
-qemu-img convert -f raw -O vhdx -o subformat=dynamic "$out/cosmoos.img" "$wdir/cosmoos.vhdx"
+# The old disk goes first: written over by WSL, one has come out with wrong bytes from the same place on every time.
+qemu-img convert -f raw -O vhdx -o subformat=dynamic "$out/cosmoos.img" "$out/cosmoos.vhdx"
+for try in 1 2 3 4; do
+    rm -f "$wdir/cosmoos.vhdx"
+    cp --sparse=never "$out/cosmoos.vhdx" "$wdir/cosmoos.vhdx" && sync && cmp "$out/cosmoos.vhdx" "$wdir/cosmoos.vhdx" && break
+    [ "$try" != 4 ] || { echo "FAIL the disk's copy in $dir is not what was copied" >&2; exit 1; }
+done
+rm -f "$out/cosmoos.vhdx"
 ps1 -Vhdx "$dir\\cosmoos.vhdx" -Log "$dir\\serial.log" -Name "$name" -Cpus "$cpus" ${memory:+-MemoryGB "$memory"} ${until:+-Until "$until"} ${timeout:+-TimeoutSec "$timeout"} ${quiet:+-QuietSec "$quiet"} \
-    ${disks:+-Disks "$disks"} ${dvd:+-Dvd "$dvd"} ${switch:+-Switch "$switch"}
+    ${disks:+-Disks "$disks"} ${dvd:+-Dvd "$dvd"} ${switch:+-Switch "$switch"} ${spoof:+-MacSpoofing}
 
 log="$out/hyperv-serial.log"
 tr -d '\r' < "$wdir/serial.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | grep -av '^\s*$' > "$log" || true

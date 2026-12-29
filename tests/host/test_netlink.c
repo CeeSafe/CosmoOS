@@ -256,6 +256,8 @@ int bridge_join(struct netif *b, struct netif *n);
 int bridge_join(struct netif *b, struct netif *n) { AND("join %u %u;", b->index, n->index); return g_no_port ? -ENOSPC : 0; }
 void bridge_part(struct netif *n);
 void bridge_part(struct netif *n) { AND("leave %u;", n->index); }
+void bridge_sweep(void);
+void bridge_sweep(void) { AND("sweep;"); }
 int netif_move(struct netif *n, uint32_t net, const char *name)
 {
     AND("move %u %u %s;", n->index, net, name != NULL ? name : "-");
@@ -760,7 +762,7 @@ static void test_links(void)
     attr(28, &fd, 4);
     text(3, "eth9");
     sent(&s);
-    EXPECT(did(&s, "move 2 5 eth9;") == 0);
+    EXPECT(did(&s, "move 2 5 eth9;sweep;") == 0);
     ask(SETLINK, ACK, link, 16);   /* it is not here any more */
     attr(19, &pid, 4);
     sent(&s);
