@@ -125,6 +125,7 @@ import install_test  # noqa: E402  (Boot, Fail, need, stage_install)
 import tlstest  # noqa: E402
 
 from install_test import Boot, Fail, need  # noqa: E402
+from nettest import free_port  # noqa: E402
 
 BLOB_SIZE = 1 << 20
 HOSTNAME = "cosmo-s1"   # what slirp's DHCP server names the machine on the net boot (option 12)
@@ -284,14 +285,6 @@ def console_jobs(b, results):
 
 
 WIN_ROWS, WIN_COLS = 37, 101
-
-
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
 
 def ssh_base(work, port, strict, key="id_ed25519"):
