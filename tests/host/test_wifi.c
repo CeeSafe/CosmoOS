@@ -176,12 +176,17 @@ int tcgetattr(int fd, struct termios *t)
     if (!g_terminal)
         return -1;
     memset(t, 0, sizeof(*t));
-    t->c_lflag = ICANON | (g_echo ? ECHO : 0);
+    t->c_lflag = g_echo ? ECHO | ICANON | ISIG : 0;
+    t->c_cc[VMIN] = 4;   /* whatever was left there */
     return 0;
 }
 int tcsetattr(int fd, int actions, const struct termios *t)
 {
-    EXPECT(fd == 0 && actions == TCSANOW && g_terminal && (t->c_lflag & ICANON) != 0);
+    /* The echo, the line at a time and the keys that are signals go off together, for a read of one key at a
+     * time, and come back together. */
+    const unsigned three = ECHO | ICANON | ISIG;
+    EXPECT(fd == 0 && actions == TCSANOW && g_terminal);
+    EXPECT((t->c_lflag & three) == three ? t->c_cc[VMIN] == 4 : (t->c_lflag & three) == 0 && t->c_cc[VMIN] == 1 && t->c_cc[VTIME] == 0);
     bool echo = (t->c_lflag & ECHO) != 0;
     if (g_echo && !echo)
         g_echo_off++;
@@ -435,6 +440,39 @@ static void test_join(void)
     EXPECT(run("join", "Home") == 0 && strcmp(g_cmds, "join 486f6d65 " PASS_HEX "\n") == 0);
     EXPECT(strcmp(g_err, "Passphrase for Home: \n") == 0 && g_echo_off == 1 && g_echo_back == 1);
     EXPECT(strstr(CONF->data, "\nnetwork 486f6d65 " PASS_HEX "\n") != NULL);
+    /* Typed as on any line of the terminal: a key taken back, the line begun again, the end of what is typed. */
+    fresh();
+    g_terminal = true;
+    g_typed = "wrong\x7f\x7f\x7f\x7f\x7f\x7f" "correct-horsx\x08" "e\n";
+    EXPECT(run("join", "Home") == 0 && strcmp(g_cmds, "join 486f6d65 " PASS_HEX "\n") == 0);
+    fresh();
+    g_terminal = true;
+    g_typed = "not this one\x15" "correct-horse\x04";
+    EXPECT(run("join", "Home") == 0 && strcmp(g_cmds, "join 486f6d65 " PASS_HEX "\n") == 0);
+    fresh();
+    g_terminal = true;   /* one too many, and one taken back: the longest */
+    g_typed = "0123456789012345678901234567890123456789012345678901234567890123\x7f\n";
+    EXPECT(run("join", "Home") == 0 && strlen(g_cmds) == 5 + 8 + 1 + 126 + 1);
+    /* Ctrl-C at the prompt gives it up: nothing is asked of the kernel, nothing kept, nothing said of lengths,
+     * and the terminal is as it was (run3 looks), which a signal that ended the program here would not leave. */
+    fresh();
+    g_terminal = true;
+    g_typed = "correct-ho\x03rse\n";
+    EXPECT(run("join", "Home") == 1 && g_cmds[0] == '\0' && strcmp(g_err, "Passphrase for Home: \n") == 0);
+    EXPECT(!CONF->there && g_echo_off == 1 && g_echo_back == 1 && g_typed[g_typed_at] == 'r');
+    g_typed = "\x1c";
+    EXPECT(run("join", "Home") == 1 && g_cmds[0] == '\0' && g_echo_back == 1);
+    /* With two adapters, the network is the one the first adapter hears: the kernel joins with that one. */
+    fresh();
+    g_terminal = true;
+    g_typed = "never-read\n";
+    g_state = ADAPTER "bss 00:1d:7e:aa:bb:01 11 -80 open join 3 43616665\n"
+              "wlan1 02:00:00:00:00:09 idle scans=0 error=0\n"
+              "bss 00:1d:7e:aa:bb:09 1 -40 wpa2 join 0 43616665\n"
+              "bss 00:1d:7e:aa:bb:02 36 -48 wpa2 join 0 486f6d65\n";
+    EXPECT(run("join", "Cafe") == 0 && strcmp(g_cmds, "join 43616665\n") == 0 && g_typed_at == 0);
+    EXPECT(run3("join", "Home", "correct-horse") == 1 && strcmp(g_cmds, "scan\n") == 0 &&
+           strcmp(g_err, "wifi: Home: no such network is in range\n") == 0);
     /* From a pipe: read the same way, with no terminal to change. */
     fresh();
     g_typed = "correct-horse";

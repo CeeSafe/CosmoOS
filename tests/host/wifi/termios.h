@@ -10,8 +10,11 @@ typedef unsigned tcflag_t;
 
 #define ECHO   COSMO_TTY_ECHO
 #define ICANON COSMO_TTY_ICANON
+#define ISIG   COSMO_TTY_ISIG
 
-#define NCCS 2
+#define VMIN  0
+#define VTIME 1
+#define NCCS  2
 
 struct termios {
     tcflag_t c_iflag;

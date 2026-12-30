@@ -564,8 +564,10 @@ gives, two adapters, lines that are no network's); refusals (usage, no
 node, no privilege, and each way a scan fails, after which what was
 heard before is still printed); joining (an open network and one with a
 passphrase, given, kept or asked for, with the terminal's echo off
-while it is typed and on again after, however the command ends; what is
-no passphrase; a network that is listened for first, is not there, or
+while it is typed and on again after, however the command ends; the keys
+of the prompt, erase, kill and end of input, and Ctrl-C, which gives the
+prompt up with the terminal as it was; with two adapters, only what the
+first heard; what is no passphrase; a network that is listened for first, is not there, or
 cannot be joined; the stronger of two access points that can be; each
 refusal of the kernel's in words, with nothing kept; sixteen kept and
 the seventeenth; a file that cannot be written; the service switched on

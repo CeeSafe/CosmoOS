@@ -19,8 +19,10 @@ All of it is in `userland/system/wifi.cee` ([the command](../userland/design.md)
 
 **`wifi join NAME [PASSPHRASE]`** reads the state, listens first when no access point of that name was heard, and
 decides from the state what the network wants: nothing, a passphrase, or more than this version can do, which is said
-before anything is asked. The passphrase is the one on the command line, or the one kept, or is asked for on the
-terminal, with the echo off from before the prompt until the line is read. Then one write of `join` to the node,
+before anything is asked. Only what the first adapter heard counts, since the kernel joins with the first adapter
+when none is named. The passphrase is the one on the command line, or the one kept, or is asked for on the
+terminal, with the echo off from before the prompt until the line is read; the keys are read one at a time there,
+so that Ctrl-C gives the prompt up and leaves the terminal as it was. Then one write of `join` to the node,
 which returns when the network is joined or will not be, and the kernel's errno is put in words.
 
 **Kept.** `/etc/wifi.conf`, mode 0600, written whole beside the old file and renamed over it: a line for each
@@ -56,6 +58,26 @@ that is new here.
 `test-net-login`, stage w, on a booted system without an adapter: `wifi up` does nothing and says nothing; `wifi join`
 and `wifi leave` say there is no adapter and keep nothing; the service's definition is where it should be; `wifi up`
 with a network kept is still status 0; `wifi forget` forgets once.
+
+## After review
+
+Two findings of the review on the pull request, both right, fixed in a commit after the first. Each was planted
+again in the fixed code and found by `tests/host/test_wifi.c`.
+
+- **Two adapters.** `wifi join NAME` looked for the network among what every adapter heard, and the kernel joins with
+  the first adapter. A network only the second adapter heard was asked for with the first: a passphrase was asked for
+  and the join then failed, or the wrong kind of network was assumed. Only the first adapter's part of the state is
+  read now. Test: two adapters, a name the first hears as open and the second as WPA2 (joined open, nobody asked), and
+  a name only the second hears (listened for, then "no such network is in range").
+- **Ctrl-C at the passphrase prompt.** The echo was off while the passphrase was typed, and Ctrl-C there ended the
+  program by a signal with the echo still off: the shell afterwards showed nothing that was typed. The prompt now
+  reads keys one at a time with the signal keys off (no `ICANON`, no `ISIG`), so Ctrl-C and Ctrl-\ are keys that give
+  the prompt up, with the terminal restored and nothing asked of the kernel or kept. The line's editing is the
+  prompt's own then: erase, kill (Ctrl-U) and the end of input (Ctrl-D), as the terminal has them. Test: each of
+  those keys, and that the three flags go off together and come back together.
+
+Found on the way and left as it is: `userland/lib/secret.c`, which the system's other prompts use and whose way this
+prompt followed, has the same gap (Ctrl-C there leaves the echo off). It is in main and no part of this work.
 
 ## Validation
 
