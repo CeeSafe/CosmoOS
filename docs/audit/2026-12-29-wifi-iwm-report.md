@@ -113,6 +113,32 @@ strength, an inner register written with the chip asleep, a channel's count wron
 when the chip dies, and the receive pointer not rounded to eight. The tests found ten. The eleventh changes nothing:
 the interrupt handler has masked them already. The twelfth was missed, and the simulated chip checks the pointer now.
 
+## After review
+
+Three findings of the review on the pull request, all right, fixed in a second commit. Each has a test that fails on
+the driver as it was (checked by running the new test against the first commit's `iwm.cee`).
+
+- **Memory freed that the chip might still write.** `stopDevice` says whether every transmit DMA channel went idle,
+  and `iwmRemove` keeps the DMA memory when it did not. The stops at a failed start and before a restart threw that
+  answer away and cleared `powered` and `dma`, so the stop at removal found nothing to ask, answered "idle", and the
+  memory was freed. A stop that could not see the channels idle is now remembered (`unstopped`) until a later stop
+  does see them idle, and every stop answers from that. Test (`test_remove`): the chip dies, the next scan's stop
+  finds the channels busy, the start then fails for want of the firmware's file, and removal keeps the memory; with a
+  successful start and a clean stop in between it is freed as before.
+- **No ordering between the stores to DMA memory and the register write that hands them over.** On AArch64 a store
+  to the command's buffer or its descriptor may still be on its way when the write to the chip's register is done
+  (the other drivers call `dma_sync_for_device` there, which is the barrier). `ordered()` does it before the command
+  queue's write pointer, before a piece of firmware's channel is enabled, and before the receive ring's write pointer
+  is moved. The simulated chip now refuses each of those three without an ordering since the last one (`bell()`),
+  which fails nearly every test on the old driver.
+- **The address told once.** A layer that could not make the interface when the driver told it the adapter's address
+  (no memory) was never told again, and the adapter stayed without an interface until the driver was loaded again.
+  The driver now tells it at every start until the layer has taken it (`addressed`). Test (`test_probe_failures`):
+  refused twice, then taken, then not told again.
+
+Checked again after the fix: `make host-test`, `make cee-check`, the analyzer gate, and the debug boots of both
+architectures.
+
 ## Validation
 
 Run where this was written, a four-CPU x86-64 Linux machine without KVM, with clang 18.1.3 and QEMU 10.0.13 built from
