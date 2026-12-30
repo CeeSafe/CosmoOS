@@ -1287,5 +1287,5 @@ from the stack. `m_csum_complete`'s export is in `mbuf_floor.c` with the
 other packet functions' since the Wi-Fi unit (`cksum_floor.c` held
 nothing else). A Wi-Fi adapter's driver uses `wlan_register`,
 `wlan_address`, `wlan_unregister`, `wlan_rx` and `wlan_scan_done`
-(`wlan_floor.c`), and
+(`netif_floor.c`), and
 `firmware_load` (docs/kernel/device/api.md).

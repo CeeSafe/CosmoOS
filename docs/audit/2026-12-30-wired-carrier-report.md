@@ -15,6 +15,9 @@ starts anew.
 `netif_set_carrier` is exported to modules. It returns at once when it is told what it knows; before, each call told
 rtnetlink's watchers that something had changed.
 
+**The C gate.** The export of `netif_set_carrier` is one more line of C: `wlan_floor.c`'s five exports moved into
+`netif_floor.c`, and the file is gone (one line less in all).
+
 ## What an independent review found, and is fixed here
 
 - `ena` and `gve` noted their link only after the flags were made, so they always registered without one, and DHCP
