@@ -299,6 +299,7 @@ struct Dev {
     since_ns: u64; // when it began
     scans: u32;    // finished ones
     error: i32;    // the last one's
+    ended: u32;    // and which that was: a program that waited for it reads its own scan's end, not a later one's
     heard: u64;    // frames that announced a network
     refused: u64;  // and frames that were neither that nor well formed
     count: usize;
@@ -313,7 +314,7 @@ fn noBss() -> wlan_bss => wlan_bss {
 
 @constant
 fn noDev() -> Dev => Dev {
-    used: false, arg: 0, ops: 0, nif: 0, mac: [0; 6], scanning: false, id: 0, since_ns: 0, scans: 0, error: 0,
+    used: false, arg: 0, ops: 0, nif: 0, mac: [0; 6], scanning: false, id: 0, since_ns: 0, scans: 0, error: 0, ended: 0,
     heard: 0, refused: 0, count: 0, bss: [noBss(); 32],
 };
 
@@ -330,6 +331,7 @@ fn clearDev(d: borrow mut Dev) {
     d.since_ns = 0;
     d.scans = 0;
     d.error = 0;
+    d.ended = 0;
     d.heard = 0;
     d.refused = 0;
     d.count = 0;
@@ -634,6 +636,7 @@ unsafe fn scanDone(index: u32, id: u32, status: i32) {
         d.scanning = false;
         d.scans += 1;
         d.error = status;
+        d.ended = id;
     }
     waitqueue_wake_all(changed());
 }
@@ -757,23 +760,35 @@ unsafe fn changedNow() {
 
 // ---- Commands ----
 
+/// How long ago `stamp` was at `now`: nothing when the stamp is the later one (timer.h's clock_delta_ns). It can be:
+/// a frame is stamped and a scan begun while another thread holds a `now` it read before, and two CPUs' clocks
+/// may differ. A plain subtraction there is an overflow, which in the kernel is a panic.
+fn since(now: u64, stamp: u64) -> u64 => if (now > stamp) now - stamp else 0;
+
 /// A scan that ran too long is over (SCAN_NS), whatever its driver says later. Under WLAN.
 fn expire(d: borrow mut Dev, now: u64) {
-    if (d.scanning && now - d.since_ns > SCAN_NS) {
+    if (d.scanning && since(now, d.since_ns) > SCAN_NS) {
         d.scanning = false;
         d.scans += 1;
         d.error = -ETIMEDOUT;
+        d.ended = d.id;
     }
 }
 
 /// Starts a scan on adapter `index`: 0 and its id in `id`, -ENODEV without that adapter, -EBUSY while it scans, or the
 /// driver's errno.
 /// Safety: thread context: the driver's function sleeps.
-unsafe fn startScan(index: usize, id: borrow mut u32) -> i32 {
+unsafe fn startScan(index: usize, id: borrow mut u32, name: Slice<u8>) -> i32 {
     var calls = CALLS.lock();
     let count = calls.data();
     *count = *count + 1;
     var req = wlan_scan { id: 0, ssid_len: 0, ssid: [0; 32], low_len: 0, low: [0; 24], high_len: 0, high: [0; 24] };
+    if (name.length != 0 && name.length <= 32) {
+        // A scan for one network asks for it by name on each channel: a network that keeps its name out of its
+        // beacons answers that, and no other question.
+        req.ssid_len = truncate<u8>(name.length);
+        req.ssid[0..name.length].copyFrom(name);
+    }
     req.low_len = rateElements(RATES_LOW[..], mut req.low[..]);
     req.high_len = rateElements(RATES_HIGH[..], mut req.high[..]);
     var arg: usize = 0;
@@ -808,6 +823,7 @@ unsafe fn startScan(index: usize, id: borrow mut u32) -> i32 {
             d.scanning = false;
             d.scans += 1;
             d.error = rc;
+            d.ended = req.id;
         }
     }
     return rc;
@@ -869,9 +885,9 @@ fn is(text: Slice<u8>, what: StringView) -> bool => text == what.bytes();
 /// or -EINTR when a signal ended the wait, which leaves the scan running. Without `wait` it returns once the scan has
 /// begun.
 /// Safety: thread context.
-unsafe fn scanNow(index: usize, wait: bool) -> i32 {
+unsafe fn scanNow(index: usize, wait: bool, name: Slice<u8>) -> i32 {
     var who = Waiter { index: index, id: 0 };
-    let rc = startScan(index, mut who.id);
+    let rc = startScan(index, mut who.id, name);
     if (rc != 0 || !wait) {
         return rc;
     }
@@ -889,8 +905,11 @@ unsafe fn scanNow(index: usize, wait: bool) -> i32 {
         d.scanning = false;
         d.scans += 1;
         d.error = -ETIMEDOUT;
+        d.ended = who.id;
     }
-    return if (d.id == who.id) d.error else 0;
+    // Its own scan's end, also when another program began the next scan before this one woke. Only when that next
+    // scan has ended too is this one's end no longer kept, and nothing is said of it.
+    return if (d.ended == who.id) d.error else 0;
 }
 
 /// A hexadecimal digit's value.
@@ -925,9 +944,9 @@ fn unhex(text: Slice<u8>, out: SliceMut<u8>) -> usize? {
 /// cannot, and of those the strongest. Also the adapter's address, which a station needs. False when none is heard.
 /// Safety: the clock is read, which any context may.
 fn findBss(index: usize, ssid: Slice<u8>, out: borrow mut wlan_bss, mac: borrow mut [u8; 6]) -> bool {
-    let now = unsafe { clock_now_ns() };
     var guard = WLAN.lock();
     let w = guard.data();
+    let now = unsafe { clock_now_ns() };
     let d = borrow w.devs[index];
     if (!d.used) {
         return false;
@@ -936,7 +955,7 @@ fn findBss(index: usize, ssid: Slice<u8>, out: borrow mut wlan_bss, mac: borrow 
     var found = false;
     for (k in 0..d.count) {
         let b = borrow d.bss[k];
-        if (now - b.seen_ns > BSS_AGE_NS || b.ssid[..b.ssid_len as usize] != ssid) {
+        if (since(now, b.seen_ns) > BSS_AGE_NS || b.ssid[..b.ssid_len as usize] != ssid) {
             continue;
         }
         let joinable = (b.flags & WLAN_BSS_JOINABLE) != 0;
@@ -988,7 +1007,8 @@ unsafe fn joinCommand(index: usize, ssidHex: Slice<u8>, passHex: Slice<u8>, wait
         if (!wait) {
             return -ENOENT;
         }
-        let rc = scanNow(index, true);
+        // For this network by name: one that keeps its name to itself is found by no other scan.
+        let rc = scanNow(index, true, ssid[..ssidLen]);
         if (rc != 0 && rc != -EBUSY) {
             return rc;
         }
@@ -1070,7 +1090,7 @@ unsafe fn command(line: *u8, len: usize, wait: bool) -> i32 {
         if (first.length != 0) {
             return -EINVAL;
         }
-        return scanNow(index, wait);
+        return scanNow(index, wait, first[..0]);
     }
     if (is(verb, "join")) {
         if (first.length == 0) {
@@ -1133,9 +1153,9 @@ unsafe fn report(buf: *mut u8, max: usize) -> usize {
     }
     var out = TextWriter.create(SliceMut.fromRaw(buf, max));
     var whole = 0usize; // the length after the last line that fitted
-    let now = clock_now_ns();
     var guard = WLAN.lock();
     let w = guard.data();
+    let now = clock_now_ns();
     for (i in 0..DEVS) {
         if (!w.devs[i].used) {
             continue;
@@ -1161,7 +1181,7 @@ unsafe fn report(buf: *mut u8, max: usize) -> usize {
         whole = out.length();
         for (k in 0..d.count) {
             let b = borrow d.bss[k];
-            if (now - b.seen_ns > BSS_AGE_NS) {
+            if (since(now, b.seen_ns) > BSS_AGE_NS) {
                 continue;
             }
             out.text("bss ");
@@ -1173,7 +1193,7 @@ unsafe fn report(buf: *mut u8, max: usize) -> usize {
             out.text(" ");
             out.text(securityName(b.security));
             out.text(if ((b.flags & WLAN_BSS_JOINABLE) != 0) " join " else " nojoin ");
-            out.decimal((now - b.seen_ns) / 1000000000);
+            out.decimal(since(now, b.seen_ns) / 1000000000);
             out.text(" ");
             if (b.ssid_len == 0) {
                 out.text("-");

@@ -70,9 +70,12 @@ void kmem_cache_free(struct kmem_cache *c, void *p)
     g_bufs -= p != NULL;
     free(p);
 }
+/* How many mutexes are held: the layer's, over each call of the driver, and under it the station's turn, over a
+ * command's join or leave and over the worker's handling of a frame or of the timers. */
+static unsigned g_mutexes;
 void mutex_init(struct mutex *m, const char *name) { (void)name; m->owner = NULL; }
-void mutex_lock(struct mutex *m) { EXPECT(m->owner == NULL); m->owner = (void *)1; }
-void mutex_unlock(struct mutex *m) { EXPECT(m->owner != NULL); m->owner = NULL; }
+void mutex_lock(struct mutex *m) { EXPECT(m->owner == NULL); m->owner = (void *)1; g_mutexes++; }
+void mutex_unlock(struct mutex *m) { EXPECT(m->owner != NULL); m->owner = NULL; g_mutexes--; }
 
 static uint64_t g_now = 1000000000ull;
 uint64_t clock_now_ns(void) { return g_now; }
@@ -187,9 +190,11 @@ static unsigned g_scans, g_tunes, g_assocs, g_drv_leaves;
 static uint16_t g_aid;
 static int g_tune_rc, g_assoc_rc, g_tx_rc;
 static int g_cookie;
+void wlan_sta_gone(uint32_t index);
+static bool g_gone_in_assoc;
 static int drv_scan(void *arg, const struct wlan_scan *req)
 {
-    EXPECT(arg == &g_cookie);
+    EXPECT(arg == &g_cookie && g_mutexes == 1);
     g_asked = *req;
     g_scans++;
     return 0;
@@ -197,18 +202,22 @@ static int drv_scan(void *arg, const struct wlan_scan *req)
 static int drv_join(void *arg, const struct wlan_join *req)
 {
     EXPECT(arg == &g_cookie && harness_locks_held() == 0);   /* a driver may sleep here */
+    EXPECT(g_mutexes == 2);   /* and nobody else's join, leave or frame is in the middle of this one */
     g_tuned = *req;
     g_tunes++;
     return g_tune_rc;
 }
 static int drv_assoc(void *arg, const struct wlan_assoc *req)
 {
-    EXPECT(arg == &g_cookie);
+    EXPECT(arg == &g_cookie && harness_locks_held() == 0 && g_mutexes == 2);
     g_aid = req->aid;
     g_assocs++;
+    /* The adapter is unregistered while the driver sleeps here: what the layer does to the station then. */
+    if (g_gone_in_assoc)
+        wlan_sta_gone(0);
     return g_assoc_rc;
 }
-static void drv_leave(void *arg) { EXPECT(arg == &g_cookie); g_drv_leaves++; }
+static void drv_leave(void *arg) { EXPECT(arg == &g_cookie && g_mutexes == 2); g_drv_leaves++; }
 static int drv_tx(void *arg, const uint8_t *frame, uint32_t len)
 {
     EXPECT(arg == &g_cookie && len >= 24 && len <= sizeof(g_sent[0].frame));
@@ -315,6 +324,20 @@ static void beacon(bool secure, const uint8_t *rsn, size_t rsn_len)
     ie(50, more, 4);
     if (secure)
         ie(48, rsn, rsn_len);
+    deliver();
+}
+/* A beacon (0x80) or a probe response (0x50) of the open network with `name`, which may be none. */
+static void announce(uint8_t fc0, const uint8_t *to, const char *name, size_t n)
+{
+    static const uint8_t rates[8] = { 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 };
+    uint8_t stamp[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    header(fc0, 0, to, g_aa, g_aa);
+    put(stamp, 8);
+    put16(100);
+    put16(CAP_ESS | CAP_SHORT_SLOT);
+    ie(0, name, n);
+    ie(1, rates, 8);
+    ie(3, &g_channel, 1);
     deliver();
 }
 static void auth_answer(uint16_t status)
@@ -1375,6 +1398,80 @@ static void test_almost(void)
     end();
 }
 
+/* What the review of the pull request found. */
+static void named_and_done(void)
+{
+    /* The scan asked for the network by its name, and the network, which keeps its name out of its beacons,
+     * answers that. */
+    EXPECT(g_asked.ssid_len == 8 && memcmp(g_asked.ssid, "CosmoNet", 8) == 0);
+    announce(0x50, g_spa, "CosmoNet", 8);
+    g_while_waiting = NULL;
+    wlan_scan_done(0, g_asked.id, 0);
+}
+static void test_review(void)
+{
+    begin();
+    /* A frame that waited for the worker while its network was left and joined again is the earlier try's: it
+     * does not answer the new try's question. */
+    ask(false);
+    auth_answer(0);
+    EXPECT(say("leave") > 0);
+    ask(false);
+    work();
+    EXPECT(g_nsent == 1 && g_assocs == 0 && strstr(link_line(), "joining") != NULL && strstr(link_line(), " dropped=1 ") != NULL);
+    auth_answer(0);
+    work();
+    EXPECT(g_nsent == 2 && g_sent[1].frame[0] == 0x00);
+    /* The adapter goes while the driver is told of the association: nothing is joined, and no link comes up. */
+    g_gone_in_assoc = true;
+    assoc_answer(0, 1);
+    work();
+    g_gone_in_assoc = false;
+    EXPECT(g_assocs == 1 && !g_carrier && g_carrier_changes == 0 && wlan_sta_settled(0) == -ENOTCONN);
+    EXPECT(strstr(link_line(), "joined") == NULL);
+    end();
+
+    /* A join that cannot begin leaves the driver as a join that ended does: it is told to leave, when it refused
+     * and when it agreed and the first request could not be sent. */
+    begin();
+    beacon(false, NULL, 0);
+    g_tune_rc = -EIO;
+    EXPECT(say("join " NAME) == -EIO && g_tunes == 1 && g_drv_leaves == 1 && wlan_sta_settled(0) == -EIO);
+    g_tune_rc = 0;
+    g_tx_rc = -ENOBUFS;
+    EXPECT(say("join " NAME) == -ENOBUFS && g_tunes == 2 && g_drv_leaves == 2 && g_nsent == 0);
+    g_tx_rc = 0;
+    end();
+
+    /* A clock that is behind a stamp (another CPU's, or one read before the lock was had) is no time passed, and
+     * nothing worse: for the network looked for among those heard, and for the joined network's last beacon. */
+    begin();
+    beacon(false, NULL, 0);
+    g_now -= 2 * SECOND;
+    g_nsent = 0;
+    EXPECT(say("join " NAME) > 0 && g_tunes == 1 && g_nsent == 1);
+    take();
+    EXPECT(wlan_sta_settled(0) == 1 && g_carrier);
+    g_now += 5 * SECOND;
+    beacon(false, NULL, 0);
+    g_now -= SECOND;
+    work();
+    EXPECT(wlan_sta_settled(0) == 1 && g_carrier);
+    g_now += SECOND;
+    end();
+
+    /* A network that keeps its name to itself: a program that waits for the join has it looked for by name. */
+    begin();
+    announce(0x80, g_all, "", 0);
+    EXPECT(say("join " NAME) == -ENOENT && g_scans == 0);   /* without waiting: not heard, and no scan */
+    g_nonblock = false;
+    g_while_waiting = named_and_done;
+    EXPECT(say("join " NAME) == -ETIMEDOUT);   /* found, asked, and nobody plays the access point here */
+    EXPECT(g_scans == 1 && g_tunes == 1 && memcmp(g_tuned.bssid, g_aa, 6) == 0);
+    g_nonblock = true;
+    end();
+}
+
 static const struct host_test tests[] = {
     { "wlansta: an open network", test_open },
     { "wlansta: WPA2, frame by frame against the model", test_model },
@@ -1385,6 +1482,7 @@ static const struct host_test tests[] = {
     { "wlansta: more frames than it holds", test_flood },
     { "wlansta: a program that waits", test_waiting },
     { "wlansta: frames that are almost right", test_almost },
+    { "wlansta: what the review found", test_review },
 };
 
 int main(void)

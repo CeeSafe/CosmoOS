@@ -206,6 +206,23 @@ void *dma_alloc(struct device *dev, size_t size, dma_addr_t *out, unsigned flags
     }
     abort();
 }
+/* The CPU's stores to a piece of DMA memory are ordered before the register write that tells the chip of them. The
+ * simulated chip takes a doorbell only after one (bell() below); `g_unordered` is the test's own mistake to plant. */
+static bool g_ordered;
+static unsigned g_orders;
+void dma_sync_for_device(struct device *dev, dma_addr_t dma, size_t len, enum dma_dir dir)
+{
+    (void)dev;
+    EXPECT(dir == DMA_BIDIRECTIONAL);
+    for (unsigned i = 0; i < DMA_MAX; i++) {
+        if (g_dma[i].va != NULL && g_dma[i].dma == dma && g_dma[i].size == len) {
+            g_ordered = true;
+            g_orders++;
+            return;
+        }
+    }
+    EXPECT(!"dma_sync_for_device of what is no allocation of the driver's");
+}
 void dma_free(struct device *dev, size_t size, void *va, dma_addr_t dma)
 {
     (void)dev;
@@ -1232,7 +1249,7 @@ static void command(const uint8_t *cmd, uint32_t total, unsigned idx)
         uint32_t action = len == 36 ? r32(p + 4) : 0;
         if (action == 1) {
             if (r32(p) != 0 || r32(p + 8) != 0 || r32(p + 12) != 0 || r32(p + 24) != 1 || p[32] != 1 || p[33] != 0 ||
-                r16(p + 34) != (0x1 | 0x2 | 0x800) || !S.net.sta || S.net.te || r32(p + 28) != 4 * r32(p + 16) ||
+                r16(p + 34) != (0x1 | 0x2 | 0x800) || !S.net.sta || S.net.te || r32(p + 16) != r32(p + 28) / 4 ||
                 r32(p + 20) != 0)
                 sim_bad("the time to join in", r32(p + 28));
             S.net.te_delay = r32(p + 16);
@@ -1405,6 +1422,16 @@ uint32_t sim_rd32(const void *a, uint64_t off)
     }
 }
 
+/* The chip is told to read the driver's memory: the stores to it were ordered first, since the last time. */
+static void bell(const char *what, uint32_t v)
+{
+    if (!g_ordered) {
+        fprintf(stderr, "iwm sim: %s handed over with its memory not ordered first (0x%x)\n", what, v);
+        g_bad++;
+    }
+    g_ordered = false;
+}
+
 /* A piece of firmware goes from the driver's memory into the chip's. */
 static void load_piece(void)
 {
@@ -1517,6 +1544,7 @@ void sim_wr32(const void *a, uint64_t off, uint32_t v)
         if ((v >> 8) < 31 && (v & 0xff) == 0)
             S.queue_placed[v >> 8] = true;
         if ((v >> 8) == 0 && S.program != 0 && (v & 0xff) != S.cmd_read) {
+            bell("a command", v);
             if (!awake())
                 sim_bad("a command sent while the chip may sleep", v);
             if (*prph(SCD_TXFACT) != 0xff || (*prph(SCD_EN_CTRL) & 1) == 0 ||
@@ -1526,6 +1554,7 @@ void sim_wr32(const void *a, uint64_t off, uint32_t v)
             S.kick_to = v & 0xff;
         }
         if ((v >> 8) == 5 && S.program != 0 && (v & 0xff) != S.net.tx_read) {
+            bell("a frame", v);
             if (*prph(SCD_TXFACT) != 0xff || !S.queue_enabled[5])
                 sim_bad("a frame sent with the scheduler or its queue off", *prph(SCD_TXFACT));
             tx_take(v & 0xff);
@@ -1539,9 +1568,14 @@ void sim_wr32(const void *a, uint64_t off, uint32_t v)
         /* The chip takes receive buffers back eight at a time: a place that is no multiple of eight is none. */
         if (off == FH_RSCSR_CHNL0_WPTR && (v % 8 != 0 || v >= 256))
             sim_bad("the receive ring's write pointer", v);
+        /* (0 is the ring's reset, written with its channel off: nothing is handed over.) */
+        if (off == FH_RSCSR_CHNL0_WPTR && v != 0)
+            bell("receive buffers", v);
         S.reg[off / 4] = v;
-        if (off == FH_TCSR_CONFIG(9) && (v & 0x80000000u) != 0)
+        if (off == FH_TCSR_CONFIG(9) && (v & 0x80000000u) != 0) {
+            bell("a piece of firmware", v);
             load_piece();
+        }
         return;
     }
 }
@@ -2302,6 +2336,17 @@ static void test_probe_failures(void)
     g_address_rc = -ENOMEM;
     EXPECT(probe() == 0 && scan() == 0 && logged("no interface for the adapter (-12)"));
     check_running();
+    EXPECT(g_addressed == 1);
+    /* It is told again the next time the chip is started, until it takes the address: then no more. */
+    for (int round = 0; round < 3; round++) {
+        S.scanning = false;
+        cause(INT_BIT_SW_ERR);
+        run();
+        g_address_rc = round == 0 ? -ENOMEM : 0;
+        EXPECT(scan() == 0 && g_addressed == (round == 2 ? 3u : 2u + (unsigned)round));
+        EXPECT(memcmp(g_address, g_mac, 6) == 0);
+    }
+    check_running();
     teardown();
 }
 
@@ -2345,6 +2390,26 @@ static void test_goes_on(void)
     teardown();
 }
 
+/* The state a driver keeps with its DMA memory stays allocated for good: the test holds on to each, so that the
+ * leak check counts none of them. */
+static void *g_kept_state[4];
+static unsigned g_kept_states;
+static void keep_state(void) { g_kept_state[g_kept_states++ % 4] = g_pdev.dev.drvdata; }
+
+/* The test's own clean-up of what the driver rightly kept. */
+static void release_kept(void)
+{
+    for (unsigned i = 0; i < DMA_MAX; i++) {
+        if (g_dma[i].va != NULL) {
+            free(g_dma[i].va);
+            g_dma[i].va = NULL;
+            g_dma_live--;
+        }
+    }
+    g_kmallocs = 0;
+    g_maps = 0;   /* the registers stay mapped with it */
+}
+
 /* Removed while it scans: nothing goes up after the layer was told; a chip whose DMA does not stop keeps its
  * memory. */
 static void test_remove(void)
@@ -2357,21 +2422,46 @@ static void test_remove(void)
     teardown();
     EXPECT(g_frames == 0 && g_dones == 0 && !g_dma_retained);
 
+    /* The stop that could not see the DMA stopped was an earlier one: the chip died, the next scan stopped it
+     * before starting it again, its channels did not go idle, and the start then failed (no firmware file). The
+     * stop at removal finds the chip powered down and nothing to ask, and the memory is kept all the same. */
     setup();
     EXPECT(probe() == 0 && scan() == 0);
     S.tx_busy = true;
+    S.scanning = false;
+    cause(INT_BIT_SW_ERR);
+    run();
+    g_file_rc = -ENOENT;
+    EXPECT(scan() == -ENOENT);
+    S.tx_busy = false;
+    keep_state();
+    g_driver->remove(&g_pdev);
+    EXPECT(g_unregistered == 1 && g_dma_retained && logged("retaining DMA memory") && g_bad == 0);
+    release_kept();
+    iwm_module_shutdown();
+    /* Unless a later start set the DMA up again and its stop saw every channel idle. */
+    setup();
+    EXPECT(probe() == 0 && scan() == 0);
+    S.tx_busy = true;
+    S.scanning = false;
+    cause(INT_BIT_SW_ERR);
+    run();
+    g_file_rc = -ENOENT;
+    EXPECT(scan() == -ENOENT);
+    S.tx_busy = false;
+    g_file_rc = 0;
+    EXPECT(scan() == 0);
+    teardown();
+    EXPECT(!g_dma_retained);
+
+    setup();
+    EXPECT(probe() == 0 && scan() == 0);
+    S.tx_busy = true;
+    keep_state();
     g_driver->remove(&g_pdev);
     EXPECT(g_unregistered == 1 && g_dma_retained && logged("retaining DMA memory"));
     EXPECT(g_dma_live == 57 && !S.msi_enabled && g_pdev.dev.drvdata == NULL && g_bad == 0);
-    /* The test's own clean-up of what the driver rightly kept. */
-    for (unsigned i = 0; i < DMA_MAX; i++) {
-        if (g_dma[i].va != NULL) {
-            free(g_dma[i].va);
-            g_dma[i].va = NULL;
-            g_dma_live--;
-        }
-    }
-    g_kmallocs = 0;
+    release_kept();
     iwm_module_shutdown();
 }
 
@@ -3006,6 +3096,27 @@ static void test_join_failures(void)
     teardown();
 }
 
+/* What a beacon says is anybody's to say: the longest interval a network can announce, the highest DTIM count and
+ * period, and an access point's clock about to wrap. The sums the firmware is told wrap as iwm(4)'s do; done with
+ * checked arithmetic, the first of them is a kernel panic that any transmitter in range can cause. */
+static void test_beacon_extremes(void)
+{
+    uint8_t f[128];
+    setup();
+    EXPECT(probe() == 0);
+    net_low();
+    g_join.interval = 65535;
+    EXPECT(join() == 0 && g_bad == 0);
+    g_stamp = 0xfffffff0u;
+    hear_status(f, beacon_of(f, AP, 0xffffffffffffff00ull, 255, 255), 6, 50, 0, 3, 0);
+    EXPECT(assoc(5) == 0 && g_bad == 0 && S.net.assoc);
+    const uint8_t *m = S.net.mac_cmd;
+    const uint32_t off = (uint32_t)(255ull * 65535 * 1024);   /* 0xfbfc0400: what is left of it in 32 bits */
+    EXPECT(r32(m + 100) == 1 && r32(m + 104) == 0xfffffff0u + off && r32(m + 108) == 0xffffff00u + off);
+    EXPECT(r32(m + 112) == 0 && r32(m + 116) == 65535 && r32(m + 124) == 65535u * 255 && r32(m + 140) == 0xfffffff0u);
+    teardown();
+}
+
 static const struct host_test tests[] = {
     { "iwm: found and removed, never started", test_probe },
     { "iwm: the first scan starts the chip", test_first_scan },
@@ -3019,6 +3130,7 @@ static const struct host_test tests[] = {
     { "iwm: joins that are refused, and the other band", test_join_refused },
     { "iwm: the queue of frames", test_frames },
     { "iwm: a step of a join that fails", test_join_failures },
+    { "iwm: a beacon whose numbers are the largest there are", test_beacon_extremes },
     { "iwm: where iwm(4) goes on", test_goes_on },
     { "iwm: failures in probe", test_probe_failures },
     { "iwm: remove", test_remove },
