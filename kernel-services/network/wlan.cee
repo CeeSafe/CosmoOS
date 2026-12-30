@@ -91,6 +91,7 @@ extern "C" {
 
     @effects(sleep)
     fn netif_register(nif: *mut netif) -> i32;
+    fn netif_set_up(nif: *mut netif, up: bool);
     @effects(sleep)
     fn netif_unregister(nif: *mut netif);
     @effects()
@@ -410,8 +411,11 @@ fn known(mac: borrow [u8; 6]) -> bool {
     return false;
 }
 
-/// Makes adapter `index`'s interface, wlanN, with `address` and no link: 0 and the interface in `out`, -ENOMEM, or
-/// netif_register's errno.
+/// Makes adapter `index`'s interface, wlanN, with `address` and no link, and sets it up as an Ethernet driver sets
+/// its own up: without a link that is dormant (netif.h's NETIF_DORMANT), and the link that a join brings makes it up
+/// and asks for its address. (Left down, as it was, a network joined had a link and no address: nothing here or in
+/// `wifi` set the interface up, and an `ifconfig wlan0 up` after the join kicked a DHCP client that was not there.)
+/// 0 and the interface in `out`, -ENOMEM, or netif_register's errno.
 /// Safety: thread context: netif_register may sleep.
 unsafe fn makeNif(index: usize, address: [u8; 6], out: borrow mut usize) -> i32 {
     let made = Box.createIn(KernelHeap {}, Wnif { index: index });
@@ -435,6 +439,7 @@ unsafe fn makeNif(index: usize, address: [u8; 6], out: borrow mut usize) -> i32 
                 let failed: Box<Wnif, KernelHeap> = Box.fromRaw(raw);
                 return rc;
             }
+            netif_set_up(nif, true); // dormant until a network is joined
             *out = nif as usize;
             return 0;
         }

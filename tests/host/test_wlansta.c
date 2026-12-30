@@ -94,6 +94,7 @@ int netif_register(struct netif *nif)
     return 0;
 }
 void netif_unregister(struct netif *nif) { EXPECT(nif == g_nif); g_unregistered++; }
+void netif_set_up(struct netif *nif, bool up) { EXPECT(nif == g_nif && up); }
 void kobject_get(struct kobject *obj) { EXPECT((struct netif *)obj == g_nif && g_refs > 0); g_refs++; }
 void kobject_put(struct kobject *obj)
 {

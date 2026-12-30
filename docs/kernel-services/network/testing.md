@@ -1339,7 +1339,7 @@ meanwhile instead of sleeping. Ten tests:
 - **no adapter**: an empty state, `-ENODEV` for a scan, and what a
   driver says of an adapter that is not there is dropped;
 - **an adapter comes and goes**: `wlan0` with no link and DHCP waiting
-  for one, a second adapter, no third, the first's place free again when
+  for one, set up when it is made (`tools/wlan-up-probe.py`), a second adapter, no third, the first's place free again when
   it has gone, no memory left by an interface the stack refused;
 - **commands**: what is one, with spaces, tabs and ends of line, and
   what is none;

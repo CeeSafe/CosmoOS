@@ -652,7 +652,8 @@ meanwhile. A passphrase on the command line can be read by whoever may
 list processes while the command runs; asked for, it cannot. `wifi
 leave` leaves the network. Once the interface has a link, the kernel's
 DHCP client configures it as it does a cable's
-(docs/kernel-services/network/design.md).
+(docs/kernel-services/network/design.md): the interface is set up when
+it is made, so no `ifconfig wlan0 up` is needed.
 
 **Kept.** A network that was joined is kept in `/etc/wifi.conf`, which is
 root's alone (mode 0600), the last joined first, sixteen at most:
