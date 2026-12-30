@@ -246,7 +246,9 @@ for one whose link comes and goes (design.md, "A link that comes and
 goes"). Off: an up interface becomes dormant and loses its neighbours and
 its routers' IPv6 addresses. On: a dormant one becomes up, and where it
 configures itself its IPv4 address is asked for anew
-(`dhcp_client_restart`, or the configuration `netif_register` put off).
+(`dhcp_client_restart`, or the configuration `netif_register` put off),
+which is done for one that is set down as well: it stays down, and
+`netif_set_up(true)` kicks the client.
 Thread context; sleeps. Not exported to modules: a Wi-Fi driver's link is
 reported by the kernel's Wi-Fi layer.
 

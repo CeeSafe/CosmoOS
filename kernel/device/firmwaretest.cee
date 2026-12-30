@@ -30,6 +30,11 @@ extern "C" {
     fn vfs_open(start: *mut vnode, path: *CChar, flags: u32, mode: u32, out: *mut *mut file) -> i32;
     @effects(sleep, alloc)
     fn vfs_truncate(start: *mut vnode, path: *CChar, size: u64) -> i32;
+    @cvalue("VNODE_FIFO")
+    const VNODE_FIFO: u32 = 4;
+    @effects(sleep, alloc)
+    fn vfs_mknod(start: *mut vnode, path: *CChar, mode: u32, kind: u32, out: *mut *mut vnode) -> i32;
+    fn vnode_put(vn: *mut vnode);
     @effects(sleep, alloc)
     fn file_write(f: *mut file, buf: *void, len: usize) -> i64;
     fn file_put(f: *mut file);
@@ -143,6 +148,17 @@ unsafe fn checks() -> StringView {
     let directory = refusal(c("selftest.d\0"));
     if (vfs_rmdir(none, c("/lib/firmware/selftest.d\0")) != 0 || directory != -EISDIR) {
         return "a directory was not -EISDIR\0";
+    }
+    // A named pipe under the name: refused as what is no file, without being opened. Opened, it would wait for a
+    // writer that never comes, and this test would not return.
+    var pipe = 0 as *mut vnode;
+    if (vfs_mknod(none, c("/lib/firmware/selftest.fifo\0"), 0x180, VNODE_FIFO, borrow mut pipe as *mut *mut vnode) != 0) {
+        return "the test's named pipe could not be made\0";
+    }
+    vnode_put(pipe);
+    let piped = refusal(c("selftest.fifo\0"));
+    if (vfs_unlink(none, c("/lib/firmware/selftest.fifo\0")) != 0 || piped != -EISDIR) {
+        return "a named pipe was not -EISDIR\0";
     }
     if (writeFile(c("/lib/firmware/selftest.bin\0"), 0) != 0 || refusal(c("selftest.bin\0")) != -EINVAL) {
         return "an empty file was not -EINVAL\0";

@@ -61,6 +61,23 @@ carries its comment. `python3 scripts/cee-share.py --gate c28ac20`: no tree has 
   self-test, and then fails the markers of NVMe, the IOMMU and the virtualization tests. The runs below used QEMU
   10.0.13, built from its source.
 
+## After review
+
+Two findings of the review on the pull request, both right. The pull request was merged before they were read, so
+they are fixed in one that follows it.
+
+- **A link that comes while the interface is set down.** `netif_set_carrier(true)` asked for the address only of a
+  dormant interface, and `netif_set_up(true)` only kicks a client that is there. An interface that joined its network
+  while it was set down therefore had no DHCP client when it was set up, and never an address. The address is now
+  asked for when the link comes, set up or not (nothing is sent while it is down; setting it up kicks the client, as
+  for an interface registered down with a link). Test: `test_carrier` in `tests/host/test_netif.c`, which fails on
+  the code as it was (no client is started).
+- **A name under /lib/firmware that is no file.** `firmware_load` opened the name and looked at what it was after.
+  A named pipe's open waits for a writer, so a pipe under a firmware's name made the driver's start wait for ever.
+  The name is now looked up first and only a regular file is opened. Test: the kernel self-test `firmware` makes a
+  named pipe under /lib/firmware and expects `-EISDIR`. (On the code as it was the load waits in the pipe's open:
+  read from the code, not run, since that boot would not come back.)
+
 ## Tests
 
 `tests/host/test_wpa_crypto.c`, in `make host-test`, ten tests:

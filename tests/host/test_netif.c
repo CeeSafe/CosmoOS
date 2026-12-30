@@ -619,13 +619,16 @@ static void test_carrier(void)
     netif_set_carrier(nif, true);
     EXPECT(g_seen[24] == 3 && g_seen[8] == 1 && nif->ip4.addr == 0x0f02000a);
 
-    /* Set down while there is no link, it is down, and a link does not bring it up. */
+    /* Set down while there is no link, it is down, and a link does not bring it up. Its address is the link's
+     * all the same: a client it has starts over, and the address set by hand stays. */
     netif_set_carrier(nif, false);
     netif_set_up(nif, false);
     EXPECT((nif->flags & state) == NETIF_NOCARRIER);
     netif_set_carrier(nif, true);
     EXPECT((nif->flags & state) == 0);
-    EXPECT(g_seen[24] == 3);
+    EXPECT(g_seen[24] == 4 && g_seen[8] == 1 && nif->ip4.addr == 0x0f02000a);
+    netif_set_carrier(nif, true);   /* told again, nothing again */
+    EXPECT(g_seen[24] == 4);
     /* Set up with a link it is up at once, as an interface that never spoke of its link is. */
     netif_set_up(nif, true);
     EXPECT((nif->flags & state) == NETIF_UP);
@@ -638,6 +641,18 @@ static void test_carrier(void)
     netif_unregister(nif);
     netif_set_carrier(nif, true);
     EXPECT((nif->flags & (state | NETIF_GONE)) == NETIF_GONE);
+
+    /* The link comes while the interface is down, and it is set up after: the address is asked for when the link
+     * comes (nothing is sent until it is up), and setting it up kicks that client. Asked for only by a dormant
+     * interface, it had no client then and none after, and never an address. */
+    nif = carrier_nif("wlan0", NETIF_AUTOCONF | NETIF_NOCARRIER);
+    memset(g_seen, 0, sizeof(g_seen));
+    EXPECT(netif_register(nif) == 0 && g_seen[8] == 0);
+    netif_set_carrier(nif, true);
+    EXPECT((nif->flags & state) == 0 && g_seen[24] == 1 && g_seen[8] == 1 && g_seen[10] == 0);
+    netif_set_up(nif, true);
+    EXPECT((nif->flags & state) == NETIF_UP && g_seen[8] == 1 && g_seen[10] == 1);
+    netif_unregister(nif);
 
     /* One registered as up without a link is dormant; a boot's own address is given when the link comes, not DHCP's. */
     nif = carrier_nif("wlan0", NETIF_AUTOCONF | NETIF_NOCARRIER | NETIF_UP);

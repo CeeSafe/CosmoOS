@@ -1133,7 +1133,12 @@ their own:
   running DHCP client is stopped, the address given up, and a new client
   discovers (`dhcp_client_restart`); with no client and no address the
   boot's own address or DHCP is taken as at registration. An address set
-  by hand stays.
+  by hand stays. An interface that is set down when its link comes has
+  its address asked for in the same way, and stays down: nothing is sent
+  until it is set up, and `netif_set_up(true)` kicks the client then, as
+  it does for an interface that was registered down with a link. (Were it
+  asked only of a dormant interface, one whose link came while it was
+  down would have no client to kick, and no address ever.)
 - **Registration without a link** asks for no address, so no DISCOVER is
   lost on a link that is not there, and the boot does not wait ten
   seconds (`dhcp_boot_wait`) for an interface that has joined nothing.
