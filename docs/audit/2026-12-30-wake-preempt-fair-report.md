@@ -53,9 +53,11 @@ IA32_TSC_ADJUST for guests, not tried.
   an idle processor none was, and that test alone fails (1 of 566).
 - `tools/wake-fair-probe.py`, debug boots: x86-64 with two and four processors (566 self-tests) and AArch64 with two
   (548) pass.
-- Before `sched-wake-spread` was rewritten, with the same scheduler: x86-64 with one processor passes, so does
-  `make test-chaos`, and with the old rule (`--old`) `sched-wake-fair` alone fails. The test's first form judged where the
-  woken thread ended, which also hangs on whose tick comes first: 6 of 10 with two processors, just its limit.
+- The same version: x86-64 with one processor, `make test-chaos`, release boots of both architectures, the host tests,
+  and `analyze` for both pass. The rest of the matrix was not run by hand.
+- With the old rule (`--old`) `sched-wake-fair` alone fails; run before `sched-wake-spread` was rewritten. That test's
+  first form judged where the woken thread ended, which also hangs on whose tick comes first: 6 of 10 with two
+  processors, just its limit.
 
 **The C gate.** `policy_rr.c`'s accessor of one field is gone, for the declarations and the test's entry.
 
