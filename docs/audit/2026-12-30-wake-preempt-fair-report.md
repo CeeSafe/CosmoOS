@@ -32,10 +32,9 @@ probably for the receiving host's disk. Not looked into.
 That was the first version. The same trial with the version after the review (below): 293 s and 295 s, the guest still
 for 244 ms, no session lost anything. One guest that already ran on the receiving host complained: its Linux found that
 reading its HPET took 0.4 ms, more than the 0.1 ms it allows, marked its TSC unstable and went on with the HPET as its
-clock. A read of the HPET leaves the guest, and takes 0.17 ms on this nested host with nothing else going on. That a
-wake now interrupts a guest at any moment can make such a delay likelier; it was seen in one of the two trials with this
-change and in none of the one with main, which does not settle it. Backlog VIRT-25 has the cure: a guest that is given
-IA32_TSC_ADJUST does not compare its TSC with the HPET.
+clock. A read of the HPET leaves the guest: the one next to it, in the same check, took 0.17 ms. That a wake now interrupts a guest at any moment can make such a delay likelier; it was seen in one of the two trials with this
+change and in none of the one with main, which does not settle it. Backlog VIRT-25 has the likely cure,
+IA32_TSC_ADJUST for guests, not tried.
 
 ## What an independent review found, and is changed here
 
@@ -48,7 +47,14 @@ IA32_TSC_ADJUST does not compare its TSC with the HPET.
 
 - `sched-wake-fair`: a thread that always wants to run wakes one that slept, on its own processor, 50 times. 50 of 50
   ran before the wake returned; with the old rule none did.
-@@TESTS@@
+- `sched-wake-spread`: a thread that computes wakes another on its own processor while one is idle, 10 times. All 10 were
+  left to the idle processor, in three boots with two processors, one with four and one on AArch64. Without the look for
+  an idle processor none was, and that test alone fails (1 of 566).
+- `tools/wake-fair-probe.py`, debug boots: x86-64 with two and four processors (566 self-tests) and AArch64 with two
+  (548) pass.
+- Before `sched-wake-spread` was rewritten, with the same scheduler: x86-64 with one processor passes, so does
+  `make test-chaos`, and with the old rule (`--old`) `sched-wake-fair` alone fails. The test's first form judged where the
+  woken thread ended, which also hangs on whose tick comes first: 6 of 10 with two processors, just its limit.
 
 **The C gate.** `policy_rr.c`'s accessor of one field is gone, for the declarations and the test's entry.
 
