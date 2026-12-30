@@ -26,7 +26,7 @@ $(COSMO_KEYDIR)/secureboot.key $(COSMO_KEYDIR)/secureboot.cer &: $(ROOT)/scripts
 	$(Q)PYTHON=$(PYTHON) $(ROOT)/scripts/devkey.sh ensure-secureboot $(COSMO_KEYDIR)
 endif
 
-MODULES := hello virtio virtio_blk virtio_scsi virtio_rng virtio_console virtio_net virtio_gpu nvme e1000e alx rtl8168 rtl8125 vmxnet3 igb ena gve hda xhci usb_storage usb_hub usb_audio usb_ether usb_hid ahci cosmotest cosmotest_dep cosmotest_fail
+MODULES := hello virtio virtio_blk virtio_scsi virtio_rng virtio_console virtio_net virtio_gpu nvme e1000e alx rtl8168 rtl8125 vmxnet3 igb ena gve iwm hda xhci usb_storage usb_hub usb_audio usb_ether usb_hid ahci cosmotest cosmotest_dep cosmotest_fail
 
 MODULE_hello_SRCS          := modules/hello/hello.c
 MODULE_virtio_SRCS         := drivers/virtio/virtio.c drivers/virtio/virtqueue.c drivers/virtio/virtq_used.c drivers/virtio/virtio_pci.c
@@ -46,6 +46,7 @@ MODULE_igb_SRCS            := drivers/network/igb.c   # generated from igb.cee (
 MODULE_hda_SRCS            := drivers/audio/hda.c   # generated from hda.cee
 MODULE_ena_SRCS            := drivers/network/ena.c   # generated from ena.cee (scripts/cee-gen.py)
 MODULE_gve_SRCS            := drivers/network/gve.c   # generated from gve.cee (scripts/cee-gen.py)
+MODULE_iwm_SRCS            := drivers/network/iwm.c   # generated from iwm.cee (scripts/cee-gen.py)
 MODULE_xhci_SRCS           := drivers/usb/usb.c drivers/usb/usb_config.c drivers/usb/usb_desc.c drivers/usb/xhci.c drivers/usb/xhci_ep.c drivers/usb/xhci_handoff.c
 MODULE_usb_storage_SRCS    := drivers/usb/usb_storage.c
 MODULE_usb_hid_SRCS        := drivers/usb/usb_hid.c   # generated from usb_hid.cee (scripts/cee-gen.py)
@@ -77,6 +78,7 @@ MODULE_ARCHIVE_ENTRIES := \
 	modules/hda.ko=$(MODULE_OUT)/hda.ko \
 	modules/ena.ko=$(MODULE_OUT)/ena.ko \
 	modules/gve.ko=$(MODULE_OUT)/gve.ko \
+	modules/iwm.ko=$(MODULE_OUT)/iwm.ko \
 	modules/xhci.ko=$(MODULE_OUT)/xhci.ko \
 	modules/usb_storage.ko=$(MODULE_OUT)/usb_storage.ko \
 	modules/usb_hub.ko=$(MODULE_OUT)/usb_hub.ko \
@@ -91,7 +93,7 @@ MODULE_ARCHIVE_ENTRIES := \
 # Driver modules written in CeeSafe (roadmap 2.0 SA4; drivers/ceesafe/README.md): their C is generated
 # (scripts/cee-gen.py's MODULES), and each also links CeeSafe's runtime and the driver floor, compiled once here with
 # the module flags.
-CEE_MODULES := virtio_rng virtio_scsi alx rtl8168 rtl8125 vmxnet3 igb ena gve hda usb_audio usb_ether usb_hid
+CEE_MODULES := virtio_rng virtio_scsi alx rtl8168 rtl8125 vmxnet3 igb ena gve iwm hda usb_audio usb_ether usb_hid
 CEE_MODULE_COMMON_OBJS := $(call objs_of,drivers/ceesafe/ceesafe_rt_core.c drivers/ceesafe/driver_floor.c)
 $(eval $(call compile_rules,$(CEE_MODULE_COMMON_OBJS),MODULE_CFLAGS))
 $(foreach m,$(CEE_MODULES),$(eval MODULE_$(m)_LINK := $(CEE_MODULE_COMMON_OBJS)))

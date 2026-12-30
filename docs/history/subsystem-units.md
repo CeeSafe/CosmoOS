@@ -5824,3 +5824,14 @@ See the [history index](README.md).
     which is all a boot can test: QEMU has none.
   - `cksum_floor.c`'s one export moved into `mbuf_floor.c`: the CeeSafe rule's offset for `wlan_floor.c`.
   - Report: `docs/audit/2026-12-29-wifi-scan-report.md`.
+- **Wi-Fi: the Intel 3160's driver, scanning** (2026-12-29, `wifi-iwm`):
+  - The third unit of DRV-48: `drivers/network/iwm.cee`, module `iwm`, for `8086:08b3` and `8086:08b4`, after OpenBSD's
+    `iwm(4)` and FreeBSD's.
+  - Probe maps the chip and registers the adapter without an address. The first scan reads `/lib/firmware/iwm-3160-17`
+    (Intel's file, which the images do not carry), runs the init program for the address and the channels and again for
+    the calibration, then the regular program, and has the chip scan; frames heard go to `wlan_rx`.
+  - A firmware file that expects what the driver does not do is refused with a line that says what. A firmware or
+    hardware error, or the radio's switch, stops the chip; the next scan starts it again.
+  - `test_iwm` (11 tests) against a simulated chip that runs a made firmware file, and with Intel's own file when
+    `COSMO_IWM_FIRMWARE` names it. QEMU has no such adapter, and the laptop's has not run it yet.
+  - Report: `docs/audit/2026-12-29-wifi-iwm-report.md`.
