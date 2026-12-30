@@ -348,6 +348,8 @@ bool selftest_file_read_filled(const char **reason);   /* a large read of a file
 bool selftest_cache_limits(const char **reason);   /* ramfs page budget, global limit with reclaim */
 bool selftest_cache_budget_race(const char **reason);   /* the budget admission under concurrent misses */
 bool selftest_crc32c(const char **reason);
+bool selftest_wpa_crypto(const char **reason);   /* kernel/security/wpatest.cee: SHA-1, HMAC, PBKDF2, AES, CCM, the key wrap */
+bool selftest_firmware(const char **reason);     /* kernel/device/firmwaretest.cee: firmware_load */
 
 /* Phase 7: kernel-services/filesystem/cosmofs/cosmofstest_*.cee */
 bool selftest_pool(const char **reason);

@@ -1072,11 +1072,55 @@ static void test_mtu(void)
     g_benching = false;
 }
 
+/* dhcp_client_restart, which a link that returns calls: the lease may be another network's, so the address is given up
+ * and the client asks from the start. Without a client nothing is done. */
+static void test_restart(void)
+{
+    g_rng = SEED;
+    fz_net_init();
+    size_t baseline = fz_allocs_live();
+    g_benching = true;   /* the digest is not this test's */
+    setup(1);
+    struct netif *nif = &g_f[0].nif;
+    struct ipv4_route_info r[4];
+    static struct dhcp_lease_info l[DHCP_MAX_CLIENTS];
+    unsigned clients = dhcp_lease_list(l, DHCP_MAX_CLIENTS);
+    EXPECT(nif->ip4.addr != 0 && g_running[0] && !g_running[1]);
+
+    EXPECT(!dhcp_client_restart(&g_f[1].nif));   /* no client: none is made */
+    EXPECT(dhcp_lease_list(l, DHCP_MAX_CLIENTS) == clients);
+
+    /* With a lease: the address goes at once, the one client is still the only one, and it sends a DISCOVER that names
+     * no address and has a new number. */
+    uint8_t xid[4];
+    memcpy(xid, g_seen[0].xid, 4);
+    memset(&g_seen[0], 0, sizeof(g_seen[0]));
+    EXPECT(dhcp_client_restart(nif));
+    EXPECT(nif->ip4.addr == 0 && nif->ip4.mask == 0 && nif->ip4.gateway == 0);
+    EXPECT(dhcp_lease_list(l, DHCP_MAX_CLIENTS) == clients);
+    fz_run_work();
+    EXPECT(g_seen[0].any && g_seen[0].type == DHCP_DISCOVER && g_seen[0].ciaddr == 0);
+    EXPECT(memcmp(xid, g_seen[0].xid, 4) != 0);
+    EXPECT(leased(r, 4) == 0);   /* and takes the lease it is offered */
+
+    /* While it is still asking: the same. */
+    EXPECT(dhcp_client_restart(nif));
+    fz_run_work();
+    EXPECT(dhcp_client_restart(nif));
+    fz_run_work();
+    EXPECT(nif->ip4.addr == 0 && g_seen[0].type == DHCP_DISCOVER);
+    EXPECT(dhcp_lease_list(l, DHCP_MAX_CLIENTS) == clients);
+    EXPECT(leased(r, 4) == 0);
+    teardown(baseline);
+    g_benching = false;
+}
+
 static const struct host_test tests[] = {
     { "dhcp digest", test_digest },
     { "dhcp mtu", test_mtu },
     { "dhcp stop race", test_stop_race },
     { "dhcp routes", test_routes },
+    { "dhcp restart", test_restart },
 };
 
 int main(void)

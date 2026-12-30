@@ -118,6 +118,7 @@ removing or changing one bumps the version.
 | Scheduling and time | `thread_create`, `thread_exit`, `thread_join`, `thread_sleep_ns`, `sched_yield`, `sched_block_current` (with `waitqueue_init`, `waitqueue_prepare`, `waitqueue_finish`, `waitqueue_wake_all`: what the `wait_event` macro expands to, exported for the xhci port worker), `arch_percpu_get` (what `this_cpu()` and `preemptible()` inline to: usb_storage asks whether a submit may run recovery), `clock_now_ns`, `ndelay`, `udelay`, `timer_setup`, `timer_start`, `timer_cancel`, `timer_cancel_sync`, and since milestone 9 `completion_init`, `complete`, `completion_done`, `wait_for_completion`, `cpu_count`, `arch_cpu_id` |
 | Lifetime (`kernel/quiesce.h`, `kernel/interrupt.h`, `kernel/object.h`) | `synchronize_quiesce`, `call_quiesce`, `quiesce_read_lock_debug`, `quiesce_read_unlock_debug`, `synchronize_irq`, `interrupt_unregister_sync`, `kobject_init`, `kobject_get`, `kobject_tryget`, `kobject_put_and_lock`, `kobject_release_final`, `kobject_put`, `kobject_refcount` |
 | Device model (`kernel/device.h`) | `bus_register`, `bus_find`, `device_setup`, `device_release_static`, `device_add_resource`, `device_resource`, `device_register`, `device_unregister`, `driver_register`, `driver_unregister`, `device_map_mmio`, `device_unmap_mmio`, `device_find`, `device_for_each`, `device_count` |
+| Firmware (`kernel/firmware.h`) | `firmware_load`, `firmware_release`: the file `/lib/firmware/<name>`, whole, for a device that runs its maker's program (docs/kernel/device/design.md, "Firmware files") |
 | DMA (`kernel/dma.h`) | `dma_alloc`, `dma_free`, `dma_map`, `dma_unmap`, `dma_mappable`, `dma_sync_for_device`, `dma_sync_for_cpu`, `dma_set_mask` |
 | IOMMU (`kernel/iommu.h`) | `iommu_present`, `iommu_get_stats` — a module never maps by itself: the DMA API does it for the device's domain |
 | PCI (`drivers/pci.h`) | `pci_bus`, `pci_register_driver`, `pci_unregister_driver`, `pci_cfg_read8/16/32`, `pci_cfg_write8/16/32`, `pci_enable_device`, `pci_map_bar`, `pci_io_bar_usable`, `pci_io_read`, `pci_io_write`, `pci_find_capability`, `pci_msix_enable`, `pci_msix_request`, `pci_msix_release`, `pci_msix_disable`, `pci_msi_enable`, `pci_msi_disable`, `pci_device_count`, `pci_device_at`, `pci_find_device` |
@@ -139,7 +140,7 @@ panic path's `virtq_add_panic` and `virtq_pop_panic`; debug builds add
 `virtio_gpu` resolve by declaring `deps = "virtio"`; the loader
 resolves a foreign symbol only from a declared dependency (invariant
 M3), and a module cannot be unloaded while a dependant holds it. In
-total the tree carries 252 `EXPORT_SYMBOL` lines
+total the tree carries 263 `EXPORT_SYMBOL` lines
 (`git grep '^EXPORT_SYMBOL(' -- '*.c'`, debug-only ones included).
 
 Semantics are those of the headers the symbols come from

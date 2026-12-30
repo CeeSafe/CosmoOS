@@ -1,0 +1,576 @@
+// aes.cee - AES-128 (FIPS 197), CCM (NIST SP 800-38C, RFC 3610) and the AES key wrap (RFC 3394), in CeeSafe. Its C
+// interface is generated from its exports: kernel/include/kernel/aes.h.
+//
+// For Wi-Fi's WPA2: CCMP protects each frame with AES-128 in CCM (IEEE 802.11-2020, 12.5.3), and an access point hands
+// over the group's key wrapped with RFC 3394 (12.7.2). Storage and everything else here use ChaCha20-Poly1305
+// (chacha20.h), which needs no care to be safe in software; a new use should take that.
+//
+// No table and no branch that a secret selects. A software AES is usually either slow or a look-up in a table by a
+// secret byte, whose time tells the byte to whoever shares the cache. This one is neither: it is bit-sliced. The sixteen
+// bytes of a block are held as eight 16-bit rows of bits, row j having bit j of every byte, so a step of the cipher is
+// the same and, or and xor for all sixteen bytes at once. The S-box is what it is defined as, the inverse in GF(2^8)
+// then an affine map: x^254 by four multiplications and seven squarings of the eight rows. A 32-bit word holds two
+// blocks' rows side by side, so two blocks cost what one does, and CCM has two to do for every sixteen bytes: one for
+// the counter and one for the MAC.
+//
+// Pure: no allocation, no locks, no globals. tests/host/test_wpa_crypto.c checks it against the standards' own vectors.
+
+@header("kernel/string.h")
+extern "C" {
+    fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
+}
+
+/// A key, expanded: the eleven round keys, each as eight rows of bits with the same key in both halves.
+@repr(C)
+struct aes128_key {
+    rk: [u32; 88];
+}
+
+const BLOCK: usize = 16;
+const ALL: u32 = 0xffffffff;
+
+/// Two blocks as eight rows: bit `i` of row `j` is bit `j` of `a[i]`, and bit `16 + i` is that of `b[i]`.
+fn pack(a: Slice<u8>, b: Slice<u8>) -> [u32; 8] {
+    var rows = [0u32; 8];
+    for (i in 0..BLOCK) {
+        let x = a[i] as u32;
+        let y = b[i] as u32;
+        let at = truncate<u32>(i);
+        for (j in 0..8usize) {
+            let bit = truncate<u32>(j);
+            rows[j] |= (((x >> bit) & 1) << at) | (((y >> bit) & 1) << (at + 16));
+        }
+    }
+    return rows;
+}
+
+fn unpack(rows: borrow [u32; 8], a: SliceMut<u8>, b: SliceMut<u8>) {
+    for (i in 0..BLOCK) {
+        let at = truncate<u32>(i);
+        var x: u32 = 0;
+        var y: u32 = 0;
+        for (j in 0..8usize) {
+            let bit = truncate<u32>(j);
+            x |= ((rows[j] >> at) & 1) << bit;
+            y |= ((rows[j] >> (at + 16)) & 1) << bit;
+        }
+        a[i] = truncate<u8>(x);
+        b[i] = truncate<u8>(y);
+    }
+}
+
+/// The fifteen rows of a product, brought back to eight by x^8 = x^4 + x^3 + x + 1.
+fn reduce(c: borrow mut [u32; 15]) -> [u32; 8] {
+    var k: usize = 14;
+    while (k >= 8) {
+        let t = c[k];
+        c[k - 4] ^= t;
+        c[k - 5] ^= t;
+        c[k - 7] ^= t;
+        c[k - 8] ^= t;
+        k -= 1;
+    }
+    return [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+}
+
+/// The product in GF(2^8) of every byte of `a` with the byte of `b` in its place.
+fn multiply(a: borrow [u32; 8], b: borrow [u32; 8]) -> [u32; 8] {
+    var c = [0u32; 15];
+    for (i in 0..8usize) {
+        for (j in 0..8usize) {
+            c[i + j] ^= a[i] & b[j];
+        }
+    }
+    return reduce(borrow mut c);
+}
+
+/// Every byte's square: squaring spreads the bits out, since the cross terms come twice.
+fn square(a: borrow [u32; 8]) -> [u32; 8] {
+    var c = [0u32; 15];
+    for (i in 0..8usize) {
+        c[i * 2] = a[i];
+    }
+    return reduce(borrow mut c);
+}
+
+/// Every byte's inverse, 0 for 0: x^254.
+fn invert(x: borrow [u32; 8]) -> [u32; 8] {
+    let x2 = square(x);
+    let x3 = multiply(borrow x2, x);
+    let x6 = square(borrow x3);
+    let x12 = square(borrow x6);
+    let x15 = multiply(borrow x12, borrow x3);
+    let x30 = square(borrow x15);
+    let x60 = square(borrow x30);
+    let x120 = square(borrow x60);
+    let x240 = square(borrow x120);
+    let x252 = multiply(borrow x240, borrow x12);
+    return multiply(borrow x252, borrow x2);
+}
+
+/// SubBytes: the inverse, then the affine map (FIPS 197, 5.1.1).
+fn subBytes(s: borrow mut [u32; 8]) {
+    let v = invert(s);
+    for (i in 0..8usize) {
+        s[i] = v[i] ^ v[(i + 4) % 8] ^ v[(i + 5) % 8] ^ v[(i + 6) % 8] ^ v[(i + 7) % 8];
+    }
+    s[0] ^= ALL; // 0x63
+    s[1] ^= ALL;
+    s[5] ^= ALL;
+    s[6] ^= ALL;
+}
+
+/// InvSubBytes: the affine map's inverse, then the inverse (5.3.2).
+fn invSubBytes(s: borrow mut [u32; 8]) {
+    var t = [0u32; 8];
+    for (i in 0..8usize) {
+        t[i] = s[(i + 2) % 8] ^ s[(i + 5) % 8] ^ s[(i + 7) % 8];
+    }
+    t[0] ^= ALL; // 0x05
+    t[2] ^= ALL;
+    let v = invert(borrow t);
+    for (i in 0..8usize) {
+        s[i] = v[i];
+    }
+}
+
+/// ShiftRows: byte `r + 4c` of a block is in row `r` of column `c`, and row `r` turns by `r` columns, so within each
+/// half of a word the bits of row `r` turn by `4r` places.
+fn shiftRows(s: borrow mut [u32; 8]) {
+    for (j in 0..8usize) {
+        let x = s[j];
+        let r1 = x & 0x22222222;
+        let r2 = x & 0x44444444;
+        let r3 = x & 0x88888888;
+        s[j] = (x & 0x11111111) | ((r1 >> 4) & 0x0fff0fff) | ((r1 << 12) & 0xf000f000) | ((r2 >> 8) & 0x00ff00ff) |
+            ((r2 << 8) & 0xff00ff00) | ((r3 >> 12) & 0x000f000f) | ((r3 << 4) & 0xfff0fff0);
+    }
+}
+
+fn invShiftRows(s: borrow mut [u32; 8]) {
+    for (j in 0..8usize) {
+        let x = s[j];
+        let r1 = x & 0x22222222;
+        let r2 = x & 0x44444444;
+        let r3 = x & 0x88888888;
+        s[j] = (x & 0x11111111) | ((r1 << 4) & 0xfff0fff0) | ((r1 >> 12) & 0x000f000f) | ((r2 << 8) & 0xff00ff00) |
+            ((r2 >> 8) & 0x00ff00ff) | ((r3 << 12) & 0xf000f000) | ((r3 >> 4) & 0x0fff0fff);
+    }
+}
+
+/// MixColumns: each byte becomes 2a + 3b + c + d of its column from itself downwards, which is 2(a + b) + b + c + d
+/// (5.1.3). The byte below is one bit along within a column's four, and doubling moves a row up, bit 7 coming back by
+/// the field's polynomial.
+fn mixColumns(s: borrow mut [u32; 8]) {
+    var t = [0u32; 8];
+    var rest = [0u32; 8];
+    for (j in 0..8usize) {
+        let x = s[j];
+        let below = ((x >> 1) & 0x77777777) | ((x << 3) & 0x88888888);
+        let two = ((x >> 2) & 0x33333333) | ((x << 2) & 0xcccccccc);
+        let three = ((x >> 3) & 0x11111111) | ((x << 1) & 0xeeeeeeee);
+        t[j] = x ^ below;
+        rest[j] = below ^ two ^ three;
+    }
+    s[0] = t[7] ^ rest[0];
+    s[1] = t[0] ^ t[7] ^ rest[1];
+    s[2] = t[1] ^ rest[2];
+    s[3] = t[2] ^ t[7] ^ rest[3];
+    s[4] = t[3] ^ t[7] ^ rest[4];
+    s[5] = t[4] ^ rest[5];
+    s[6] = t[5] ^ rest[6];
+    s[7] = t[6] ^ rest[7];
+}
+
+fn addRoundKey(s: borrow mut [u32; 8], k: borrow aes128_key, round: usize) {
+    for (j in 0..8usize) {
+        s[j] ^= k.rk[round * 8 + j];
+    }
+}
+
+/// Two blocks through the cipher, each in place.
+fn encryptPair(k: borrow aes128_key, a: borrow mut [u8; 16], b: borrow mut [u8; 16]) {
+    var s = pack(a[..], b[..]);
+    addRoundKey(borrow mut s, k, 0);
+    for (round in 1..10usize) {
+        subBytes(borrow mut s);
+        shiftRows(borrow mut s);
+        mixColumns(borrow mut s);
+        addRoundKey(borrow mut s, k, round);
+    }
+    subBytes(borrow mut s);
+    shiftRows(borrow mut s);
+    addRoundKey(borrow mut s, k, 10);
+    unpack(borrow s, mut a[..], mut b[..]);
+    s.fill(0);
+}
+
+/// Two blocks back through it (5.3). MixColumns' inverse is MixColumns three times more: four of them change nothing.
+fn decryptPair(k: borrow aes128_key, a: borrow mut [u8; 16], b: borrow mut [u8; 16]) {
+    var s = pack(a[..], b[..]);
+    addRoundKey(borrow mut s, k, 10);
+    var round: usize = 9;
+    while (round >= 1) {
+        invShiftRows(borrow mut s);
+        invSubBytes(borrow mut s);
+        addRoundKey(borrow mut s, k, round);
+        mixColumns(borrow mut s);
+        mixColumns(borrow mut s);
+        mixColumns(borrow mut s);
+        round -= 1;
+    }
+    invShiftRows(borrow mut s);
+    invSubBytes(borrow mut s);
+    addRoundKey(borrow mut s, k, 0);
+    unpack(borrow s, mut a[..], mut b[..]);
+    s.fill(0);
+}
+
+/// The key expansion (5.2): 176 bytes, each word the one four before it xor the one before, which every fourth time is
+/// turned by a byte, put through the S-box and given the round's constant.
+fn expand(k: borrow mut aes128_key, key: Slice<u8>) {
+    var bytes = [0u8; 176];
+    bytes[..BLOCK].copyFrom(key);
+    var rcon: u32 = 1;
+    var at: usize = BLOCK;
+    while (at < 176) {
+        var t: [u8; 4] = [bytes[at - 4], bytes[at - 3], bytes[at - 2], bytes[at - 1]];
+        if (at % BLOCK == 0) {
+            var word = [0u8; 16];
+            word[0] = t[1];
+            word[1] = t[2];
+            word[2] = t[3];
+            word[3] = t[0];
+            var s = pack(word[..], word[..]);
+            subBytes(borrow mut s);
+            var other = [0u8; 16];
+            unpack(borrow s, mut word[..], mut other[..]);
+            t = [word[0] ^ truncate<u8>(rcon), word[1], word[2], word[3]];
+            rcon = (rcon << 1) ^ (if ((rcon & 0x80) != 0) 0x11b else 0);
+            word.fill(0);
+            other.fill(0);
+            s.fill(0);
+        }
+        for (i in 0..4usize) {
+            bytes[at + i] = bytes[at + i - BLOCK] ^ t[i];
+        }
+        t.fill(0);
+        at += 4;
+    }
+    for (round in 0..11usize) {
+        let rows = pack(bytes[round * BLOCK..round * BLOCK + BLOCK], bytes[round * BLOCK..round * BLOCK + BLOCK]);
+        for (j in 0..8usize) {
+            k.rk[round * 8 + j] = rows[j];
+        }
+    }
+    bytes.fill(0);
+}
+
+/// Safety: `k` is writable; `key` has 16 readable bytes.
+@export("aes128_set_key")
+unsafe fn setKey(k: *mut aes128_key, key: *u8) {
+    expand(Ptr.toBorrowMut(k), Slice.fromRaw(key, BLOCK));
+}
+
+/// Safety: `k` was set; `block` has 16 writable bytes, which are encrypted in place.
+@export("aes128_encrypt")
+unsafe fn encrypt(k: *aes128_key, block: *mut u8) {
+    let data = SliceMut.fromRaw(block, BLOCK);
+    var a = [0u8; 16];
+    var b = [0u8; 16];
+    a[..].copyFrom(data);
+    encryptPair(Ptr.toBorrow(k), borrow mut a, borrow mut b);
+    data.copyFrom(a[..]);
+    a.fill(0);
+    b.fill(0);
+}
+
+/// Safety: `k` was set; `block` has 16 writable bytes, which are decrypted in place.
+@export("aes128_decrypt")
+unsafe fn decrypt(k: *aes128_key, block: *mut u8) {
+    let data = SliceMut.fromRaw(block, BLOCK);
+    var a = [0u8; 16];
+    var b = [0u8; 16];
+    a[..].copyFrom(data);
+    decryptPair(Ptr.toBorrow(k), borrow mut a, borrow mut b);
+    data.copyFrom(a[..]);
+    a.fill(0);
+    b.fill(0);
+}
+
+// --- CCM ---------------------------------------------------------------------------------------------------------
+
+/// CCM's limits here: a nonce of 7 to 13 bytes, which leaves 8 to 2 for a message's length; a tag of 4 to 16 bytes,
+/// even; associated data shorter than 0xff00 bytes, whose length then takes two (RFC 3610, 2.2).
+fn ccmFits(nonceLen: usize, aadLen: usize, n: usize, tagLen: usize) -> bool {
+    if (nonceLen < 7 || nonceLen > 13 || tagLen < 4 || tagLen > 16 || tagLen % 2 != 0 || aadLen >= 0xff00) {
+        return false;
+    }
+    let lengthBytes = 15 - nonceLen;
+    return lengthBytes >= 8 || (n >> truncate<u32>(lengthBytes * 8)) == 0;
+}
+
+/// The counter block `index` (RFC 3610, 2.3): the length field's size, the nonce, the index.
+fn counterBlock(nonce: Slice<u8>, index: u64) -> [u8; 16] {
+    var a = [0u8; 16];
+    let lengthBytes = 15 - nonce.length;
+    a[0] = truncate<u8>(lengthBytes - 1);
+    a[1..1 + nonce.length].copyFrom(nonce);
+    for (i in 0..lengthBytes) {
+        a[15 - i] = if (i < 8) truncate<u8>(index >> truncate<u32>(i * 8)) else 0;
+    }
+    return a;
+}
+
+/// The MAC over the first block and the associated data, and the counter block 0 encrypted, which hides the tag.
+fn ccmStart(
+    k: borrow aes128_key, nonce: Slice<u8>, aad: Slice<u8>, n: usize, tagLen: usize, x: borrow mut [u8; 16],
+    s0: borrow mut [u8; 16],
+) {
+    var first = counterBlock(nonce, n as u64);
+    first[0] |= truncate<u8>((if (aad.length != 0) 64 else 0) + (tagLen - 2) / 2 * 8);
+    x[..].copyFrom(first[..]);
+    let zero = counterBlock(nonce, 0);
+    s0[..].copyFrom(zero[..]);
+    encryptPair(k, x, s0);
+    if (aad.length == 0) {
+        return;
+    }
+    // The data's length in two bytes, the data, and zeros to the end of a block.
+    var unused = [0u8; 16];
+    x[0] ^= truncate<u8>(aad.length >> 8);
+    x[1] ^= truncate<u8>(aad.length);
+    var at: usize = 2;
+    for (i in 0..aad.length) {
+        x[at] ^= aad[i];
+        at += 1;
+        if (at == BLOCK) {
+            encryptPair(k, x, borrow mut unused);
+            at = 0;
+        }
+    }
+    if (at != 0) {
+        encryptPair(k, x, borrow mut unused);
+    }
+    unused.fill(0);
+}
+
+/// Encrypts `data` in place and writes its tag.
+fn ccmSeal(k: borrow aes128_key, nonce: Slice<u8>, aad: Slice<u8>, data: SliceMut<u8>, tag: SliceMut<u8>) {
+    var x = [0u8; 16];
+    var s0 = [0u8; 16];
+    ccmStart(k, nonce, aad, data.length, tag.length, borrow mut x, borrow mut s0);
+    var done: usize = 0;
+    var index: u64 = 1;
+    while (done < data.length) {
+        let take = if (data.length - done < BLOCK) data.length - done else BLOCK;
+        var stream = counterBlock(nonce, index);
+        for (i in 0..take) {
+            x[i] ^= data[done + i];
+        }
+        encryptPair(k, borrow mut x, borrow mut stream);
+        for (i in 0..take) {
+            data[done + i] ^= stream[i];
+        }
+        stream.fill(0);
+        done += take;
+        index += 1;
+    }
+    for (i in 0..tag.length) {
+        tag[i] = x[i] ^ s0[i];
+    }
+    x.fill(0);
+    s0.fill(0);
+}
+
+/// Decrypts `data` in place and says whether `tag` is its tag; if it is not, `data` is zeros.
+fn ccmOpen(k: borrow aes128_key, nonce: Slice<u8>, aad: Slice<u8>, data: SliceMut<u8>, tag: Slice<u8>) -> bool {
+    var x = [0u8; 16];
+    var s0 = [0u8; 16];
+    ccmStart(k, nonce, aad, data.length, tag.length, borrow mut x, borrow mut s0);
+    // The counter's block is needed before the MAC's, so each pass encrypts this block's MAC and the next one's counter.
+    var stream = counterBlock(nonce, 1);
+    var unused = [0u8; 16];
+    if (data.length != 0) {
+        encryptPair(k, borrow mut stream, borrow mut unused);
+    }
+    var done: usize = 0;
+    var index: u64 = 2;
+    while (done < data.length) {
+        let take = if (data.length - done < BLOCK) data.length - done else BLOCK;
+        for (i in 0..take) {
+            data[done + i] ^= stream[i];
+            x[i] ^= data[done + i];
+        }
+        stream = counterBlock(nonce, index);
+        encryptPair(k, borrow mut x, borrow mut stream);
+        done += take;
+        index += 1;
+    }
+    var differs: u8 = 0;
+    for (i in 0..tag.length) {
+        differs |= tag[i] ^ x[i] ^ s0[i];
+    }
+    if (differs != 0) {
+        data.fill(0);
+    }
+    x.fill(0);
+    s0.fill(0);
+    stream.fill(0);
+    unused.fill(0);
+    return differs == 0;
+}
+
+static NONE: [u8; 1] = [0];
+
+/// CCM's encryption: `data`'s `n` bytes are encrypted in place and their tag of `tagLen` bytes is written to `tag`,
+/// which also covers `aad`'s `aadLen` bytes. False, with nothing written, for lengths outside CCM's limits (ccmFits).
+/// A nonce must never be used twice with one key.
+/// Safety: `k` was set; `nonce` has `nonceLen` readable bytes and `aad` has `aadLen`; `data` has `n` writable bytes and
+/// `tag` has `tagLen`, and no two of them overlap.
+@export("aes_ccm_seal")
+unsafe fn seal(
+    k: *aes128_key, nonce: *u8, nonceLen: usize, aad: *u8, aadLen: usize, data: *mut u8, n: usize,
+    tag: *mut u8, tagLen: usize,
+) -> bool {
+    if (!ccmFits(nonceLen, aadLen, n, tagLen)) {
+        return false;
+    }
+    if (n == 0) {
+        var none = [0u8; 1];
+        ccmSeal(
+            Ptr.toBorrow(k), Slice.fromRaw(
+                nonce,
+                nonceLen,
+            ), if (aadLen == 0) NONE[..0] else Slice.fromRaw(aad, aadLen), mut none[..0],
+            SliceMut.fromRaw(tag, tagLen),
+        );
+        return true;
+    }
+    ccmSeal(
+        Ptr.toBorrow(k), Slice.fromRaw(
+            nonce,
+            nonceLen,
+        ), if (aadLen == 0) NONE[..0] else Slice.fromRaw(aad, aadLen), SliceMut.fromRaw(data, n),
+        SliceMut.fromRaw(tag, tagLen),
+    );
+    return true;
+}
+
+/// CCM's decryption: `data`'s `n` bytes are decrypted in place. True if `tag` is the tag of them and of `aad`; false,
+/// with `data` zeroed, if it is not, and false with nothing written for lengths outside CCM's limits.
+/// Safety: as aes_ccm_seal's, `tag` being read.
+@export("aes_ccm_open")
+unsafe fn open(
+    k: *aes128_key, nonce: *u8, nonceLen: usize, aad: *u8, aadLen: usize, data: *mut u8, n: usize, tag: *u8,
+    tagLen: usize,
+) -> bool {
+    if (!ccmFits(nonceLen, aadLen, n, tagLen)) {
+        return false;
+    }
+    if (n == 0) {
+        var none = [0u8; 1];
+        return ccmOpen(
+            Ptr.toBorrow(k), Slice.fromRaw(
+                nonce,
+                nonceLen,
+            ), if (aadLen == 0) NONE[..0] else Slice.fromRaw(aad, aadLen), mut none[..0],
+            Slice.fromRaw(tag, tagLen),
+        );
+    }
+    return ccmOpen(
+        Ptr.toBorrow(k), Slice.fromRaw(
+            nonce,
+            nonceLen,
+        ), if (aadLen == 0) NONE[..0] else Slice.fromRaw(aad, aadLen), SliceMut.fromRaw(data, n),
+        Slice.fromRaw(tag, tagLen),
+    );
+}
+
+// --- The key wrap (RFC 3394) -------------------------------------------------------------------------------------
+
+const WRAP_IV: u8 = 0xa6;
+
+/// Wraps `n` bytes of key, a multiple of 8 and at least 16, into the `n + 8` at `out`. False, with nothing written,
+/// for another length.
+/// Safety: `k` was set; `plain` has `n` readable bytes and `out` has `n + 8` writable ones, which do not overlap them.
+@export("aes_key_wrap")
+unsafe fn wrap(k: *aes128_key, plain: *u8, n: usize, out: *mut u8) -> bool {
+    if (n < 16 || n % 8 != 0 || n > 0x10000) {
+        return false;
+    }
+    let key = Ptr.toBorrow(k);
+    let to = SliceMut.fromRaw(out, n + 8);
+    to[..8].fill(WRAP_IV);
+    to[8..].copyFrom(Slice.fromRaw(plain, n));
+    let blocks = n / 8;
+    var b = [0u8; 16];
+    var unused = [0u8; 16];
+    for (j in 0..6usize) {
+        for (i in 1..blocks + 1) {
+            b[..8].copyFrom(to[..8]);
+            b[8..].copyFrom(to[i * 8..i * 8 + 8]);
+            encryptPair(key, borrow mut b, borrow mut unused);
+            let t = (blocks * j + i) as u64;
+            for (x in 0..8usize) {
+                to[x] = b[x] ^ truncate<u8>(t >> truncate<u32>(56 - x * 8));
+            }
+            to[i * 8..i * 8 + 8].copyFrom(b[8..]);
+        }
+    }
+    b.fill(0);
+    unused.fill(0);
+    return true;
+}
+
+/// Unwraps the `n` bytes at `wrapped`, a multiple of 8 and at least 24, into the `n - 8` at `out`. False, with `out`
+/// zeroed, if they were not wrapped with this key or were changed since; false with nothing written for another length.
+/// Safety: `k` was set; `wrapped` has `n` readable bytes and `out` has `n - 8` writable ones, which do not overlap them.
+@export("aes_key_unwrap")
+unsafe fn unwrap(k: *aes128_key, wrapped: *u8, n: usize, out: *mut u8) -> bool {
+    if (n < 24 || n % 8 != 0 || n > 0x10008) {
+        return false;
+    }
+    let key = Ptr.toBorrow(k);
+    let from = Slice.fromRaw(wrapped, n);
+    let to = SliceMut.fromRaw(out, n - 8);
+    to.copyFrom(from[8..]);
+    var a = [0u8; 8];
+    a[..].copyFrom(from[..8]);
+    let blocks = n / 8 - 1;
+    var b = [0u8; 16];
+    var unused = [0u8; 16];
+    var j: usize = 6;
+    while (j > 0) {
+        j -= 1;
+        var i = blocks;
+        while (i >= 1) {
+            let t = (blocks * j + i) as u64;
+            for (x in 0..8usize) {
+                b[x] = a[x] ^ truncate<u8>(t >> truncate<u32>(56 - x * 8));
+            }
+            b[8..].copyFrom(to[i * 8 - 8..i * 8]);
+            decryptPair(key, borrow mut b, borrow mut unused);
+            a[..].copyFrom(b[..8]);
+            to[i * 8 - 8..i * 8].copyFrom(b[8..]);
+            i -= 1;
+        }
+    }
+    var differs: u8 = 0;
+    for (x in 0..8usize) {
+        differs |= a[x] ^ WRAP_IV;
+    }
+    if (differs != 0) {
+        to.fill(0);
+    }
+    a.fill(0);
+    b.fill(0);
+    unused.fill(0);
+    return differs == 0;
+}
+
+/// Safety: `k` is writable. A key that is done with is zeros.
+@export("aes128_wipe")
+unsafe fn wipe(k: *mut aes128_key) {
+    memset(k as *mut void, 0, layoutOf<aes128_key>().size);
+}

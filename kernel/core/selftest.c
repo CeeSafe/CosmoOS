@@ -706,6 +706,8 @@ static const struct selftest tests[] = {
     { "blk",             selftest_blk },
     { "virtio-console",  selftest_virtio_console },
     { "crc32c",          selftest_crc32c },
+    { "wpa-crypto",      selftest_wpa_crypto },
+    { "firmware",        selftest_firmware },
     { "pagecache",       selftest_pagecache },
     { "pagecache-pinned", selftest_pagecache_pinned },
     { "pagecache-dirty-writer", selftest_pagecache_dirty_writer },

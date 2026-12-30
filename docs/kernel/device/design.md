@@ -316,6 +316,36 @@ mixes `state = SHA512(state || buf)`; `random_get_bytes` produces
 the TSC at init and by hardware sources later; it is not a certified
 DRBG and the API says so. Any context; the lock is a spinlock.
 
+### Firmware files (`kernel/device/firmware.cee`; `kernel/firmware.h`, generated)
+
+Some devices run a program of their maker's that the driver has to hand
+them each time they are switched on: a Wi-Fi adapter's is most of what it
+does. That program is a file, with the maker's licence, which the system
+does not always ship. A driver is a module and a module has no files, so
+it has one call: `firmware_load(name, &fw)` reads `/lib/firmware/<name>`
+whole into kernel memory, and `firmware_release(&fw)` gives it back once
+the device has it.
+
+- **The name is a file's name and no more:** letters, digits, `.`, `_`
+  and `-`, at most 63, not beginning with a dot. Anything else is
+  `-EINVAL` before the file system is asked, so no name leaves the
+  directory. The walk starts at the system's root (`vfs_root`), whoever
+  asks.
+- **The size is bounded before anything is read:** a regular file of 1
+  byte to 4 MiB (`KMALLOC_MAX_SIZE`: one allocation holds it). A
+  directory is `-EISDIR`, an empty file `-EINVAL`, a longer one `-EFBIG`.
+  A file that ends before the size it had when it was opened is `-EIO`.
+- **When to ask:** the boot's root is the one in memory, and the disk's
+  root is there only once init has switched to it (`bootfs.h`), which is
+  after the boot modules have probed. A driver therefore loads its
+  firmware when its device is first used, from a thread of its own, not at
+  probe. The call sleeps and takes no lock of the caller's.
+
+The bytes are what the file holds; whether they are the device's
+firmware is the driver's to check, as it would check anything else read
+from a disk. The self-test `firmware` writes a file, loads it, and asks
+for every name and file that must be refused.
+
 ### VirtIO (`drivers/include/drivers/virtio.h`, module `virtio`)
 
 ```c

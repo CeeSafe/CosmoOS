@@ -1040,3 +1040,31 @@ those instructions as `EFI_RNG_PROTOCOL` too), which must seed from the
 CPU alone; and the virtio-rng
 with `random.firmware=off random.jitter=off`, which must seed from the
 device.
+
+## 7. What WPA2 is built from
+
+Wi-Fi's security is the standard's choice, not ours (IEEE 802.11-2020,
+clause 12): a network's key is PBKDF2-HMAC-SHA1 of its passphrase, the
+session's keys are HMAC-SHA1 used as a PRF, the key messages are signed
+with HMAC-SHA1 and carry the group's key under the AES key wrap, and each
+frame is protected by AES-128 in CCM. So the kernel has SHA-1 and AES for
+that and for nothing else (`kernel/security/sha1.cee`, `aes.cee`; api.md).
+Everything of CosmoOS's own design keeps what it had: SHA-512 and Ed25519
+for signatures, BLAKE2b and ChaCha20-Poly1305 for storage.
+
+- **SHA-1** is broken for collisions. None of WPA2's uses rests on that:
+  HMAC and PBKDF2 need a preimage or the key.
+- **AES in software** is usually either slow or a look-up in a table by a
+  secret byte, whose time tells the byte to whoever shares the cache,
+  which is why storage does not use it (`chacha20.h`). `aes.cee` is
+  neither: it is bit-sliced. A block's sixteen bytes are eight rows of
+  bits, row *j* holding bit *j* of each byte, so each step is the same
+  ands and xors for all sixteen at once, and the S-box is what it is
+  defined as: the inverse in GF(2^8), x^254 by four multiplications and
+  seven squarings of the rows, then the affine map. A 32-bit word holds
+  two blocks' rows, and CCM has two blocks to do for every sixteen bytes,
+  the counter's and the MAC's. It does about 40 Mb/s on one core of the
+  machine the tests ran on, which the first Wi-Fi rates do not reach.
+- **Keys are wiped** by the functions that finish with them (`sha1_final`,
+  `hmac_sha1_final`, `aes128_wipe`), and the working copies on the stack
+  before each function returns.

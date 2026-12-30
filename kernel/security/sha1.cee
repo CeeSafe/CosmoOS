@@ -1,0 +1,286 @@
+// sha1.cee - SHA-1 (FIPS 180-4), HMAC-SHA1 (RFC 2104) and PBKDF2 with it (RFC 8018), in CeeSafe. Its C interface is
+// generated from its exports: kernel/include/kernel/sha1.h.
+//
+// For Wi-Fi's WPA2 and nothing else: the standard (IEEE 802.11-2020, 12.7) makes a network's key from its passphrase
+// with PBKDF2-HMAC-SHA1, the session's keys with HMAC-SHA1 as a PRF, and signs the key messages with HMAC-SHA1. SHA-1's
+// collisions do not reach those uses, and a new use should take BLAKE2b (blake2b.h) or SHA-512 (crypto.h) instead.
+//
+// Pure: no allocation, no locks, no globals. Add, rotate and xor over 32-bit words, with no table that a secret indexes
+// and no branch on one: the same work for every input of a length. tests/host/test_wpa_crypto.c checks it against the
+// standards' own vectors.
+
+@header("kernel/string.h")
+extern "C" {
+    fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
+}
+
+/// A hash in progress. `count` is the bytes taken so far; `buf` holds the `count % 64` that no block has taken yet.
+@repr(C)
+struct sha1_state {
+    h: [u32; 5];
+    count: u64;
+    buf: [u8; 64];
+}
+
+/// A MAC in progress: the inner hash, which takes the message, and the outer one, which takes the inner's result. Both
+/// have taken the key's block already, so a state copied after hmac_sha1_init is the key, ready (pbkdf2 does that).
+@repr(C)
+struct hmac_sha1_state {
+    inner: sha1_state;
+    outer: sha1_state;
+}
+
+/// A state with nothing in it yet, for `start` to fill.
+fn blank() -> sha1_state => sha1_state { h: [0; 5], count: 0, buf: [0; 64] };
+
+const BLOCK: usize = 64;
+const DIGEST: usize = 20;
+
+fn rotl(x: u32, n: u32) -> u32 => (x << n) | (x >> (32 - n));
+
+/// One 64-byte block into the state (FIPS 180-4, 6.1.2).
+fn compress(h: borrow mut [u32; 5], block: Slice<u8>) {
+    var w = [0u32; 80];
+    for (i in 0..16usize) {
+        w[i] = ((block[i * 4] as u32) << 24) | ((block[i * 4 + 1] as u32) << 16) | ((block[i * 4 + 2] as u32) << 8) |
+            (block[i * 4 + 3] as u32);
+    }
+    for (i in 16..80usize) {
+        w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+    var a = h[0];
+    var b = h[1];
+    var c = h[2];
+    var d = h[3];
+    var e = h[4];
+    for (i in 0..80usize) {
+        var f: u32 = 0;
+        var k: u32 = 0;
+        if (i < 20) {
+            f = (b & c) | ((b ^ 0xffffffff) & d);
+            k = 0x5a827999;
+        } else if (i < 40) {
+            f = b ^ c ^ d;
+            k = 0x6ed9eba1;
+        } else if (i < 60) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8f1bbcdc;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xca62c1d6;
+        }
+        let t = rotl(a, 5).wrappingAdd(f).wrappingAdd(e).wrappingAdd(k).wrappingAdd(w[i]);
+        e = d;
+        d = c;
+        c = rotl(b, 30);
+        b = a;
+        a = t;
+    }
+    h[0] = h[0].wrappingAdd(a);
+    h[1] = h[1].wrappingAdd(b);
+    h[2] = h[2].wrappingAdd(c);
+    h[3] = h[3].wrappingAdd(d);
+    h[4] = h[4].wrappingAdd(e);
+    w.fill(0);
+}
+
+fn start(s: borrow mut sha1_state) {
+    s.h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    s.count = 0;
+    s.buf.fill(0);
+}
+
+fn absorb(s: borrow mut sha1_state, input: Slice<u8>) {
+    var rest = input;
+    var used = truncate<usize>(s.count % (BLOCK as u64));
+    s.count = s.count.wrappingAdd(input.length as u64);
+    while (rest.length > 0) {
+        if (used == 0 && rest.length >= BLOCK) {
+            compress(borrow mut s.h, rest[..BLOCK]);
+            rest = rest[BLOCK..];
+        } else {
+            let room = BLOCK - used;
+            let take = if (room < rest.length) room else rest.length;
+            s.buf[used..used + take].copyFrom(rest[..take]);
+            used += take;
+            rest = rest[take..];
+            if (used == BLOCK) {
+                compress(borrow mut s.h, s.buf[..]);
+                used = 0;
+            }
+        }
+    }
+}
+
+/// The padding and the length, then the digest; the state is wiped.
+fn finish(s: borrow mut sha1_state, out: SliceMut<u8>) {
+    let bits = s.count.wrappingMul(8);
+    var used = truncate<usize>(s.count % (BLOCK as u64));
+    s.buf[used] = 0x80;
+    used += 1;
+    if (used > BLOCK - 8) {
+        s.buf[used..].fill(0);
+        compress(borrow mut s.h, s.buf[..]);
+        used = 0;
+    }
+    s.buf[used..BLOCK - 8].fill(0);
+    for (i in 0..8usize) {
+        s.buf[BLOCK - 8 + i] = truncate<u8>(bits >> truncate<u32>(56 - i * 8));
+    }
+    compress(borrow mut s.h, s.buf[..]);
+    for (i in 0..DIGEST) {
+        out[i] = truncate<u8>(s.h[i / 4] >> truncate<u32>(24 - i % 4 * 8));
+    }
+    s.h.fill(0);
+    s.count = 0;
+    s.buf.fill(0);
+}
+
+/// The two hashes of a MAC, each having taken the key's block (RFC 2104: a key longer than a block is hashed first).
+fn macStart(m: borrow mut hmac_sha1_state, key: Slice<u8>) {
+    var block = [0u8; 64];
+    if (key.length > BLOCK) {
+        start(borrow mut m.inner);
+        absorb(borrow mut m.inner, key);
+        finish(borrow mut m.inner, mut block[..DIGEST]);
+    } else {
+        block[..key.length].copyFrom(key);
+    }
+    for (i in 0..BLOCK) {
+        block[i] ^= 0x36;
+    }
+    start(borrow mut m.inner);
+    absorb(borrow mut m.inner, block[..]);
+    for (i in 0..BLOCK) {
+        block[i] ^= 0x36 ^ 0x5c;
+    }
+    start(borrow mut m.outer);
+    absorb(borrow mut m.outer, block[..]);
+    block.fill(0);
+}
+
+/// The MAC; the state is wiped.
+fn macFinish(m: borrow mut hmac_sha1_state, out: SliceMut<u8>) {
+    var inner = [0u8; 20];
+    finish(borrow mut m.inner, mut inner[..]);
+    absorb(borrow mut m.outer, inner[..]);
+    finish(borrow mut m.outer, out);
+    inner.fill(0);
+}
+
+/// Safety: `s` is writable.
+@export("sha1_init")
+unsafe fn init(s: *mut sha1_state) {
+    start(Ptr.toBorrowMut(s));
+}
+
+/// Safety: `s` was initialised; `input` has `n` readable bytes outside it.
+@export("sha1_update")
+unsafe fn update(s: *mut sha1_state, input: *void, n: usize) {
+    if (n != 0) {
+        absorb(Ptr.toBorrowMut(s), Slice.fromRaw(input as *u8, n));
+    }
+}
+
+/// Safety: `s` was initialised; `out` has room for 20 bytes. The state is wiped.
+@export("sha1_final")
+unsafe fn final(s: *mut sha1_state, out: *mut u8) {
+    finish(Ptr.toBorrowMut(s), SliceMut.fromRaw(out, DIGEST));
+}
+
+/// Safety: `out` has room for 20 bytes; `input` has `n` readable bytes.
+@export("sha1")
+unsafe fn whole(out: *mut u8, input: *void, n: usize) {
+    var s = blank();
+    start(borrow mut s);
+    if (n != 0) {
+        absorb(borrow mut s, Slice.fromRaw(input as *u8, n));
+    }
+    finish(borrow mut s, SliceMut.fromRaw(out, DIGEST));
+}
+
+/// Safety: `m` is writable; `key` has `keylen` readable bytes.
+@export("hmac_sha1_init")
+unsafe fn macInit(m: *mut hmac_sha1_state, key: *void, keylen: usize) {
+    var none = [0u8; 1];
+    macStart(Ptr.toBorrowMut(m), if (keylen == 0) none[..0] else Slice.fromRaw(key as *u8, keylen));
+}
+
+/// Safety: `m` was initialised; `input` has `n` readable bytes outside it.
+@export("hmac_sha1_update")
+unsafe fn macUpdate(m: *mut hmac_sha1_state, input: *void, n: usize) {
+    if (n != 0) {
+        absorb(borrow mut Ptr.toBorrowMut(m).inner, Slice.fromRaw(input as *u8, n));
+    }
+}
+
+/// Safety: `m` was initialised; `out` has room for 20 bytes. The state is wiped.
+@export("hmac_sha1_final")
+unsafe fn macFinal(m: *mut hmac_sha1_state, out: *mut u8) {
+    macFinish(Ptr.toBorrowMut(m), SliceMut.fromRaw(out, DIGEST));
+}
+
+/// Safety: `key` has `keylen` readable bytes and `input` has `n`; `out` has room for 20 bytes.
+@export("hmac_sha1")
+unsafe fn macWhole(key: *void, keylen: usize, input: *void, n: usize, out: *mut u8) {
+    var m = hmac_sha1_state { inner: blank(), outer: blank() };
+    macInit(borrow mut m as *mut hmac_sha1_state, key, keylen);
+    macUpdate(borrow mut m as *mut hmac_sha1_state, input, n);
+    macFinal(borrow mut m as *mut hmac_sha1_state, out);
+}
+
+/// PBKDF2 (RFC 8018, 5.2) with HMAC-SHA1: `outlen` bytes of key from a password and a salt, each block of 20 the xor of
+/// `iterations` chained MACs. WPA2's key is 32 bytes from the passphrase, the network's name as the salt and 4096
+/// iterations (IEEE 802.11-2020, J.4): 16,384 compressions, a few milliseconds. `iterations` of 0 counts as 1.
+/// Safety: `password` has `passwordLen` readable bytes and `salt` has `saltLen`; `out` has room for `outlen` bytes.
+@export("pbkdf2_hmac_sha1")
+unsafe fn pbkdf2(
+    password: *void, passwordLen: usize, salt: *void, saltLen: usize, iterations: u32, out: *mut u8,
+    outlen: usize,
+) {
+    var keyed = hmac_sha1_state { inner: blank(), outer: blank() };
+    macInit(borrow mut keyed as *mut hmac_sha1_state, password, passwordLen);
+    let to = SliceMut.fromRaw(out, outlen);
+    var done: usize = 0;
+    var index: u32 = 1;
+    while (done < outlen) {
+        var m = hmac_sha1_state { inner: blank(), outer: blank() };
+        m.inner.h = keyed.inner.h;
+        m.inner.count = keyed.inner.count;
+        m.inner.buf = keyed.inner.buf;
+        m.outer.h = keyed.outer.h;
+        m.outer.count = keyed.outer.count;
+        m.outer.buf = keyed.outer.buf;
+        if (saltLen != 0) {
+            absorb(borrow mut m.inner, Slice.fromRaw(salt as *u8, saltLen));
+        }
+        let be: [u8; 4] = [
+            truncate<u8>(index >> 24), truncate<u8>(index >> 16), truncate<u8>(index >> 8),
+            truncate<u8>(index),
+        ];
+        absorb(borrow mut m.inner, be[..]);
+        var u = [0u8; 20];
+        macFinish(borrow mut m, mut u[..]);
+        var t = u;
+        var round: u32 = 1;
+        while (round < iterations) {
+            m.inner.h = keyed.inner.h;
+            m.inner.count = keyed.inner.count;
+            m.outer.h = keyed.outer.h;
+            m.outer.count = keyed.outer.count;
+            absorb(borrow mut m.inner, u[..]);
+            macFinish(borrow mut m, mut u[..]);
+            for (i in 0..DIGEST) {
+                t[i] ^= u[i];
+            }
+            round += 1;
+        }
+        let take = if (outlen - done < DIGEST) outlen - done else DIGEST;
+        to[done..done + take].copyFrom(t[..take]);
+        done += take;
+        index = index.wrappingAdd(1);
+        u.fill(0);
+        t.fill(0);
+    }
+    memset(borrow mut keyed as *mut hmac_sha1_state as *mut void, 0, layoutOf<hmac_sha1_state>().size);
+}

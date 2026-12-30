@@ -1101,6 +1101,52 @@ round once more, on the same stack (`test_tcp_link`, `tcp-link-mtu-falls`).
 Raising the MTU empties the path MTU cache, so that new connections use it;
 an open one keeps its size.
 
+### A link that comes and goes (2026-12-29)
+
+An Ethernet driver registers its interface when it has found the card,
+and from then on the stack takes it that there is a link. A Wi-Fi
+interface exists long before it has joined a network, joins another
+later, and loses the one it has when its owner walks away. So a driver
+can say whether its interface has a link: `NETIF_NOCARRIER` in the flags
+it registers with, and `netif_set_carrier(nif, on)` afterwards. A driver
+that says nothing has a link, and nothing changes for it.
+
+`NETIF_UP` keeps the one meaning every reader of it relies on: packets
+go. An interface that was set up (`netif_set_up(true)`, `ifconfig wlan0
+up`) and has no link is `NETIF_DORMANT` instead, and becomes
+`NETIF_UP` when the link comes. So the transmit path, the routing
+predicates (`netif_default`, `netif_connected`), ARP and ND treat an
+interface without a link as they treat one that is down, with no test of
+their own:
+
+| | set down | set up |
+|---|---|---|
+| link, or a driver that never said | neither flag | `NETIF_UP` |
+| no link (`NETIF_NOCARRIER`) | neither flag | `NETIF_DORMANT` |
+
+- **The link goes:** an interface that was up loses what going down
+  loses, its neighbours and its routers' IPv6 addresses. Its IPv4 address
+  stays.
+- **The link comes:** a dormant interface is up. Where it configures
+  itself (`NETIF_AUTOCONF`), its address is asked for anew: a lease is of
+  the link it was given on, and this link may be another network's. A
+  running DHCP client is stopped, the address given up, and a new client
+  discovers (`dhcp_client_restart`); with no client and no address the
+  boot's own address or DHCP is taken as at registration. An address set
+  by hand stays.
+- **Registration without a link** asks for no address, so no DISCOVER is
+  lost on a link that is not there, and the boot does not wait ten
+  seconds (`dhcp_boot_wait`) for an interface that has joined nothing.
+
+What is shown follows Linux: `IFF_UP` for an interface that was set up,
+`IFF_RUNNING` and `IFF_LOWER_UP` only with a link (the Linux ioctls,
+rtnetlink, whose `IFLA_CARRIER` and `IFLA_OPERSTATE` follow, and
+`/sys/class/net/*/carrier` and `operstate`). `ifconfig wlan0 down` on a
+dormant interface makes it down, and a link then leaves it down.
+
+The Ethernet drivers do not call it yet: a cable pulled out leaves their
+interface up, as before (backlog NET-42).
+
 ### What a socket's packets carry (2026-12-23)
 
 `IP_TTL`, `IP_TOS`, `IPV6_UNICAST_HOPS` and `IPV6_TCLASS` are kept in the

@@ -157,6 +157,7 @@ bool fwcfg_get_string(const char *key, char *buf, size_t len) { (void)key, (void
 int dhcp_client_start(struct netif *nif) { (void)nif; return 0; }
 void dhcp_client_stop(struct netif *nif) { (void)nif; }
 void dhcp_client_kick(struct netif *nif) { (void)nif; }
+bool dhcp_client_restart(struct netif *nif) { (void)nif; return false; }
 void arp_flush(struct netif *nif) { (void)nif; }
 void nd_flush(struct netif *nif) { (void)nif; }
 void ipv4_routes_drop(uint32_t index, bool lease_only) { (void)index, (void)lease_only; }

@@ -121,6 +121,24 @@ embedded in (`pci_device_release` frees the `struct pci_device`;
 frees the virtio-pci private block). `drvdata` belongs to the bound
 driver and is cleared at unbind.
 
+## Firmware files (`kernel/firmware.h`, generated from `kernel/device/firmware.cee`)
+
+### `int firmware_load(const char *name, struct firmware *out)` *(exported)*
+
+Reads `/lib/firmware/<name>` whole: 0 with `out->data` and `out->size`
+set. `-EINVAL` for a name that is not a file's name alone (design.md,
+"Firmware files") or an empty file, `-ENOENT` and the file system's other
+errors from opening it, `-EISDIR` for what is not a regular file,
+`-EFBIG` over 4 MiB, `-ENOMEM`, `-EIO` or the file system's error from
+reading; `out` is empty after any of them. Sleeps: a kernel thread's
+call, with no lock held. A file on the disk is there only after init has
+switched roots, so a driver calls it when its device is first used.
+
+### `void firmware_release(struct firmware *fw)` *(exported)*
+
+Frees what `firmware_load` returned and empties `fw`; an empty one is
+left alone. Nothing may read the bytes after it.
+
 ## DMA (`kernel/include/kernel/dma.h`, `kernel/device/dma.c`)
 
 `dma_addr_t` is a bus address. Without an IOMMU it equals the physical
