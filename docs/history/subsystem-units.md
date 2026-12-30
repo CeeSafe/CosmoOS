@@ -5848,3 +5848,16 @@ See the [history index](README.md).
   - `test_wlansta` (9 tests) with the test as access point, one of them byte for byte against a model in Python that
     shares no code with the tree; `test_wpa` (6); `fuzz_wpa`. No real access point has been joined.
   - Report: `docs/audit/2026-12-29-wifi-join-report.md`.
+- **Wi-Fi: the Intel 3160's driver joins** (2026-12-29, `wifi-iwm-join`):
+  - The fifth unit of DRV-48: `iwm` joins a network, sends and receives its frames, and leaves it.
+  - `join`, `assoc` and `leave` are OpenBSD's `iwm_auth`, `iwm_run`, `iwm_run_stop` and `iwm_deauth`, command by
+    command; `tx` is `iwm_tx` through the firmware's first data queue, with a place of memory for each frame. The
+    driver reads the joined access point's beacons itself for what the firmware wants to know of its DTIM.
+  - No key goes to the firmware: the layer's CCMP does the work. No rate control yet: the table of rates begins where
+    the beacon's strength suggests, and the firmware goes down it with every retry.
+  - A step of a join fails where `iwm(4)`'s fails: on the binding's and the station's answers, and on a command that
+    goes unanswered. A firmware that does not let go of a network is stopped, and the next scan or join starts the
+    chip again.
+  - `test_iwm` has four tests more (fifteen), and its simulated chip knows the commands of a network and the data
+    queue. QEMU has no such adapter, and the laptop's has not run it yet.
+  - Report: `docs/audit/2026-12-29-wifi-iwm-join-report.md`.
