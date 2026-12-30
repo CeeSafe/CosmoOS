@@ -1149,8 +1149,32 @@ rtnetlink, whose `IFLA_CARRIER` and `IFLA_OPERSTATE` follow, and
 `/sys/class/net/*/carrier` and `operstate`). `ifconfig wlan0 down` on a
 dormant interface makes it down, and a link then leaves it down.
 
-The Ethernet drivers do not call it yet: a cable pulled out leaves their
-interface up, as before (backlog NET-42).
+**Ethernet** (2026-12-30). The drivers with a worker that reads the link
+(`alx`, `igb`, `rtl8168`, `rtl8125`, `gve`, `ena`, `vmxnet3` and
+`usb_ether`) register with `NETIF_NOCARRIER` when probe found no link,
+and their worker says what it read after every pass. The call returns at
+once when it is told what it knows, so the worker keeps no account of
+what it said, and a link lost by a restart of the device is told of like
+any other. With the cable out the interface is dormant: its routes go,
+and another interface's take over. With it back, the address is asked for
+anew. A driver whose worker could not be started says that it has a link,
+since nobody would say when one comes.
+
+Probe waits for a link for one to five seconds, as before. A link that
+comes later no longer has the boot wait for its address (as the rule
+above has it), which spares a machine without a cable ten seconds. A
+device that is restarted loses its link for a moment and asks for its
+address anew when it returns.
+
+A driver unregisters its interface before it joins the worker, so
+`netif_set_carrier` can run beside `netif_unregister`: when it has
+started a client it looks once more whether the interface is gone, and
+stops it. An address set by hand while a client was still asking stays
+when the link returns; only the lease's own is given up.
+
+`e1000e` and `virtio_net` (C, and they have no worker) and `netvsc` (its
+link comes in the channel's callback, which must not sleep) say nothing
+yet, and are up as before (backlog NET-42).
 
 ### What a socket's packets carry (2026-12-23)
 

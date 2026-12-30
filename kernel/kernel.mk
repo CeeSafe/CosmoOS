@@ -335,7 +335,6 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/network/netdev.c \
 	kernel-services/network/netport.c \
 	kernel-services/network/wlan.c \
-	kernel-services/network/wlan_floor.c \
 	kernel-services/network/wlanparse.c \
 	kernel-services/network/wlansta.c \
 	kernel-services/network/wpa.c \

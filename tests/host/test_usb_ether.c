@@ -365,8 +365,10 @@ static unsigned g_received;
 static uint8_t g_last[2048];
 static uint32_t g_last_len;
 
+static bool g_carrier;   /* the stack's idea of the link: what registration said, then netif_set_carrier */
 int netif_register(struct netif *nif)
 {
+    g_carrier = (nif->flags & NETIF_NOCARRIER) == 0;
     if (g_register_rc != 0)
         return g_register_rc;
     nif->obj.refcount = 1;
@@ -375,6 +377,7 @@ int netif_register(struct netif *nif)
 }
 void netif_unregister(struct netif *nif) { EXPECT(nif == g_nif); g_nif = NULL; }
 void netif_set_up(struct netif *nif, bool up) { EXPECT(nif == g_nif && up); }
+void netif_set_carrier(struct netif *nif, bool on) { EXPECT(nif == g_nif); g_carrier = on; }
 struct netif *netif_find(const char *name)
 {
     if (strcmp(name, "eth0") != 0)
@@ -803,6 +806,7 @@ static void test_link(void)
     g_on_sleep = no_link;
     EXPECT(probe() == 0);
     EXPECT(g_slept_ns == 1000000000 && logged("eth1: link down"));
+    EXPECT(!g_carrier);
     EXPECT(transmit(1, 100, 1) == -ENETUNREACH && g_mbufs == 0);
     static const uint8_t fast[16] = { 0xA1, 0x2A, 0, 0, 0, 0, 8, 0, 0x00, 0xca, 0x9a, 0x3b, 0x00, 0xca, 0x9a, 0x3b };
     note(fast, 16);
@@ -810,6 +814,7 @@ static void test_link(void)
     pump();
     EXPECT(transmit(1, 100, 1) == 0);
     EXPECT(!run_worker(1) && logged("eth1: link up, 1000 Mb/s"));
+    EXPECT(g_carrier);
     g_log[0] = '\0';
     note_link(true);   /* some say it again and again */
     note_link(true);
@@ -818,12 +823,14 @@ static void test_link(void)
     note_link(false);
     pump();
     EXPECT(!run_worker(1) && logged("eth1: link down"));
+    EXPECT(!g_carrier);
     teardown();
 
     setup(ecm_full, sizeof(ecm_full), 64);
     g_on_sleep = late_link;
     EXPECT(probe() == 0);
     EXPECT(g_slept_ns >= 500000000 && g_slept_ns < 800000000 && logged("eth1: link up"));
+    EXPECT(g_carrier);
     teardown();
 
     setup(ecm_small, sizeof(ecm_small), 512);

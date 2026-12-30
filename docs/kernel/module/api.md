@@ -127,7 +127,7 @@ removing or changing one bumps the version.
 | Entropy (`kernel/random.h`) | `random_add_entropy`, `random_get_bytes`, `random_u64`, `random_entropy_bits` |
 | Console (`kernel/console.h`, `kernel/fbcon.h`) | `console_register`, `console_unregister`, `console_in_panic_mode` (additive; lock-taking sinks must skip their transport during fatal output); since the virtio-gpu unit a display driver's surface for the screen console, or for the program that has the screen: `display_attach`, `display_detach`, `display_take_damage` (until 2026-12-28 `fbcon_attach`, `fbcon_detach`, `fbcon_take_damage`) |
 | Packet buffers (`kernel/mbuf.h`) | `m_get`, `m_getcl`, `m_free`, `m_freem`, `m_prepend`, `m_pullup`, `m_adj`, `m_copydata`, `m_append`, `m_length`, `m_copypacket` |
-| Network interfaces (`kernel/netif.h`) | `netif_register`, `netif_unregister`, `netif_release_static`, `netif_rx`, `netif_rx_on`, `net_flow_hash`, `netif_set_ipv4`, `netif_set_up`; `m_csum_complete` (`kernel/net/cksum.h`) |
+| Network interfaces (`kernel/netif.h`) | `netif_register`, `netif_unregister`, `netif_release_static`, `netif_rx`, `netif_rx_on`, `net_flow_hash`, `netif_set_ipv4`, `netif_set_up`, `netif_set_carrier`; `m_csum_complete` (`kernel/net/cksum.h`) |
 
 Modules export too: the `virtio` module provides 20 symbols
 (`virtio_bus`, `virtio_register_driver`, `virtio_unregister_driver`,

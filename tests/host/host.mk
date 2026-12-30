@@ -1107,7 +1107,7 @@ $(HOST_OUT)/tcp_peer: $(call src_paths,$(filter-out tests/host/test_tcp.c,$(HOST
 $(HOST_OUT)/test_dhcp: $(call src_paths,$(HOST_DHCP_SRCS)) $(ROOT)/kernel/include/kernel/net/dhcp.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -I$(ROOT)/tests/fuzz -D_DEFAULT_SOURCE $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -I$(ROOT)/tests/fuzz -D_DEFAULT_SOURCE $(filter %.c,$^) $(HOST_LDFLAGS) -Wl,--wrap=spin_unlock_irqrestore -o $@
 
 $(HOST_OUT)/test_tapsvc: $(call src_paths,$(HOST_TAPSVC_SRCS)) $(ROOT)/kernel/include/kernel/net/tapsvc.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)

@@ -5879,6 +5879,14 @@ See the [history index](README.md).
   - `test_wlan` checks it for an adapter that comes with its address and for one that learns it late;
     `tools/wlan-up-probe.py` shows the check failing without the call.
   - Report: `docs/audit/2026-12-30-wifi-up-report.md`.
+- **A cable pulled out** (2026-12-30, `wired-carrier`):
+  - NET-42, for the eight Ethernet drivers with a worker: `alx`, `igb`, `rtl8168`, `rtl8125`, `gve`, `ena`, `vmxnet3` and
+    `usb_ether` tell the stack of their link (`netif_set_carrier`), at registration and after every pass of the worker.
+  - A laptop whose cable was pulled kept its route through the wired interface, and nothing reached it by Wi-Fi.
+  - `netif_set_carrier` is exported to modules, and does nothing when it is told what it knows; before, it told
+    rtnetlink's watchers of a change each time.
+  - `test_netif` and the drivers' tests (all but `alx`, which has none); `tools/wired-carrier-probe.py`.
+  - Open in NET-42: `e1000e`, `virtio_net`, `netvsc`. Report: `docs/audit/2026-12-30-wired-carrier-report.md`.
 - **ceessh 0.1.10, and a key for one folder** (2026-12-30, `ceessh-0.1.10`):
   - `ports/ceessh/`: the package goes from 0.1.6 to 0.1.10. Since 0.1.8 a line in `authorized_keys` can limit a key to
     ceessh's own rsync in one folder (`internal-rsync -d DIR`); the package's configuration is as it was.
