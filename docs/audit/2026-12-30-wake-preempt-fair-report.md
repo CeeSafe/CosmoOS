@@ -30,9 +30,10 @@ take as long now says that something else sets the pace: they pause for half a m
 probably for the receiving host's disk. Not looked into.
 
 That was the first version. The same trial with the version after the review (below): 293 s and 295 s, the guest still
-for 244 ms, no session lost anything. One guest that already ran on the receiving host complained: its Linux found that
-reading its HPET took 0.4 ms, more than the 0.1 ms it allows, marked its TSC unstable and went on with the HPET as its
-clock. A read of the HPET leaves the guest: the one next to it, in the same check, took 0.17 ms. That a wake now interrupts a guest at any moment can make such a delay likelier; it was seen in one of the two trials with this
+for 244 ms, no session lost anything. One guest that already ran on the receiving host complained: its Linux found
+that reading its HPET took 0.4 ms, more than the 0.1 ms it allows, marked its TSC unstable and went on with the HPET
+as its clock. A read of the HPET leaves the guest: the one next to it, in the same check, took 0.17 ms. That a wake
+now interrupts a guest at any moment can make such a delay likelier; it was seen in one of the two trials with this
 change and in none of the one with main, which does not settle it. Backlog VIRT-25 has the likely cure,
 IA32_TSC_ADJUST for guests, not tried.
 
