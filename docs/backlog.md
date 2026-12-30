@@ -362,7 +362,7 @@ Open lines (struck lines are not counted):
 - ~~**NET-39** correctness, S. A UDP socket that asked for its errors (`IP_RECVERR`) could be told one twice: once by the error queue, and again by `SO_ERROR` or the next call (seen once on CI, 2026-12-26).~~ Fixed 2026-12-26: the pending error is noted before the record waits ([report](audit/2026-12-24-page-isolation-report.md)).
 - ~~**NET-40** correctness, S. A connected raw socket sent to the broadcast address without the permission, and one of ICMPv6 said that its protocol was 1.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-storage-report.md).
 - ~~**NET-41** robustness, S. `sendBatch` called itself, through `shorten`, each time the interface's MTU had fallen again while a connection cut its data anew, and `tcp_send` itself after each growth of its buffer.~~ Found by `ceesafec stack` and fixed 2026-12-28: both are loops (docs/audit/2026-12-28-unbounded-recursion-report.md).
-- **NET-42** usability, S. No Ethernet driver reports a link that is lost (`netif_set_carrier`): with the cable out the interface stays up, keeps its lease, and is still the route. Each has a worker that reads the link already.
+- **NET-42** usability, S. `e1000e`, `virtio_net` and `netvsc` do not report a link that is lost (`netif_set_carrier`): with the cable out the interface stays up, keeps its lease, and is still the route. None has a worker thread to say it from: the link is known in an interrupt or a channel's callback, and the call sleeps. The other Ethernet drivers report it since 2026-12-30 ([report](audit/2026-12-30-wired-carrier-report.md)).
 
 ## Observability
 

@@ -17,3 +17,4 @@ EXPORT_SYMBOL(netif_rx_on);
 EXPORT_SYMBOL(net_flow_hash);
 EXPORT_SYMBOL(netif_set_ipv4);
 EXPORT_SYMBOL(netif_set_up);
+EXPORT_SYMBOL(netif_set_carrier);

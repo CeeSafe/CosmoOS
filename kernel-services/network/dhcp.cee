@@ -1229,16 +1229,22 @@ unsafe fn stop(nif: *mut netif) {
 }
 
 /// dhcp.h's dhcp_client_restart: netif_set_carrier(true)'s. The link that came may be another network's, where the
-/// lease means nothing: the client stops, the interface gives the address up, and a new client discovers. False without
-/// a client, with nothing done.
+/// lease means nothing: the client stops, the interface gives the lease's address up, and a new client discovers. An
+/// address that is not the client's was set by hand while it asked, and stays. False without a client, with nothing done.
 /// Safety: `nif` is a registered interface; thread context, no lock held.
 @export("dhcp_client_restart")
 unsafe fn clientRestart(nif: *mut netif) -> bool {
-    if (clientOf(nif as *netif).isNull()) {
+    let cp = clientOf(nif as *netif);
+    if (cp.isNull()) {
         return false;
     }
+    let s = spin_lock_irqsave(lockOf(cp));
+    let leased = Ptr.toBorrow(cp as *Client).addr; // 0 while it has none
+    spin_unlock_irqrestore(lockOf(cp), s);
     stop(nif);
-    netif_set_ipv4(nif, 0, 0, 0);
+    if (Ptr.toBorrow(nif as *netif).ip4.addr.loadWith(LoadOrdering.Relaxed) == leased) {
+        netif_set_ipv4(nif, 0, 0, 0);
+    }
     let _ = start(nif);
     return true;
 }

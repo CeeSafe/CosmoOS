@@ -1110,6 +1110,13 @@ static void test_restart(void)
     fz_run_work();
     EXPECT(nif->ip4.addr == 0 && g_seen[0].type == DHCP_DISCOVER);
     EXPECT(dhcp_lease_list(l, DHCP_MAX_CLIENTS) == clients);
+
+    /* An address set by hand while it asks is not the client's, and stays. */
+    netif_set_ipv4(nif, 0x0909000a, 0x00ffffff, 0x0109000a);
+    EXPECT(dhcp_client_restart(nif));
+    EXPECT(nif->ip4.addr == 0x0909000a && nif->ip4.gateway == 0x0109000a);
+    netif_set_ipv4(nif, 0, 0, 0);
+    fz_run_work();
     EXPECT(leased(r, 4) == 0);
     teardown(baseline);
     g_benching = false;

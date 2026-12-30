@@ -249,8 +249,10 @@ configures itself its IPv4 address is asked for anew
 (`dhcp_client_restart`, or the configuration `netif_register` put off),
 which is done for one that is set down as well: it stays down, and
 `netif_set_up(true)` kicks the client.
-Thread context; sleeps. Not exported to modules: a Wi-Fi driver's link is
-reported by the kernel's Wi-Fi layer.
+Told what it knows, it does nothing, so a driver's worker may call it at
+every pass. Thread context; sleeps. Exported to modules: an Ethernet
+driver calls it, and a Wi-Fi driver's link is reported by the kernel's
+Wi-Fi layer.
 
 **`bool netif_owns_ipv4(uint32_t addr)`, `bool netif_owns_ipv6(const struct in6_addr *a)`**
 True when the address belongs to a registered interface (loopback
