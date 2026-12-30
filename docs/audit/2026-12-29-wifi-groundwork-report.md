@@ -70,13 +70,16 @@ they are fixed in one that follows it.
   dormant interface, and `netif_set_up(true)` only kicks a client that is there. An interface that joined its network
   while it was set down therefore had no DHCP client when it was set up, and never an address. The address is now
   asked for when the link comes, set up or not (nothing is sent while it is down; setting it up kicks the client, as
-  for an interface registered down with a link). Test: `test_carrier` in `tests/host/test_netif.c`, which fails on
-  the code as it was (no client is started).
+  for an interface registered down with a link). Test: `test_carrier` in `tests/host/test_netif.c`.
+  `tools/carrier-down-probe.py` runs it; with `--old`, which puts the old condition back in a throwaway worktree, the
+  test's checks of it fail (no client is started), built for either architecture.
 - **A name under /lib/firmware that is no file.** `firmware_load` opened the name and looked at what it was after.
   A named pipe's open waits for a writer, so a pipe under a firmware's name made the driver's start wait for ever.
   The name is now looked up first and only a regular file is opened. Test: the kernel self-test `firmware` makes a
-  named pipe under /lib/firmware and expects `-EISDIR`. (On the code as it was the load waits in the pipe's open:
-  read from the code, not run, since that boot would not come back.)
+  named pipe under /lib/firmware and has a second thread ask for it, with two seconds to answer `-EISDIR`; a load
+  that is still waiting then is let go by a writer of the test's own, and the test fails. `tools/firmware-pipe-probe.py`
+  boots it; with `--old`, which reverses the fix in `firmware.cee`, the self-test fails with "a named pipe under a
+  firmware's name was opened", on both architectures.
 
 ## Tests
 
