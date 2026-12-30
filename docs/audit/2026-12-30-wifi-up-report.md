@@ -46,5 +46,9 @@ groundwork.
 ## What could not be tested
 
 The laptop is on the owner's network and was read through the owner's own computer, not from where this was written.
-It ran a build from before the review's fixes. The address it has by DHCP came and went over the Wi-Fi; a run with the
-cable unplugged, and one of the build with this change and the review's fixes, are still to do.
+It ran a build from before the review's fixes. Its first run is written up in a comment on pull request 800: a scan
+in 4.8 s with 12 entries on both bands; a WPA2 join on channel 36, `wifi leave`, and `wifi up` with the kept
+passphrase; and, with the interface set up by hand and the wired one down for 50 seconds, DHCP, 20 of 20 pings to the
+router, a 10 MB download and a VPN tunnel that stayed up, with no firmware error in the log. The same run found this
+fault. A run of the build with this change and the review's fixes is still to do, and so are an open network, a weak
+signal, a long run and throughput.
