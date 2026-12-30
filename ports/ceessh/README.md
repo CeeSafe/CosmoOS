@@ -6,13 +6,14 @@ system's ssh server stays dropbear (`ports/dropbear/`), and OpenSSH's `sshd` sta
 
 | Source | Version | SHA-256 |
 |---|---|---|
-| ceessh, as generated C (`ceessh-0.1.6.tar.gz`, its `tools/dist.sh`) | 0.1.6 | `CEESSH_SHA256` in `ceessh.mk` |
+| ceessh, as generated C (`ceessh-0.1.10.tar.gz`, its `tools/dist.sh`) | 0.1.10 | `CEESSH_SHA256` in `ceessh.mk` |
 
 ## The build (`ceessh.mk`)
 
 The archive holds the C that `ceesafec` generates from ceessh, `ceetls` (its cryptography) and CeeSafe's library. It is
-generated C and not CeeSafe because ceessh needs ceesafec 0.95.124, and the kernel's pinned one is older
-(`scripts/cee-gen.py`). The same sources and `ceesafec` give the same archive.
+generated C and not CeeSafe because ceessh needs ceesafec 0.95.124 or later, and the kernel's pinned one
+(`scripts/cee-gen.py`) was older when the port was made. It no longer is; the port still takes the C. The same sources and `ceesafec` give
+the same archive.
 It is fetched from `dist/` in ceessh's
 repository, by commit, then from this repository's
 [`pinned-sources`](https://github.com/CeeSafe/CosmoOS/releases/tag/pinned-sources) release.
@@ -53,11 +54,20 @@ An upgrade of the package replaces that file. It follows no symbolic link in a p
 `linux/openat2.h`, so CeeSafe's library opens the folders one by one, with `O_PATH`, which the Linux personality takes
 since 2026-12-26 (`docs/compat/linux/design.md`). Before 0.1.6 it did not work here.
 
+**A key for one folder.** Since 0.1.8 a line in `authorized_keys` can give a key this rsync in one folder and nothing
+else, with no change to `/etc/ssh/ceesshd_config`:
+
+    command="internal-rsync -d /srv/backup/laptop",restrict ssh-ed25519 AAAA... laptop
+
+For that login the folder is `/`: `rsync -a x/ root@host:/x` writes to `/srv/backup/laptop/x`. With `-R` before `-d` it
+can only read. A shell, a command, sftp, `..` and links that lead out of the folder are refused. ceessh's
+[`docs/RSYNC.md`](https://github.com/CeeSafe/ceessh/blob/v0.1.10/docs/RSYNC.md) says what it does not protect from.
+
 ## Tests
 
 `make test-ports`, step t (`tests/boot/ports_test.py`), which also copies a tree there and back with each `rsync` the
-host has. ceessh's own tests run against OpenSSH's, dropbear's and PuTTY's clients, against rsync's, and against clients
-that break the protocol.
+host has, and tries to leave the folder with a key for one. ceessh's own tests run against OpenSSH's, dropbear's and
+PuTTY's clients, against rsync's, and against clients that break the protocol.
 
 ceessh writes its host key with CeeSafe's `File.write`, which sends first and writes when told `ENOTSOCK`. The Linux
 personality said `EBADF` for a socket call on a file until this port (`compat/linux/lxsock.cee`, `noSock`;
