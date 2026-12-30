@@ -96,6 +96,23 @@ Two changed nothing a test can see:
   everything before it begins. The line is there so that no key stays in memory after its network, which is not
   something a test of what the station does can show.
 
+## After review
+
+Four findings of the review on the pull request, all right, and two more places of a mistake it found in the unit
+before this one. Fixed in a commit after the first two. Each was planted again, one at a time, in the fixed code, and
+`test_review` in `tests/host/test_wlansta.c` found each (the last column).
+
+| What | Before | Now | Planted again |
+|---|---|---|---|
+| A try finished as another | The worker handled an association response in steps, with the driver's `assoc` (which sleeps) in the middle, and committed the result whatever had happened meanwhile; a command's leave and join ran between its steps, and the driver could be told of one network while the state said another | A command's join or leave, and the worker's turn at one frame or at the timers, are one at a time (`TURN`, a mutex taken before the layer's `CALLS`). `wlan_sta_gone`, which runs under `CALLS`, cannot take it: every try has a number (`attempt`), and the worker looks after each call of the driver whether the try is still the adapter's | Without the look: a link comes up for an adapter that went. Without the turn in join: the driver's stand-in sees one mutex held where it expects two |
+| Frames of an earlier try | A frame that waited in the queue while its network was left and another (or the same) joined was read as the new try's: a late authentication answer moved the new try on | Each queued frame carries its try's number and is dropped when that is no longer the adapter's | The stale answer sends an association request |
+| A join for a network that hides its name | A join that waits scans when the network is not among those heard, but for any network; one that keeps its name out of its beacons answers only a request by name, so it was never found | The scan asks by name (`wlan_scan.ssid`, which the driver sends as a directed probe request) | The driver's stand-in is asked for no name |
+| The driver not told to leave | When the driver's `join` failed, or went well and the first request could not be sent, the station was idle and the driver still on the network's channel; wlan.h says `leave` follows a `join` that failed, too | `begin()` calls `wlan_drv_leave` on both | The leaves are not counted |
+| A time that could go backwards (twice) | `findBss` read the clock before the lock and subtracted a network's stamp; the worker's timers subtracted the last beacon's stamp, which the interrupt writes, from a clock read earlier. Either difference could be negative, which is a kernel panic | `findBss` reads the clock under the lock and uses `since()`; the timers compare before they subtract | `findBss`: the test panics in the checked subtraction. The timers: the first commit's `wlansta.cee` panics at that line under the same test |
+
+Checked again after the fix: `make host-test`, `make cee-check`, the analyzer gate, and the debug boots of both
+architectures.
+
 ## Validation
 
 Run where this was written, a four-CPU x86-64 Linux machine without KVM, with clang 18.1.3 and QEMU 10.0.13 built from

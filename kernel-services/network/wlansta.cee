@@ -320,10 +320,14 @@ struct Sta {
     gtkSet: [bool; 4];
     gtk: [[u8; 16]; 4];
     gtkPn: [u64; 4];
-    // Frames waiting for the worker.
+    // Frames waiting for the worker, each with the try it was taken for (`attempt` then): a frame that waited
+    // while its network was left, or another joined, is not read as the new one's.
     queue: [usize; 32];
+    tags: [u32; 32];
     head: usize;
     count: usize;
+    /// Counts the tries and their ends: what was begun under one number is not finished under another.
+    attempt: u32;
     rx: u64;
     tx: u64;
     dropped: u64;
@@ -336,8 +340,8 @@ fn noSta() -> Sta => Sta {
     deadline_ns: 0, retry_ns: 0, aid: 0, beacon_ns: 0, rssi: 0, haveAnonce: false, anonce: [0; 32], snonce: [0; 32],
     sentSecond: false, repeats: 0, replayValid: false, replay: 0, havePending: false, pendKck: [0; 16],
     pendKek: [0; 16], pendTk: [0; 16], haveKeys: false, kck: [0; 16], kek: [0; 16], tk: [0; 16], txPn: 0,
-    rxPn: [0; 17], gtkSet: [false; 4], gtk: [[0; 16]; 4], gtkPn: [0; 4], queue: [0; 32], head: 0, count: 0, rx: 0,
-    tx: 0, dropped: 0,
+    rxPn: [0; 17], gtkSet: [false; 4], gtk: [[0; 16]; 4], gtkPn: [0; 4], queue: [0; 32], tags: [0; 32], head: 0, count: 0,
+    attempt: 0, rx: 0, tx: 0, dropped: 0,
 };
 
 struct Stas {
@@ -348,6 +352,12 @@ struct Stas {
 fn noStas() -> Stas => Stas { s: [noSta(), noSta()] };
 
 static STA: IrqSpinLock<Stas> = IrqSpinLock<Stas>.constant("wlansta\0".ptr as *CChar, noStas());
+/// One at a time: a command's join or leave, and the worker's turn at a frame or at the timers. Each is several
+/// steps with calls of the driver between them (which sleep), and one in the middle of another's would have the
+/// driver told of one network and the station's state say another. Taken before wlan.cee's CALLS, never under it:
+/// wlan_sta_gone, which is called under CALLS, does without it, and the worker looks again after each call of the
+/// driver whether the try it began is still the adapter's (`attempt`). Its value counts the turns.
+static TURN: Mutex<u64> = Mutex<u64>.constant("wlansta.turn\0".ptr as *CChar, 0);
 /// What the worker sleeps on, and whether there is something for it.
 static mut WORK: waitqueue = waitqueue {};
 static PENDING: AtomicBool = AtomicBool.constant(false);
@@ -614,6 +624,7 @@ unsafe fn begin(index: usize) -> i32 {
         var guard = STA.lock();
         let s = borrow mut guard.data().s[index];
         forget(mut s);
+        s.attempt = s.attempt.wrappingAdd(1);
         s.state = S_AUTH;
         s.tries = 1;
         let now = clock_now_ns();
@@ -635,10 +646,16 @@ unsafe fn begin(index: usize) -> i32 {
         rc = sendAuth(index);
     }
     if (rc != 0) {
-        var guard = STA.lock();
-        let s = borrow mut guard.data().s[index];
-        s.state = S_IDLE;
-        s.error = rc;
+        {
+            var guard = STA.lock();
+            let s = borrow mut guard.data().s[index];
+            s.state = S_IDLE;
+            s.error = rc;
+            s.attempt = s.attempt.wrappingAdd(1);
+        }
+        // wlan.h: `leave` is called after a `join` that failed, too, and after one that went well when the first
+        // request could not be sent: the driver does not stay on a network the station is not joining.
+        wlan_drv_leave(truncate<u32>(index));
     }
     return rc;
 }
@@ -669,6 +686,7 @@ unsafe fn end(index: usize, error: i32, forGood: bool, tell: bool) {
         let s = borrow mut guard.data().s[index];
         s.state = S_IDLE;
         s.error = error;
+        s.attempt = s.attempt.wrappingAdd(1);
         s.retry_ns = clock_now_ns() + RETRY_NS;
         if (forGood) {
             s.wanted = false;
@@ -697,6 +715,9 @@ unsafe fn join(index: u32, bss: *wlan_bss, mac: *u8, pmk: *u8) -> i32 {
     if ((b.flags & 1) == 0 || (!open && pmk == (0 as *u8)) || b.ssid_len > 32 || b.nrates > 16) {
         return -EINVAL;
     }
+    var turn = TURN.lock();
+    let turns = turn.data();
+    *turns = (*turns).wrappingAdd(1);
     end(index as usize, 0, true, true);
     {
         var guard = STA.lock();
@@ -736,6 +757,9 @@ unsafe fn join(index: u32, bss: *wlan_bss, mac: *u8, pmk: *u8) -> i32 {
 @export("wlan_sta_leave")
 unsafe fn leave(index: u32) {
     if ((index as usize) < DEVS) {
+        var turn = TURN.lock();
+        let turns = turn.data();
+        *turns = (*turns).wrappingAdd(1);
         end(index as usize, 0, true, true);
         var guard = STA.lock();
         guard.data().s[index as usize].pmk = [0; 32];
@@ -751,7 +775,8 @@ unsafe fn gone(index: u32) {
         return;
     }
     while (true) {
-        let m = pop(index as usize);
+        var tag: u32 = 0;
+        let m = pop(index as usize, mut tag);
         if (m == 0) {
             break;
         }
@@ -760,6 +785,7 @@ unsafe fn gone(index: u32) {
     var guard = STA.lock();
     let s = borrow mut guard.data().s[index as usize];
     forget(mut s);
+    s.attempt = s.attempt.wrappingAdd(1);
     s.state = S_IDLE;
     s.wanted = false;
     s.pmk = [0; 32];
@@ -852,12 +878,14 @@ unsafe fn input(index: u32, frame: *u8, len: u32, rssi: i32) {
     }
     let f = Slice.fromRaw(frame, len as usize);
     let kind = f[0] & 0x0c;
+    var attempt: u32 = 0;
     {
         var guard = STA.lock();
         let s = borrow mut guard.data().s[index as usize];
         if (s.state == S_IDLE) {
             return;
         }
+        attempt = s.attempt;
         if (kind == 0x00) {
             // Management: from the access point, about its own network.
             if (f[10..16] != s.bssid[..] || f[16..22] != s.bssid[..]) {
@@ -900,24 +928,27 @@ unsafe fn input(index: u32, frame: *u8, len: u32, rssi: i32) {
     {
         var guard = STA.lock();
         let s = borrow mut guard.data().s[index as usize];
-        if (s.state == S_IDLE || s.count == QUEUE) {
+        // (The try the frame was looked at for may be over since the lock was let go for the copy.)
+        if (s.state == S_IDLE || s.attempt != attempt || s.count == QUEUE) {
             m_freem(m);
             return;
         }
         s.queue[(s.head + s.count) % QUEUE] = m as usize;
+        s.tags[(s.head + s.count) % QUEUE] = attempt;
         s.count += 1;
     }
     wake();
 }
 
-/// The next frame that waits for adapter `index`, or 0.
-fn pop(index: usize) -> usize {
+/// The next frame that waits for adapter `index`, or 0, and in `tag` the try it was taken for.
+fn pop(index: usize, tag: borrow mut u32) -> usize {
     var guard = STA.lock();
     let s = borrow mut guard.data().s[index];
     if (s.count == 0) {
         return 0;
     }
     let m = s.queue[s.head];
+    *tag = s.tags[s.head];
     s.head = (s.head + 1) % QUEUE;
     s.count -= 1;
     return m;
@@ -926,13 +957,16 @@ fn pop(index: usize) -> usize {
 fn le16(b: Slice<u8>, at: usize) -> u16 => (b[at] as u16) | ((b[at + 1] as u16) << 8);
 
 /// An answer or a farewell of the access point's: `body` is what follows the header.
-/// Safety: thread context; not under STA or CALLS.
-unsafe fn management(index: usize, subtype: u8, body: Slice<u8>) {
+/// Safety: thread context, in the worker's turn; not under STA or CALLS.
+unsafe fn management(index: usize, subtype: u8, body: Slice<u8>, tag: u32) {
     var state: u8 = S_IDLE;
     var open = true;
     {
         var guard = STA.lock();
         let s = borrow guard.data().s[index];
+        if (s.attempt != tag) {
+            return;
+        }
         state = s.state;
         open = s.open;
     }
@@ -967,6 +1001,9 @@ unsafe fn management(index: usize, subtype: u8, body: Slice<u8>) {
         {
             var guard = STA.lock();
             let s = borrow mut guard.data().s[index];
+            if (s.attempt != tag || s.state != S_AUTH) {
+                return; // the adapter went meanwhile
+            }
             s.state = S_ASSOC;
             s.tries = 1;
             s.deadline_ns = clock_now_ns() + ASK_NS;
@@ -994,6 +1031,11 @@ unsafe fn management(index: usize, subtype: u8, body: Slice<u8>) {
         {
             var guard = STA.lock();
             let s = borrow mut guard.data().s[index];
+            // The driver's call slept. No command had its turn meanwhile, but the adapter may have gone
+            // (wlan_sta_gone): what was begun as one try is finished as that try or not at all.
+            if (s.attempt != tag || s.state != S_ASSOC) {
+                return;
+            }
             s.aid = aid;
             let now = clock_now_ns();
             s.beacon_ns = now;
@@ -1186,6 +1228,9 @@ unsafe fn eapol(index: usize, f: Slice<u8>, secured: bool) {
         {
             var guard = STA.lock();
             let s = borrow mut guard.data().s[index];
+            if (s.state != S_KEYS && s.state != S_RUN) {
+                return; // the adapter went while the fourth message was sent
+            }
             if (!s.haveKeys || s.tk != s.pendTk) {
                 s.tk = s.pendTk;
                 s.txPn = 0;
@@ -1355,9 +1400,24 @@ unsafe fn dataIn(index: usize, m: *mut mbuf, h: borrow wlan_header) {
     wlan_nif_put(nif);
 }
 
-/// One frame that waited: read, and sent where it belongs. Takes `m`.
-/// Safety: thread context; not under STA or CALLS.
-unsafe fn handle(index: usize, m: *mut mbuf) {
+/// One frame that waited: read, and sent where it belongs, when the try it was taken for (`tag`) is still the
+/// adapter's. Takes `m`.
+/// Safety: thread context, in the worker's turn; not under STA or CALLS.
+unsafe fn handle(index: usize, m: *mut mbuf, tag: u32) {
+    var stale = false;
+    {
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index];
+        if (s.attempt != tag) {
+            // It waited while its network was left or another joined: it says nothing about this one.
+            s.dropped += 1;
+            stale = true;
+        }
+    }
+    if (stale) {
+        m_freem(m);
+        return;
+    }
     let mb = Ptr.toBorrow(m as *mbuf);
     var header: wlan_header;
     let hp = borrow mut header as *mut wlan_header;
@@ -1368,7 +1428,7 @@ unsafe fn handle(index: usize, m: *mut mbuf) {
     let h = Ptr.toBorrow(hp as *wlan_header);
     if (h.kind == 0) {
         let f = Slice.fromRaw(mb.data as *u8, mb.len as usize);
-        management(index, h.subtype << 4, f[h.hlen as usize..]);
+        management(index, h.subtype << 4, f[h.hlen as usize..], tag);
         m_freem(m);
     } else if (h.kind == 2) {
         dataIn(index, m, h);
@@ -1409,7 +1469,8 @@ unsafe fn timers(index: usize, now: u64) -> u64 {
                 next = s.deadline_ns - now;
             }
         } else if (state == S_RUN) {
-            silent = now - s.beacon_ns > BEACON_NS;
+            // (A beacon heard since the worker read the clock has the later stamp: no time, not an overflow.)
+            silent = now > s.beacon_ns && now - s.beacon_ns > BEACON_NS;
         } else if (wanted) {
             due = now >= s.retry_ns;
             if (!due && s.retry_ns - now < next) {
@@ -1460,12 +1521,19 @@ unsafe fn work() -> u64 {
     var next: u64 = IDLE_NS;
     for (index in 0..DEVS) {
         while (true) {
-            let m = pop(index);
+            var tag: u32 = 0;
+            let m = pop(index, mut tag);
             if (m == 0) {
                 break;
             }
-            handle(index, m as *mut mbuf);
+            var turn = TURN.lock();
+            let turns = turn.data();
+            *turns = (*turns).wrappingAdd(1);
+            handle(index, m as *mut mbuf, tag);
         }
+        var turn = TURN.lock();
+        let turns = turn.data();
+        *turns = (*turns).wrappingAdd(1);
         let t = timers(index, clock_now_ns());
         if (t < next) {
             next = t;
