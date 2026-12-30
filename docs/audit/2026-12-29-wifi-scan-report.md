@@ -61,6 +61,27 @@ its size, with invariant N37's bounds asserted on whatever is accepted.
 `test-net-login`, stage g: on a booted system the node is there and root's alone, its state is empty, and `wifi` says
 that there is no adapter. That is all a boot can test: QEMU has no Wi-Fi adapter.
 
+## After review
+
+Two findings of the review on the pull request, both right, fixed in a second commit:
+
+- **A time that could go backwards (a kernel panic).** `report()` read the clock before it took the adapters' lock and
+  subtracted each network's `seen_ns` from it, and `expire()` subtracted a scan's `since_ns` the same way. A frame
+  heard, or a scan begun, by another thread between the read and the lock has the later stamp; CeeSafe's subtraction
+  is checked, so the difference was an overflow, which in the kernel is a panic. The clock is now read under the lock,
+  and every elapsed time goes through `since()`, which is nothing when the stamp is the later one (as timer.h's
+  `clock_delta_ns`). Test: `test_scan` reads the state, the networks and starts a scan with a clock three seconds
+  behind the frame's and the scan's; before the fix that aborts the test in the checked subtraction.
+- **A scan's failure lost to its waiter.** A program that waited for its scan read the adapter's last error when it
+  woke, and only if the adapter's current scan was still its own; another program that began the next scan between
+  the chip's answer and the waiter's wake made the waiter return success for a scan that had failed. The adapter now
+  keeps which scan its last error belongs to (`ended`), and the waiter returns that error when the scan is its own.
+  Test: `test_scan` has the chip fail a scan and another program begin the next one before the waiter runs again;
+  the waiter is told -EIO (with the old return line it is told that the scan went well, and the test fails).
+
+Checked again after the fix: `make host-test`, `make cee-check`, the analyzer gate, and the debug boots of both
+architectures.
+
 ## Validation
 
 Run where this was written, a four-CPU x86-64 Linux machine without KVM, with clang 18.1.3 and QEMU 10.0.13 built from

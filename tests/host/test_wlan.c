@@ -520,6 +520,18 @@ static void chip_scans(void)
     wlan_scan_done((uint32_t)g_dev, g_asked.id, 0);
 }
 static void chip_fails(void) { wlan_scan_done((uint32_t)g_dev, g_asked.id, -EIO); }
+/* The scan fails in the chip, and before the program that waits for it runs again, another program begins the
+ * next scan. */
+static void chip_fails_and_another_scans(void)
+{
+    chip_fails();
+    g_nonblock = true;
+    EXPECT(say("scan") == 4);
+    g_nonblock = false;
+}
+/* A frame is heard, and a scan begun, at a later time than the reader of the state holds: the clock of another
+ * CPU, or a `now` read before the adapters' lock was had. */
+static void clock_back(void) { g_now -= 3 * SECOND; }
 static void adapter_pulled(void)
 {
     long live = g_live;
@@ -540,6 +552,10 @@ static void test_scan(void)
     home(1, "Home", 6);
     hear(6, -48);
     EXPECT(lines() == 2);
+    /* A reader whose clock is behind the frame's and the scan's: no time has passed, and nothing worse. */
+    clock_back();
+    EXPECT(lines() == 2 && strstr(state(), " join 0 ") != NULL && say("scan") == -EBUSY);
+    g_now += 3 * SECOND;
     /* The end of another scan than this one is nobody's. */
     wlan_scan_done(0, first + 1, 0);
     wlan_scan_done(0, first - 1, -EIO);
@@ -568,34 +584,39 @@ static void test_scan(void)
     /* A scan that failed in the chip: the program is told. */
     g_while_waiting = chip_fails;
     EXPECT(say("scan") == -EIO && strstr(state(), " idle scans=5 error=-5\n") != NULL);
+    /* And is told of its own scan though another program has begun the next one by the time it runs again. */
+    g_while_waiting = chip_fails_and_another_scans;
+    EXPECT(say("scan") == -EIO && strstr(state(), " scanning scans=6 error=-5\n") != NULL);
+    wlan_scan_done(0, g_asked.id, 0);
+    EXPECT(strstr(state(), " idle scans=7 error=0\n") != NULL);
     /* A chip that never says it is through: after twenty seconds the scan is over. */
     g_while_waiting = NULL;
     g_wait_rc = -ETIMEDOUT;
-    EXPECT(say("scan") == -ETIMEDOUT && strstr(state(), " idle scans=6 error=-110\n") != NULL);
+    EXPECT(say("scan") == -ETIMEDOUT && strstr(state(), " idle scans=8 error=-110\n") != NULL);
     uint32_t late = g_asked.id;
-    EXPECT(say("scan") == -ETIMEDOUT && strstr(state(), " idle scans=7 error=-110\n") != NULL);
+    EXPECT(say("scan") == -ETIMEDOUT && strstr(state(), " idle scans=9 error=-110\n") != NULL);
     wlan_scan_done(0, late, 0);   /* what it says now is too late */
-    EXPECT(strstr(state(), " idle scans=7 error=-110\n") != NULL);
+    EXPECT(strstr(state(), " idle scans=9 error=-110\n") != NULL);
     /* A signal ends the wait and not the scan. */
     g_wait_rc = -EINTR;
-    EXPECT(say("scan") == -EINTR && strstr(state(), " scanning scans=7 error=-110\n") != NULL);
+    EXPECT(say("scan") == -EINTR && strstr(state(), " scanning scans=9 error=-110\n") != NULL);
     wlan_scan_done(0, g_asked.id, 0);
-    EXPECT(strstr(state(), " idle scans=8 error=0\n") != NULL);
+    EXPECT(strstr(state(), " idle scans=10 error=0\n") != NULL);
 
     /* A program that did not wait, and a chip that never ends: the state says so after twenty seconds, and the next
      * scan begins. */
     g_nonblock = true;
     EXPECT(say("scan") == 4);
     g_now += 19 * SECOND;
-    EXPECT(strstr(state(), " scanning scans=8 ") != NULL && say("scan") == -EBUSY);
+    EXPECT(strstr(state(), " scanning scans=10 ") != NULL && say("scan") == -EBUSY);
     g_now += 2 * SECOND;
-    EXPECT(strstr(state(), " idle scans=9 error=-110\n") != NULL);
+    EXPECT(strstr(state(), " idle scans=11 error=-110\n") != NULL);
     EXPECT(say("scan") == 4);
     g_now += 21 * SECOND;
     scans = g_scans;
     EXPECT(say("scan") == 4 && g_scans == scans + 1);   /* without a look at the state between */
     wlan_scan_done(0, g_asked.id, 0);
-    EXPECT(strstr(state(), " idle scans=11 error=0\n") != NULL);
+    EXPECT(strstr(state(), " idle scans=13 error=0\n") != NULL);
 
     /* The adapter is taken away while a program waits: the program is told, and nothing of the adapter is left. */
     g_nonblock = false;

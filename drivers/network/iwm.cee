@@ -33,6 +33,15 @@
 
 @header("kernel/timer.h", "kernel/thread.h", "kernel/wait.h")
 extern "C" {
+    // Orders the CPU's stores to DMA memory before the register write that follows (dma.h: any context).
+    @effects()
+    fn dma_sync_for_device(dev: *mut device, dma: u64, len: usize, dir: u32);
+}
+
+/// dma.h's enum dma_dir.
+const DMA_BIDIRECTIONAL: u32 = 2;
+
+extern "C" {
     // udelay spins (timer.h: usable anywhere).
     @effects()
     fn udelay(us: u64);
@@ -694,6 +703,12 @@ struct Ctl {
     /// The antenna the last scan asked with (iwm(4)'s sc_scan_last_antenna).
     scanAntenna: u32;
     registered: bool;
+    /// The layer has the adapter's address (wlan_address answered 0). Until it has, each start tells it again: a
+    /// refusal for want of memory is not for ever.
+    addressed: bool;
+    /// A stop that could not see every DMA channel idle, and none since that did: the chip may still write the
+    /// driver's memory, whatever the later stops find to do. Remove keeps the memory then.
+    unstopped: bool;
 }
 
 /// One calibration result: where it is in the phy db's memory.
@@ -1149,16 +1164,26 @@ fn rxDmaOff(a: borrow Iwm, c: borrow mut Ctl) {
     }
 }
 
+/// The CPU's stores to a piece of DMA memory are ordered before the register write that follows and tells the chip
+/// to read it (dma.h: coherent memory needs no copy, and the write to the chip's register is no barrier by itself
+/// on every machine).
+///
+/// Safety: the device is live for as long as its state is, and the piece is the driver's own allocation.
+fn ordered(a: borrow Iwm, d: borrow Dma) {
+    unsafe { dma_sync_for_device(Pci.deviceOf(a.pdev), d.pa, d.size, DMA_BIDIRECTIONAL); }
+}
+
 /// iwm_stop_device: every DMA channel stopped, the rings as they were made, the chip in its low power state and
-/// reset. Whether the transmit channels all went idle, or its DMA was never set up: memory the chip may still write
-/// must not be freed.
+/// reset. Whether its memory may be freed: every transmit channel was seen idle, by this stop or, with no DMA set up
+/// since, by the one before. A stop that did not see it is remembered (`unstopped`) by the stops that follow, which
+/// find the chip powered down and nothing to ask: memory the chip may still write must not be freed.
 fn stopDevice(a: borrow Iwm, c: borrow mut Ctl) -> bool {
     var idle = true;
     if (!c.powered) {
         // Never started, or stopped already: there is nothing in the chip to stop.
         intOff(a);
         c.started = false;
-        return true;
+        return !c.unstopped;
     }
     {
         var guard = a.shared.lock();
@@ -1211,10 +1236,14 @@ fn stopDevice(a: borrow Iwm, c: borrow mut Ctl) -> bool {
     intOff(a);
     let _ = prepareCardHw(a);
     c.started = false;
-    idle = idle || !c.dma;
+    if (idle) {
+        c.unstopped = false; // every channel answered: whatever an earlier stop left running has stopped
+    } else if (c.dma) {
+        c.unstopped = true;
+    }
     c.powered = false;
     c.dma = false;
-    return idle;
+    return !c.unstopped;
 }
 
 // ---- The rings as the chip is told of them (iwm_nic_config, iwm_nic_rx_legacy_init, iwm_nic_tx_init, iwm_nic_init) ----
@@ -1275,6 +1304,7 @@ fn nicRxInit(a: borrow Iwm, c: borrow mut Ctl) -> bool {
     wr8(a, CSR_INT_COALESCING, HOST_INT_TIMEOUT_DEF);
     setBits(a, CSR_INT_COALESCING, HOST_INT_OPER_MODE); // the 3160's and 7260's interrupt coalescing bug
     nicUnlock(a, mut c);
+    ordered(a, borrow a.rxRing); // the descriptors written above, before the chip is given the ring
     wr32(a, FH_RSCSR_CHNL0_WPTR, 8);
     {
         var guard = a.shared.lock();
@@ -1527,6 +1557,7 @@ fn waitFor(a: borrow Iwm, ms: u32, what: u32) -> bool {
 /// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
 fn loadPiece(a: borrow Iwm, c: borrow mut Ctl, addr: u32, piece: Slice<u8>) -> i32 {
     mem(a.fwBuf.va, a.fwBuf.size)[0..piece.length].copyFrom(piece);
+    ordered(a, borrow a.fwBuf); // before the channel is enabled below
     let extended = addr >= FW_MEM_EXTENDED_START && addr <= FW_MEM_EXTENDED_END;
     if (extended && !prphSet(a, mut c, LMPM_CHICK, LMPM_CHICK_EXTENDED_ADDR_SPACE)) {
         return -EBUSY;
@@ -1825,6 +1856,10 @@ fn cmdRun(a: borrow Iwm, c: borrow mut Ctl, id: u32, len: usize) -> i32 {
     }
     updateSched(a, c, qid, idx);
     c.cmdCur = (idx + 1) % TX_RING_COUNT;
+    // The command, its descriptor and its count are in memory before the chip is told of them.
+    ordered(a, borrow a.cmd);
+    ordered(a, borrow a.txRing[qid as usize]);
+    ordered(a, borrow a.sched);
     wr32(a, HBUS_TARG_WRPTR, (qid << 8) | c.cmdCur);
     let answered = waitFor(a, WAIT_CMD_MS, FOR_CMD);
     nicUnlock(a, mut c);
@@ -2543,11 +2578,13 @@ unsafe fn iwmScan(arg: *mut void, req: *wlan_scan) -> i32 {
         let _ = stopDevice(a, mut c);
     }
     if (!c.started) {
-        let known = c.nvm.read;
         let rc = start(a, mut c);
-        if (!known && c.nvm.read) {
+        if (c.nvm.read && !c.addressed) {
+            // Until the layer has it: what it could not do this time (no memory for the interface) it may the next.
             let told = wlan_address(index, borrow c.nvm.mac as *[u8; 6] as *u8);
-            if (told != 0) {
+            if (told == 0) {
+                c.addressed = true;
+            } else {
                 klog(KLOG_ERROR, "iwm: %s: no interface for the adapter (%d)\0".ptr as *CChar, nameOf(a), told);
             }
         }
@@ -2784,6 +2821,7 @@ fn rxPoll(a: borrow Iwm, s: borrow mut Shared) {
         s.rxCur = (s.rxCur + 1) % RX_RING_COUNT;
     }
     hw = if (hw == 0) RX_RING_COUNT - 1 else hw - 1;
+    ordered(a, borrow a.rxRing);
     wr32(a, FH_RSCSR_CHNL0_WPTR, hw & ~7u32);
 }
 
@@ -2925,7 +2963,7 @@ fn noShared() -> Shared => Shared {
 fn makeIwm(pdev: *mut pci_device) -> Result<Box<Iwm, KernelHeap>, AllocError> {
     let ctl = Mutex<Ctl>.create("iwm.ctl\0".ptr as *CChar, Ctl {
         started: false, powered: false, dma: false, nicLocks: 0, cmdCur: 0, program: 0, fw: noFwInfo(), nvm: noNvm(), ltr: false, scanAntenna: 0,
-        registered: false,
+        registered: false, addressed: false, unstopped: false,
     })?;
     let shared = IrqSpinLock<Shared>.create("iwm\0".ptr as *CChar, noShared())?;
     return Box.createIn(KernelHeap {}, Iwm {
