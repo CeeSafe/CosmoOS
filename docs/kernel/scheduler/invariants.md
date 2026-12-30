@@ -389,8 +389,9 @@ warning forbidden).
 ## Gaps (documented, not invariants)
 
 - Cross-CPU `need_resched` is signalled by `IPI_RESCHEDULE` when the
-  target is idle or running lower priority; equal-priority wakes wait
-  for the target's slice to end (at most `SCHED_SLICE_NS`).
+  target is idle, running lower priority, or, at the fair level, ahead
+  of the woken thread (S39); at the other levels equal-priority wakes
+  wait for the target's slice to end (at most `SCHED_SLICE_NS`).
 - **A thread time-slicing with another on the same CPU is never
   moved.** Two compute-bound threads sharing a CPU alternate by
   preemption, so whichever of them is in the queue always carries
@@ -494,4 +495,11 @@ starves" does not hold: each new thread began 5 ms before the queue's
 minimum, ran for less than that, and left its place to the next. Check:
 `sched-chain` (`kernel/scheduler/waketest.cee`), `lxcgroup` in `make
 test-smp1`; `tools/fork-chain-probe.py`.
+
+**S39. At the fair level a wake runs the woken thread at once when it is
+behind.** `sched_wake` asks for a reschedule when the running thread is
+more than 1 ms of virtual time ahead of the woken one. S35 holds as it
+did: virtual time alone decides, and a sleeper's lead is still at most
+`FAIR_WAKE_BONUS_NS`. Check: `sched-wake-fair`
+(`kernel/scheduler/waketest.cee`); `tools/wake-fair-probe.py`.
 
