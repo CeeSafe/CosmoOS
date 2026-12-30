@@ -1,31 +1,73 @@
 // wifi.cee - Wi-Fi for people (docs/userland/design.md, "wifi"). A whole user program in CeeSafe (docs/build/ceesafe.md,
 // "User programs").
 //
-//   wifi           the adapters, and the networks last heard
-//   wifi scan      listen on every channel first, which takes a few seconds
+//   wifi                          the adapters, what each has joined, and the networks last heard
+//   wifi scan                     listen on every channel first, which takes a few seconds
+//   wifi join NAME [PASSPHRASE]   join the network NAME, and keep it for the next start
+//   wifi leave                    leave the network
+//   wifi forget NAME              no longer keep NAME
+//   wifi up                       join the first kept network that is in range (the service `wifi` at a start)
 //
 // The kernel's Wi-Fi layer (docs/kernel-services/network/design.md, "Wi-Fi") keeps the adapters and the networks
 // they hear, and /dev/net/wlan tells them as text, a line each (kernel-services/network/wlan.cee has the format). This
 // program asks for a scan there and prints the answer as a table, the strongest network first:
 //
 //   wlan0  3c:a9:f4:00:11:22
+//     joined Home, channel 36, -48 dBm
 //   NETWORK                           SIGNAL    CHANNEL  SECURITY
 //   Home                              -48 dBm        36  WPA2
 //   Cafe                              -80 dBm        11  none
 //   Office                            -85 dBm         1  802.1X (cannot be joined yet)
 //
 // A name is printed as its bytes are, with `?` for those that are no printable text; a network that keeps its name to
-// itself is "(hidden)". Joining a network is the unit that follows (backlog DRV-48). Exit status: 0, 1 when there is
-// no adapter or the scan failed, 2 for a usage error.
+// itself is "(hidden)".
+//
+// `join` asks the kernel to join (a write of `join <name> <passphrase>`, both in hexadecimal, which returns when the
+// network is joined or will not be). A network that wants a passphrase gets the one on the command line, or the one
+// kept for it, or is asked for on the terminal, without echo. A passphrase on the command line can be read by anyone
+// who may list processes while the command runs; asked for, it cannot.
+//
+// The networks joined are kept in /etc/wifi.conf, root's alone (0600), the last joined first, sixteen at most:
+//
+//   network 486f6d65 636f72726563742d686f727365
+//   network 43616665 -
+//
+// a name and its passphrase in hexadecimal, `-` for none. `wifi up` joins the first of them that is heard and can
+// be joined; the service `wifi` runs it at a start (/usr/share/svc/wifi, which the first `wifi join` copies to
+// /etc/svc, the way a service is switched on). Without the file, or without an adapter, `wifi up` does nothing and
+// says nothing. While joined, the kernel's station looks after the network by itself: one that goes away is
+// joined again when it is back.
+//
+// Exit status: 0; 1 when there is no adapter, or the scan or the join failed; 2 for a usage error.
 
 @header("cosmo/syscall.h")
 extern "C" {
     @cvalue("COSMO_O_RDWR")
     const O_RDWR: i32 = 2;
+    @cvalue("COSMO_O_RDONLY")
+    const O_RDONLY: i32 = 0;
+    @cvalue("COSMO_O_WRONLY | COSMO_O_CREAT | COSMO_O_TRUNC")
+    const O_NEW: i32 = 0x241;
     fn cosmo_open(path: *CChar, flags: i32, mode: u32) -> isize;
     fn cosmo_read(h: i32, buf: *mut void, len: usize) -> isize;
     fn cosmo_write(h: i32, buf: *void, len: usize) -> isize;
     fn cosmo_close(h: i32) -> isize;
+    fn cosmo_unlink(path: *CChar) -> isize;
+    fn cosmo_rename(from: *CChar, to: *CChar) -> isize;
+}
+
+@header("termios.h")
+extern "C" {
+    // Of the terminal's settings only the local flags are touched here; the rest is the C library's.
+    struct termios {
+        c_lflag: u32;
+    }
+    @cvalue("ECHO")
+    const ECHO: u32 = 1;
+    @cvalue("TCSANOW")
+    const TCSANOW: i32 = 0;
+    fn tcgetattr(fd: i32, t: *mut termios) -> i32;
+    fn tcsetattr(fd: i32, actions: i32, t: *termios) -> i32;
 }
 
 @header("string.h", "errno.h")
@@ -45,12 +87,44 @@ extern "C" {
     const EPERM: isize = 1;
     @cvalue("ETIMEDOUT")
     const ETIMEDOUT: isize = 110;
+    @cvalue("EINVAL")
+    const EINVAL: isize = 22;
+    @cvalue("EOPNOTSUPP")
+    const ENOTSUP: isize = 95;
+    @cvalue("ECONNREFUSED")
+    const ECONNREFUSED: isize = 111;
+    @cvalue("ECONNRESET")
+    const ECONNRESET: isize = 104;
+    @cvalue("EHOSTUNREACH")
+    const EHOSTUNREACH: isize = 113;
+    @cvalue("ENOKEY")
+    const ENOKEY: isize = 126;
+    @cvalue("EKEYREJECTED")
+    const EKEYREJECTED: isize = 129;
 }
 
 /// The state's most (wlan.cee's REPORT_MAX).
 const STATE_MAX: usize = 8192;
 /// The networks one adapter keeps (wlan.cee's BSS_MAX).
 const NETS: usize = 32;
+/// The networks kept for the next start, and the file's most.
+const KEPT: usize = 16;
+const CONF_MAX: usize = 4096;
+/// A name's and a passphrase's most (IEEE 802.11-2020 9.4.2.2 and J.4.1); a passphrase has eight characters at least.
+const NAME_MAX: usize = 32;
+const PASS_MAX: usize = 63;
+const PASS_MIN: usize = 8;
+
+/// A network that is kept: its name, and its passphrase if it has one.
+struct Kept {
+    name: [u8; 32];
+    nameLen: usize;
+    pass: [u8; 63];
+    passLen: usize;
+}
+
+@constant
+fn noKept() -> Kept => Kept { name: [0; 32], nameLen: 0, pass: [0; 63], passLen: 0 };
 
 /// One network of the state: where its line's words are.
 struct Net {
@@ -281,7 +355,614 @@ unsafe fn table(state: Slice<u8>, nets: borrow mut [Net; 32], count: usize) {
     }
 }
 
-/// Prints the state: each adapter's line, and its networks under it. How many adapters there were.
+
+/// `bytes` as hexadecimal.
+fn putHex(out: borrow mut TextWriter, bytes: Slice<u8>) {
+    for (i in 0..bytes.length) {
+        out.byte("0123456789abcdef".bytes()[(bytes[i] >> 4) as usize]);
+        out.byte("0123456789abcdef".bytes()[(bytes[i] & 15) as usize]);
+    }
+}
+
+/// Hexadecimal into bytes; how many, or null for what is none or does not fit.
+fn unhex(hex: Slice<u8>, out: SliceMut<u8>) -> usize? {
+    if ((hex.length & 1) != 0 || hex.length / 2 > out.length) {
+        return null;
+    }
+    var n = 0usize;
+    while (2 * n < hex.length) {
+        let high = hexDigit(hex[2 * n]) ?? { return null; };
+        let low = hexDigit(hex[2 * n + 1]) ?? { return null; };
+        out[n] = (high << 4) | low;
+        n += 1;
+    }
+    return n;
+}
+
+/// A name as a person reads it: its printable bytes, `?` for the others.
+fn putPlain(out: borrow mut TextWriter, name: Slice<u8>) {
+    for (i in 0..name.length) {
+        out.byte(if (name[i] < 0x20 || name[i] == 0x7f) 0x3f else name[i]);
+    }
+}
+
+/// What went wrong with a network, for a person.
+fn why(err: isize) -> StringView {
+    if (err == -EKEYREJECTED) {
+        return "the passphrase is not the network's";
+    }
+    if (err == -ETIMEDOUT) {
+        return "the access point does not answer";
+    }
+    if (err == -ECONNREFUSED) {
+        return "the access point refuses the station";
+    }
+    if (err == -ECONNRESET) {
+        return "the access point sent the station away";
+    }
+    if (err == -EHOSTUNREACH) {
+        return "the network is out of range";
+    }
+    if (err == -ENOKEY) {
+        return "the network wants a passphrase";
+    }
+    if (err == -ENOTSUP) {
+        return "this version cannot join it";
+    }
+    if (err == -ENOENT) {
+        return "no such network is in range";
+    }
+    if (err == -EBUSY) {
+        return "the adapter is busy; try again in a moment";
+    }
+    return "";
+}
+
+/// "  joined NAME, channel N, R dBm" and its like, from an adapter's link line in the state,
+/// "link wlanN joined|joining|down ADDRESS CHANNEL RSSI error=E ... NAME", whose first word is read already.
+/// Safety: user program context.
+unsafe fn putLink(line: Slice<u8>, from: usize) {
+    var at = from;
+    let adapter = word(line, mut at);
+    let doing = word(line, mut at);
+    let address = word(line, mut at);
+    let channel = word(line, mut at);
+    let rssi = word(line, mut at);
+    let error = word(line, mut at);
+    var name = Span { from: at, to: at };
+    while (true) {
+        let next = word(line, mut at);
+        if (next.from == next.to) {
+            break;
+        }
+        name = next;
+    }
+    if (name.from == name.to || adapter.from == adapter.to) {
+        return;
+    }
+    var plain: [u8; 32] = [0; 32];
+    let n = unhex(line[name.from..name.to], mut plain[..]) ?? 0;
+    var buffer: [u8; 200] = [0; 200];
+    var out = TextWriter.create(mut buffer[..]);
+    let state = line[doing.from..doing.to];
+    if (state == "joined".bytes()) {
+        out.text("  joined ");
+        putPlain(mut out, plain[..n]);
+        out.text(", channel ");
+        out.bytes(line[channel.from..channel.to]);
+        out.text(", ");
+        out.bytes(line[rssi.from..rssi.to]);
+        out.text(" dBm\n");
+    } else if (state == "joining".bytes()) {
+        out.text("  joining ");
+        putPlain(mut out, plain[..n]);
+        out.text("\n");
+    } else {
+        out.text("  not joined to ");
+        putPlain(mut out, plain[..n]);
+        let e = line[error.from..error.to];
+        var code: isize = 0;
+        if (e.length > 6 && e[..6] == "error=".bytes()) {
+            code = truncate<isize>(number(e[6..]) ?? 0);
+        }
+        let words = why(code);
+        if (words.length != 0) {
+            out.text(": ");
+            out.text(words);
+        } else if (code == 0) {
+            out.text(": looking for it");
+        }
+        out.text("\n");
+    }
+    put(1, out.written());
+}
+
+/// The link line of the adapter whose line ends at `from`, if the state has one before the next adapter's: where
+/// it begins and ends.
+fn linkOf(state: Slice<u8>, from: usize) -> Span? {
+    var at = from;
+    while (at < state.length) {
+        var end = at;
+        while (end < state.length && state[end] != 0x0a) {
+            end += 1;
+        }
+        let line = state[at..end];
+        var pos = 0usize;
+        let first = word(line, mut pos);
+        let kind = line[first.from..first.to];
+        if (kind == "link".bytes()) {
+            return Span { from: at, to: end };
+        }
+        if (kind.length != 0 && kind != "bss".bytes()) {
+            return null;
+        }
+        at = end + 1;
+    }
+    return null;
+}
+
+// ---- The networks kept (/etc/wifi.conf) ----
+
+/// Reads the kept networks into `kept`; how many. A file that is not there has none; lines that are no network's
+/// are passed over.
+/// Safety: user program context.
+unsafe fn keptRead(kept: borrow mut [Kept; 16]) -> usize {
+    let opened = cosmo_open("/etc/wifi.conf\0".ptr as *CChar, O_RDONLY, 0);
+    if (opened < 0) {
+        return 0;
+    }
+    var text: [u8; 4096] = [0; 4096];
+    let got = cosmo_read(truncate<i32>(opened), borrow mut text[0] as *mut u8 as *mut void, CONF_MAX);
+    let _ = cosmo_close(truncate<i32>(opened));
+    if (got <= 0) {
+        return 0;
+    }
+    let all = text[..truncate<usize>(got)];
+    var count = 0usize;
+    var at = 0usize;
+    while (at < all.length && count < KEPT) {
+        var end = at;
+        while (end < all.length && all[end] != 0x0a) {
+            end += 1;
+        }
+        let line = all[at..end];
+        at = end + 1;
+        var pos = 0usize;
+        let first = word(line, mut pos);
+        if (line[first.from..first.to] != "network".bytes()) {
+            continue;
+        }
+        let name = word(line, mut pos);
+        let pass = word(line, mut pos);
+        var k = noKept();
+        let nameLen = unhex(line[name.from..name.to], mut k.name[..]) ?? { continue; };
+        if (nameLen == 0) {
+            continue;
+        }
+        k.nameLen = nameLen;
+        if (line[pass.from..pass.to] != "-".bytes()) {
+            let passLen = unhex(line[pass.from..pass.to], mut k.pass[..]) ?? { continue; };
+            if (passLen < PASS_MIN) {
+                continue;
+            }
+            k.passLen = passLen;
+        }
+        kept[count] = k;
+        count += 1;
+    }
+    return count;
+}
+
+/// Writes the kept networks: a new file beside the old one, root's alone, put in its place whole.
+/// Safety: user program context.
+unsafe fn keptWrite(kept: borrow [Kept; 16], count: usize) -> bool {
+    var text: [u8; 4096] = [0; 4096];
+    var out = TextWriter.create(mut text[..]);
+    out.text("# The Wi-Fi networks this machine joins by itself, the last joined first: a name and its\n");
+    out.text("# passphrase in hexadecimal. `wifi join` adds one and `wifi forget` takes one out.\n");
+    for (i in 0..count) {
+        out.text("network ");
+        putHex(mut out, kept[i].name[..kept[i].nameLen]);
+        out.text(" ");
+        if (kept[i].passLen == 0) {
+            out.text("-");
+        } else {
+            putHex(mut out, kept[i].pass[..kept[i].passLen]);
+        }
+        out.text("\n");
+    }
+    let made = out.written();
+    let beside = "/etc/wifi.conf.new\0".ptr as *CChar;
+    let fd = cosmo_open(beside, O_NEW, 0o600);
+    if (fd < 0) {
+        complainErrno("/etc/wifi.conf", fd);
+        return false;
+    }
+    let wrote = cosmo_write(truncate<i32>(fd), made.ptr as *void, made.length);
+    let closed = cosmo_close(truncate<i32>(fd));
+    let whole = !out.truncated() && wrote == truncate<isize>(made.length) && closed >= 0;
+    let renamed = if (whole) cosmo_rename(beside, "/etc/wifi.conf\0".ptr as *CChar) else -28; // a short write is a full disk's
+    if (renamed < 0) {
+        complainErrno("/etc/wifi.conf", if (wrote < 0) wrote else renamed);
+        let _ = cosmo_unlink(beside);
+        return false;
+    }
+    return true;
+}
+
+/// Where `name` is among the kept, if it is.
+fn keptFind(kept: borrow [Kept; 16], count: usize, name: Slice<u8>) -> usize? {
+    for (i in 0..count) {
+        if (kept[i].name[..kept[i].nameLen] == name) {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// The service that joins at a start is switched on the way any is: its definition copied to /etc/svc
+/// (docs/userland/design.md, "Services"). Nothing when it is there already, or when the image has none.
+/// Safety: user program context.
+unsafe fn serviceOn() {
+    let to = "/etc/svc/wifi\0".ptr as *CChar;
+    let there = cosmo_open(to, O_RDONLY, 0);
+    if (there >= 0) {
+        let _ = cosmo_close(truncate<i32>(there));
+        return;
+    }
+    let from = cosmo_open("/usr/share/svc/wifi\0".ptr as *CChar, O_RDONLY, 0);
+    if (from < 0) {
+        return;
+    }
+    var text: [u8; 1024] = [0; 1024];
+    let got = cosmo_read(truncate<i32>(from), borrow mut text[0] as *mut u8 as *mut void, 1024);
+    let _ = cosmo_close(truncate<i32>(from));
+    if (got <= 0 || got == 1024) {
+        return;
+    }
+    let beside = "/etc/svc/wifi.new\0".ptr as *CChar;
+    let fd = cosmo_open(beside, O_NEW, 0o644);
+    if (fd < 0) {
+        return;
+    }
+    let wrote = cosmo_write(truncate<i32>(fd), borrow text[0] as *u8 as *void, truncate<usize>(got));
+    let closed = cosmo_close(truncate<i32>(fd));
+    if (wrote != got || closed < 0 || cosmo_rename(beside, to) < 0) {
+        let _ = cosmo_unlink(beside);
+        return;
+    }
+    put(1, "wifi: this network will be joined at every start (the service `wifi`)\n".bytes());
+}
+
+// ---- Joining ----
+
+/// What the state says of the network `name`: 0 when no access point of that name is heard, 1 for one that this
+/// version cannot join, 2 for an open one and 3 for one that wants a passphrase. Of several the strongest that can
+/// be joined counts, as in the kernel.
+fn heard(state: Slice<u8>, name: Slice<u8>) -> u32 {
+    var hex: [u8; 64] = [0; 64];
+    var w = TextWriter.create(mut hex[..]);
+    putHex(mut w, name);
+    let want = w.written();
+    var best: u32 = 0;
+    var bestRssi: i64 = 0;
+    var at = 0usize;
+    while (at < state.length) {
+        var end = at;
+        while (end < state.length && state[end] != 0x0a) {
+            end += 1;
+        }
+        let line = state[at..end];
+        let base = at;
+        at = end + 1;
+        var pos = 0usize;
+        let first = word(line, mut pos);
+        if (line[first.from..first.to] != "bss".bytes()) {
+            continue;
+        }
+        let n = network(line, base, pos) ?? { continue; };
+        if (state[n.name..n.nameEnd] != want) {
+            continue;
+        }
+        let kind: u32 = if (!n.joinable) 1 else if (state[n.security..n.securityEnd] == "open".bytes()) 2 else 3;
+        let better = best == 0 || (kind > 1 && best == 1) || ((kind > 1) == (best > 1) && n.rssi > bestRssi);
+        if (better) {
+            best = kind;
+            bestRssi = n.rssi;
+        }
+    }
+    return best;
+}
+
+/// The state, whole, into `state`; its length, or a negative errno.
+/// Safety: `fd` is the node, open.
+unsafe fn readState(fd: i32, state: borrow mut [u8; 8192]) -> isize {
+    var got = cosmo_read(fd, borrow mut state[0] as *mut u8 as *mut void, STATE_MAX);
+    if (got == 0) {
+        // The read after a state gives nothing, as a file's end does; the one after that the state again.
+        got = cosmo_read(fd, borrow mut state[0] as *mut u8 as *mut void, STATE_MAX);
+    }
+    return got;
+}
+
+/// A scan, with what a failed one means said; whether it failed.
+/// Safety: `fd` is the node, open.
+unsafe fn scanNow(fd: i32, quiet: bool) -> bool {
+    let command = "scan\n";
+    let rc = cosmo_write(fd, command.ptr as *void, command.length);
+    if (rc >= 0 || rc == -ENODEV || rc == -EBUSY) {
+        return false; // no adapter is said where the state is read; a scan that runs already will do
+    }
+    if (rc == -ENOENT) {
+        complain("the adapter's firmware file is not in /lib/firmware; dmesg names it");
+    } else if (rc == -ETIMEDOUT) {
+        if (!quiet) {
+            complain("the adapter did not finish the scan");
+        }
+        return false;
+    } else {
+        complainErrno("scan", rc);
+    }
+    return true;
+}
+
+/// Asks for a passphrase on the terminal, without echo when it is one; its length, or null when none was given
+/// or it is none.
+/// Safety: user program context.
+unsafe fn ask(name: Slice<u8>, pass: borrow mut [u8; 63]) -> usize? {
+    var buffer: [u8; 96] = [0; 96];
+    var prompt = TextWriter.create(mut buffer[..]);
+    prompt.text("Passphrase for ");
+    putPlain(mut prompt, name);
+    prompt.text(": ");
+    // The echo off before the prompt (userland/lib/secret.c): an answer sent the moment the prompt is seen, a
+    // paste's or a harness's, is not echoed either.
+    var was: termios;
+    var quiet: termios;
+    let terminal = tcgetattr(0, borrow mut was as *mut termios) == 0 && tcgetattr(0, borrow mut quiet as *mut termios) == 0;
+    if (terminal) {
+        quiet.c_lflag = quiet.c_lflag & ~ECHO;
+        let _ = tcsetattr(0, TCSANOW, borrow quiet as *termios);
+    }
+    put(2, prompt.written());
+    var n = 0usize;
+    var long = false;
+    while (true) {
+        var b: [u8; 1] = [0];
+        let got = cosmo_read(0, borrow mut b[0] as *mut u8 as *mut void, 1);
+        if (got <= 0 || b[0] == 0x0a) {
+            break;
+        }
+        if (b[0] == 0x0d) {
+            continue;
+        }
+        if (n == PASS_MAX) {
+            long = true;
+            continue;
+        }
+        pass[n] = b[0];
+        n += 1;
+    }
+    if (terminal) {
+        let _ = tcsetattr(0, TCSANOW, borrow was as *termios);
+        put(2, "\n".bytes());
+    }
+    if (long || n < PASS_MIN) {
+        if (n != 0 || long) {
+            complain("a passphrase has 8 to 63 characters");
+        }
+        return null;
+    }
+    return n;
+}
+
+/// Asks the kernel to join `name` with `pass` (empty for none) and waits for it; 0 or the kernel's errno.
+/// Safety: `fd` is the node, open.
+unsafe fn joinNow(fd: i32, name: Slice<u8>, pass: Slice<u8>) -> isize {
+    var buffer: [u8; 224] = [0; 224];
+    var command = TextWriter.create(mut buffer[..]);
+    command.text("join ");
+    putHex(mut command, name);
+    if (pass.length != 0) {
+        command.text(" ");
+        putHex(mut command, pass);
+    }
+    command.text("\n");
+    let line = command.written();
+    let rc = cosmo_write(fd, line.ptr as *void, line.length);
+    return if (rc < 0) rc else 0;
+}
+
+/// "wifi: NAME: WHY" for a join that failed.
+/// Safety: user program context.
+unsafe fn complainJoin(name: Slice<u8>, err: isize) {
+    var buffer: [u8; 160] = [0; 160];
+    var out = TextWriter.create(mut buffer[..]);
+    out.text("wifi: ");
+    putPlain(mut out, name);
+    out.text(": ");
+    let words = why(err);
+    if (words.length != 0) {
+        out.text(words);
+    } else {
+        let text = strerror(truncate<i32>(-err)) as *CChar;
+        out.bytes(Slice.fromRaw(text as *u8, strlen(text)));
+    }
+    out.text("\n");
+    put(2, out.written());
+}
+
+/// `wifi join NAME [PASSPHRASE]`.
+/// Safety: `fd` is the node, open; `name` has 1 to 32 bytes; `given` is the passphrase of the command line, 8 to 63
+/// bytes, or empty.
+unsafe fn join(fd: i32, name: Slice<u8>, given: Slice<u8>) -> i32 {
+    var kept: [Kept; 16] = [noKept(); 16];
+    var count = keptRead(mut kept);
+    var state: [u8; 8192] = [0; 8192];
+    var got = readState(fd, mut state);
+    if (got < 0) {
+        complainErrno("/dev/net/wlan", got);
+        return 1;
+    }
+    var kind = heard(state[..truncate<usize>(got)], name);
+    if (kind == 0) {
+        // Not among those last heard: listen first.
+        if (scanNow(fd, false)) {
+            return 1;
+        }
+        got = readState(fd, mut state);
+        if (got < 0) {
+            complainErrno("/dev/net/wlan", got);
+            return 1;
+        }
+        kind = heard(state[..truncate<usize>(got)], name);
+    }
+    if (got == 0) {
+        complain("no Wi-Fi adapter");
+        return 1;
+    }
+    if (kind == 0) {
+        complainJoin(name, -ENOENT);
+        return 1;
+    }
+    if (kind == 1) {
+        complainJoin(name, -ENOTSUP);
+        return 1;
+    }
+    var pass: [u8; 63] = [0; 63];
+    var passLen = 0usize;
+    if (kind == 3) {
+        if (given.length != 0) {
+            pass[..given.length].copyFrom(given);
+            passLen = given.length;
+        } else {
+            match (keptFind(borrow kept, count, name)) {
+                Some(i) => {
+                    pass = kept[i].pass;
+                    passLen = kept[i].passLen;
+                }
+                null => {}
+            }
+            if (passLen == 0) {
+                passLen = ask(name, mut pass) ?? { return 1; };
+            }
+        }
+    }
+    let rc = joinNow(fd, name, pass[..passLen]);
+    if (rc != 0) {
+        complainJoin(name, rc);
+        return 1;
+    }
+    // Kept, the last joined first.
+    var k = noKept();
+    k.name[..name.length].copyFrom(name);
+    k.nameLen = name.length;
+    k.pass = pass;
+    k.passLen = passLen;
+    var from = count;
+    match (keptFind(borrow kept, count, name)) {
+        Some(i) => { from = i; }
+        null => {
+            if (count < KEPT) {
+                count += 1;
+            } else {
+                from = KEPT - 1; // the one joined longest ago makes room
+            }
+        }
+    }
+    while (from > 0) {
+        kept[from] = kept[from - 1];
+        from -= 1;
+    }
+    kept[0] = k;
+    var buffer: [u8; 96] = [0; 96];
+    var out = TextWriter.create(mut buffer[..]);
+    out.text("wifi: joined ");
+    putPlain(mut out, name);
+    out.text("\n");
+    put(1, out.written());
+    if (keptWrite(borrow kept, count)) {
+        serviceOn();
+    }
+    return 0;
+}
+
+/// `wifi forget NAME`.
+/// Safety: user program context.
+unsafe fn forget(name: Slice<u8>) -> i32 {
+    var kept: [Kept; 16] = [noKept(); 16];
+    let count = keptRead(mut kept);
+    let at = keptFind(borrow kept, count, name) ?? {
+        complain("no such network is kept");
+        return 1;
+    };
+    for (i in at..count - 1) {
+        kept[i] = kept[i + 1];
+    }
+    return if (keptWrite(borrow kept, count - 1)) 0 else 1;
+}
+
+/// `wifi up`: the first kept network that is heard and can be joined is joined. Nothing, and nothing said, on a
+/// machine that keeps none or has no adapter.
+/// Safety: user program context.
+unsafe fn up() -> i32 {
+    var kept: [Kept; 16] = [noKept(); 16];
+    let count = keptRead(mut kept);
+    if (count == 0) {
+        return 0;
+    }
+    let opened = cosmo_open("/dev/net/wlan\0".ptr as *CChar, O_RDWR, 0);
+    if (opened < 0) {
+        if (opened == -ENOENT) {
+            return 0;
+        }
+        complainErrno("/dev/net/wlan", opened);
+        return 1;
+    }
+    let fd = truncate<i32>(opened);
+    var state: [u8; 8192] = [0; 8192];
+    var rc = 1;
+    // An adapter's driver may be a moment behind a start, and an access point behind its machine: three looks.
+    for (attempt in 0..3) {
+        if (scanNow(fd, true)) {
+            break;
+        }
+        let got = readState(fd, mut state);
+        if (got <= 0) {
+            rc = if (got == 0) 0 else 1; // no adapter: nothing to do
+            break;
+        }
+        var tried = false;
+        for (i in 0..count) {
+            let name = kept[i].name[..kept[i].nameLen];
+            let kind = heard(state[..truncate<usize>(got)], name);
+            if (kind < 2 || (kind == 3) != (kept[i].passLen != 0)) {
+                continue;
+            }
+            tried = true;
+            let joined = joinNow(fd, name, kept[i].pass[..kept[i].passLen]);
+            if (joined == 0) {
+                var buffer: [u8; 96] = [0; 96];
+                var out = TextWriter.create(mut buffer[..]);
+                out.text("wifi: joined ");
+                putPlain(mut out, name);
+                out.text("\n");
+                put(1, out.written());
+                let _ = cosmo_close(fd);
+                return 0;
+            }
+            complainJoin(name, joined);
+        }
+        if (!tried && attempt == 2) {
+            complain("none of the kept networks is in range");
+        }
+    }
+    let _ = cosmo_close(fd);
+    return rc;
+}
+
+/// Prints the state: each adapter's line, what it has joined, and its networks under it. How many adapters there
+/// were.
 /// Safety: user program context.
 unsafe fn show(state: Slice<u8>) -> usize {
     var adapters = 0usize;
@@ -308,8 +989,7 @@ unsafe fn show(state: Slice<u8>) -> usize {
                 null => {}
             }
         } else if (kind == "link".bytes()) {
-            // An adapter's network, joined or wanted (wlansta.cee): `wifi join` and what it shows are the unit that
-            // follows; here the line is only not taken for an adapter.
+            // An adapter's network, joined or wanted: said under the adapter's own line, below.
         } else if (kind.length != 0) {
             // An adapter: the networks before it were the one's before.
             if (adapters != 0) {
@@ -331,6 +1011,15 @@ unsafe fn show(state: Slice<u8>) -> usize {
             }
             head.text("\n");
             put(1, head.written());
+            match (linkOf(state, end + 1)) {
+                Some(l) => {
+                    let link = state[l.from..l.to];
+                    var p = 0usize;
+                    let _ = word(link, mut p);
+                    putLink(link, p);
+                }
+                null => {}
+            }
         }
         at = end + 1;
     }
@@ -343,19 +1032,45 @@ unsafe fn show(state: Slice<u8>) -> usize {
 /// Safety: `argv` holds `argc` strings.
 @export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, PROG_MAIN_<name>)
 unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    let usage = "usage: wifi [scan | join NAME [PASSPHRASE] | leave | forget NAME | up]";
     var scan = false;
-    if (argc == 2) {
+    var verb = "status".bytes();
+    var first = "".bytes();
+    var second = "".bytes();
+    if (argc >= 2) {
         let arg = argv.add(1).read() as *CChar;
-        let text = Slice.fromRaw(arg as *u8, strlen(arg));
-        if (text == "scan".bytes()) {
-            scan = true;
-        } else if (text != "status".bytes()) {
-            complain("usage: wifi [scan]");
+        verb = Slice.fromRaw(arg as *u8, strlen(arg));
+    }
+    if (argc >= 3) {
+        let arg = argv.add(2).read() as *CChar;
+        first = Slice.fromRaw(arg as *u8, strlen(arg));
+    }
+    if (argc >= 4) {
+        let arg = argv.add(3).read() as *CChar;
+        second = Slice.fromRaw(arg as *u8, strlen(arg));
+    }
+    let wantsJoin = verb == "join".bytes();
+    let wantsLeave = verb == "leave".bytes();
+    if (verb == "scan".bytes() && argc == 2) {
+        scan = true;
+    } else if (verb == "up".bytes() && argc == 2) {
+        return up();
+    } else if (verb == "forget".bytes() && argc == 3) {
+        return forget(first);
+    } else if (!(verb == "status".bytes() && argc <= 2) && !(wantsJoin && (argc == 3 || argc == 4)) &&
+        !(wantsLeave && argc == 2)) {
+        complain(usage);
+        return 2;
+    }
+    if (wantsJoin) {
+        if (first.length == 0 || first.length > NAME_MAX) {
+            complain("a network's name has 1 to 32 bytes");
             return 2;
         }
-    } else if (argc > 2) {
-        complain("usage: wifi [scan]");
-        return 2;
+        if (argc == 4 && (second.length < PASS_MIN || second.length > PASS_MAX)) {
+            complain("a passphrase has 8 to 63 characters");
+            return 2;
+        }
     }
     let opened = cosmo_open("/dev/net/wlan\0".ptr as *CChar, O_RDWR, 0);
     if (opened < 0) {
@@ -369,6 +1084,25 @@ unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
         return 1;
     }
     let fd = truncate<i32>(opened);
+    if (wantsJoin) {
+        let rc = join(fd, first, second);
+        let _ = cosmo_close(fd);
+        return rc;
+    }
+    if (wantsLeave) {
+        let command = "leave\n";
+        let rc = cosmo_write(fd, command.ptr as *void, command.length);
+        let _ = cosmo_close(fd);
+        if (rc == -ENODEV) {
+            complain("no Wi-Fi adapter");
+            return 1;
+        }
+        if (rc < 0) {
+            complainErrno("leave", rc);
+            return 1;
+        }
+        return 0;
+    }
     var failed = false;
     if (scan) {
         let command = "scan\n";

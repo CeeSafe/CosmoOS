@@ -2630,10 +2630,10 @@ heard and the writer waits. The node is there without an adapter too:
 `wifi` on a machine that has none says so. The format is in `wlan.cee`'s
 head; `wifi` (docs/userland/design.md) prints it as a table.
 
-**Not yet.** `wifi join`, a remembered network and a service that joins
-it at boot: until then a network is joined by writing `join` to
-`/dev/net/wlan`. No adapter has joined a real access point yet: `iwm`'s
-joining is tested against a simulated chip (drivers/network/README.md). Moving to a stronger access point of the
+**Not yet.** No adapter has joined a real access point yet: `iwm`'s
+joining is tested against a simulated chip (drivers/network/README.md).
+For people there is `wifi join`, which keeps the network and joins it
+again at a start (docs/userland/design.md, "wifi"). Moving to a stronger access point of the
 same name while joined. WPA3 (SAE) and protected management frames:
 without them a stranger can send any station away with a forged
 farewell, as on every WPA2 network; this station then joins again. A

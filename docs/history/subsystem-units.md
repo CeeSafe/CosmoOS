@@ -5861,3 +5861,12 @@ See the [history index](README.md).
   - `test_iwm` has four tests more (fifteen), and its simulated chip knows the commands of a network and the data
     queue. QEMU has no such adapter, and the laptop's has not run it yet.
   - Report: `docs/audit/2026-12-29-wifi-iwm-join-report.md`.
+- **Wi-Fi: `wifi join`** (2026-12-29, `wifi-command`):
+  - The sixth unit of DRV-48: `wifi join NAME [PASSPHRASE]`, `wifi leave`, `wifi forget NAME` and `wifi up`, and
+    `wifi` says what an adapter has joined.
+  - A network that was joined is kept in `/etc/wifi.conf` (root's alone), the last joined first. A passphrase that is
+    neither given nor kept is asked for on the terminal without echo.
+  - `wifi up` joins the first kept network in range; the service `wifi` runs it at a start, and the first `wifi join`
+    switches that service on. Nothing happens, and nothing is said, on a machine without an adapter.
+  - `test_wifi` has three tests more (seven); `test-net-login` checks the commands on a machine without an adapter.
+  - Report: `docs/audit/2026-12-29-wifi-command-report.md`.

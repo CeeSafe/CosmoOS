@@ -707,10 +707,10 @@ $(HOST_OUT)/test_ip: $(call src_paths,$(HOST_IP_SRCS)) $(ROOT)/tests/host/netcfg
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(ROOT)/tests/host/netcfg $(call src_paths,$(HOST_IP_SRCS)) $(HOST_LDFLAGS) -o $@
-$(HOST_OUT)/test_wifi: $(call src_paths,$(HOST_WIFI_SRCS)) $(ROOT)/tests/host/netcfg/cosmo/syscall.h | $(CEE_STAMP)
+$(HOST_OUT)/test_wifi: $(call src_paths,$(HOST_WIFI_SRCS)) $(ROOT)/tests/host/netcfg/cosmo/syscall.h $(ROOT)/tests/host/wifi/termios.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(ROOT)/tests/host/netcfg $(call src_paths,$(HOST_WIFI_SRCS)) $(HOST_LDFLAGS) -o $@
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(ROOT)/tests/host/netcfg -I$(ROOT)/tests/host/wifi $(call src_paths,$(HOST_WIFI_SRCS)) $(HOST_LDFLAGS) -o $@
 $(HOST_OUT)/test_nft: $(call src_paths,$(HOST_NFT_SRCS)) $(ROOT)/tests/host/netcfg/cosmo/syscall.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)

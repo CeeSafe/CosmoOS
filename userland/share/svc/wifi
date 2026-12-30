@@ -1,0 +1,7 @@
+# Joins the first Wi-Fi network of /etc/wifi.conf that is in range, once, at a
+# start (docs/userland/design.md, "wifi"). `wifi join` copies this file to
+# /etc/svc the first time it keeps a network, which is how a service is
+# switched on; take it out of there to join by hand only.
+exec /sbin/wifi up
+privileges net
+restart never
