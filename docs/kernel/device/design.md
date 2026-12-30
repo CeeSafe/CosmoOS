@@ -335,6 +335,14 @@ the device has it.
   byte to 4 MiB (`KMALLOC_MAX_SIZE`: one allocation holds it). A
   directory is `-EISDIR`, an empty file `-EINVAL`, a longer one `-EFBIG`.
   A file that ends before the size it had when it was opened is `-EIO`.
+- **Only a regular file is opened:** the name is looked up first
+  (`vfs_lookup`), and what is not a regular file is `-EISDIR` without
+  being opened (`vfs_open_vnode` opens what was looked up, so nothing can
+  change between the look and the open). Opening is the node's own
+  business: a named pipe's waits for a writer, which in a driver's start
+  is for ever, and a device's does what the device does. The file is read
+  for the kernel, whoever's call led to it, so the caller's right to read
+  it is not asked; the directories on the way are searched as the caller.
 - **When to ask:** the boot's root is the one in memory, and the disk's
   root is there only once init has switched to it (`bootfs.h`), which is
   after the boot modules have probed. A driver therefore loads its

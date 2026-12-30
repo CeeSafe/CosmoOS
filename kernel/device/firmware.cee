@@ -41,7 +41,10 @@ extern "C" {
     fn vfs_root() -> *mut vnode;
     fn vnode_put(vn: *mut vnode);
     @effects(sleep, alloc)
-    fn vfs_open(start: *mut vnode, path: *CChar, flags: u32, mode: u32, out: *mut *mut file) -> i32;
+    fn vfs_lookup(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    // An open file over a vnode that was looked up; the reference is consumed, also when it fails (vfs.h).
+    @effects(sleep, alloc)
+    fn vfs_open_vnode(vn: *mut vnode, flags: u32, out: *mut *mut file) -> i32;
     @effects(sleep, alloc)
     fn file_pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64;
     fn file_put(f: *mut file);
@@ -128,10 +131,21 @@ unsafe fn load(name: *CChar, out: *mut firmware) -> i32 {
     if (!pathOf(name, borrow mut path)) {
         return -EINVAL;
     }
+    // Looked at before it is opened: opening is the node's own business, and a named pipe's waits for a writer
+    // (for ever, in a driver's start), a device's does what the device does. Only a regular file is opened.
     let root = vfs_root();
-    var f = 0 as *mut file;
-    var rc = vfs_open(root, borrow path[0] as *u8 as *CChar, COSMO_O_RDONLY, 0, borrow mut f as *mut *mut file);
+    var found = 0 as *mut vnode;
+    var rc = vfs_lookup(root, borrow path[0] as *u8 as *CChar, borrow mut found as *mut *mut vnode);
     vnode_put(root);
+    if (rc != 0) {
+        return rc;
+    }
+    if (Ptr.toBorrow(found as *vnode).kind != VNODE_REG) {
+        vnode_put(found);
+        return -EISDIR;
+    }
+    var f = 0 as *mut file;
+    rc = vfs_open_vnode(found, COSMO_O_RDONLY, borrow mut f as *mut *mut file);
     if (rc != 0) {
         return rc;
     }

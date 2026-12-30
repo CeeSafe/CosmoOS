@@ -1,10 +1,11 @@
 // firmwaretest.cee - The self-test firmware: a file put under /lib/firmware comes back whole from firmware_load
 // (firmware.cee), and every name and file it must refuse is refused with its own error.
 
-@header("kernel/errno.h", "kernel/firmware.h", "kernel/vfs.h", "uapi/cosmo/syscall.h")
+@header("kernel/errno.h", "kernel/firmware.h", "kernel/vfs.h", "kernel/thread.h", "kernel/wait.h", "uapi/cosmo/syscall.h")
 extern "C" {
     struct vnode;
     struct file;
+    struct thread;
     struct firmware {
         data: *mut u8;
         size: usize;
@@ -30,6 +31,19 @@ extern "C" {
     fn vfs_open(start: *mut vnode, path: *CChar, flags: u32, mode: u32, out: *mut *mut file) -> i32;
     @effects(sleep, alloc)
     fn vfs_truncate(start: *mut vnode, path: *CChar, size: u64) -> i32;
+    @cvalue("VNODE_FIFO")
+    const VNODE_FIFO: u32 = 4;
+    @cvalue("COSMO_O_WRONLY | COSMO_O_NONBLOCK")
+    const WRITER: u32 = 0x0801;
+    @cvalue("SCHED_PRIO_DEFAULT")
+    const SCHED_PRIO_DEFAULT: i32 = 32;
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    fn thread_join(t: *mut thread) -> i32;
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    @effects(sleep, alloc)
+    fn vfs_mknod(start: *mut vnode, path: *CChar, mode: u32, kind: u32, out: *mut *mut vnode) -> i32;
+    fn vnode_put(vn: *mut vnode);
     @effects(sleep, alloc)
     fn file_write(f: *mut file, buf: *void, len: usize) -> i64;
     fn file_put(f: *mut file);
@@ -95,6 +109,23 @@ unsafe fn refusal(name: *CChar) -> i32 {
     return if (left.data.isNull() && left.size == 0) rc else 1;
 }
 
+/// What firmware_load said of the named pipe, left here by the thread that asks: PENDING until it has answered, then
+/// whether the answer was -EISDIR with nothing loaded.
+const PENDING: u32 = 0;
+const REFUSED: u32 = 1;
+const OTHER: u32 = 2;
+static PIPED: AtomicU32 = AtomicU32.constant(PENDING);
+
+/// The thread that asks for the named pipe as a firmware file.
+/// Safety: thread_create's entry; the pipe is there until the test has joined this thread.
+@callback
+@effects(sleep, alloc)
+unsafe fn askPipe(arg: *mut void) {
+    let _ = arg;
+    let said = refusal(c("selftest.fifo\0"));
+    PIPED.storeWith(if (said == -EISDIR) REFUSED else OTHER, StoreOrdering.Release);
+}
+
 /// The checks, with the directory there: null, or what did not hold.
 /// Safety: thread context.
 @effects(sleep, alloc)
@@ -143,6 +174,43 @@ unsafe fn checks() -> StringView {
     let directory = refusal(c("selftest.d\0"));
     if (vfs_rmdir(none, c("/lib/firmware/selftest.d\0")) != 0 || directory != -EISDIR) {
         return "a directory was not -EISDIR\0";
+    }
+    // A named pipe under the name: refused as what is no file, without being opened. Opened, it waits for a writer
+    // that never comes. So another thread asks, and is given two seconds: one that has not answered by then is
+    // waiting in the pipe's open, and is let go by a writer of this test's before the test says so.
+    var pipe = 0 as *mut vnode;
+    if (vfs_mknod(none, c("/lib/firmware/selftest.fifo\0"), 0x180, VNODE_FIFO, borrow mut pipe as *mut *mut vnode) != 0) {
+        return "the test's named pipe could not be made\0";
+    }
+    vnode_put(pipe);
+    PIPED.storeWith(PENDING, StoreOrdering.Release);
+    let asker = thread_create(askPipe, 0 as *mut void, "firmware-pipe\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    if (asker.isNull()) {
+        let _ = vfs_unlink(none, c("/lib/firmware/selftest.fifo\0"));
+        return "the test's thread could not be made\0";
+    }
+    var waited: u32 = 0;
+    while (PIPED.loadWith(LoadOrdering.Acquire) == PENDING && waited < 200) {
+        thread_sleep_ns(10000000);
+        waited += 1;
+    }
+    let answered = PIPED.loadWith(LoadOrdering.Acquire) != PENDING;
+    if (!answered) {
+        var writer = 0 as *mut file;
+        if (vfs_open(none, c("/lib/firmware/selftest.fifo\0"), WRITER, 0, borrow mut writer as *mut *mut file) == 0) {
+            file_put(writer);
+        }
+    }
+    let _ = thread_join(asker);
+    let piped = PIPED.loadWith(LoadOrdering.Acquire);
+    if (vfs_unlink(none, c("/lib/firmware/selftest.fifo\0")) != 0) {
+        return "the test's named pipe could not be removed\0";
+    }
+    if (!answered) {
+        return "a named pipe under a firmware's name was opened: the load waited for its writer\0";
+    }
+    if (piped != REFUSED) {
+        return "a named pipe was not -EISDIR\0";
     }
     if (writeFile(c("/lib/firmware/selftest.bin\0"), 0) != 0 || refusal(c("selftest.bin\0")) != -EINVAL) {
         return "an empty file was not -EINVAL\0";

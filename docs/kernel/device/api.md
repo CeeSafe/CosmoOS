@@ -128,7 +128,8 @@ driver and is cleared at unbind.
 Reads `/lib/firmware/<name>` whole: 0 with `out->data` and `out->size`
 set. `-EINVAL` for a name that is not a file's name alone (design.md,
 "Firmware files") or an empty file, `-ENOENT` and the file system's other
-errors from opening it, `-EISDIR` for what is not a regular file,
+errors from looking it up, `-EISDIR` for what is not a regular file
+(which is not opened: a named pipe there does not make the caller wait),
 `-EFBIG` over 4 MiB, `-ENOMEM`, `-EIO` or the file system's error from
 reading; `out` is empty after any of them. Sleeps: a kernel thread's
 call, with no lock held. A file on the disk is there only after init has

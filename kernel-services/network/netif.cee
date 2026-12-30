@@ -1241,7 +1241,11 @@ unsafe fn setUp(nif: *mut netif, up: bool) {
 
 /// netif.h's netif_set_carrier. A link lost makes an interface that is up dormant, with what going down loses. A link
 /// found makes a dormant one up, and its address is asked for anew where the interface configures itself: a lease is
-/// of the link it was given on, and this one may be another network's. An address that was set by hand stays.
+/// of the link it was given on, and this one may be another network's. An address that was set by hand stays. The
+/// address is asked for when the link is found by an interface that is down, too: nothing is sent while it is down,
+/// and netif_set_up kicks the client then, as it does for an interface that was registered down with a link. (Asked
+/// only when it is dormant, an interface whose link came while it was down had no client to kick, and no address
+/// ever.)
 /// Safety: `nif` is a registered interface; thread context, no lock held.
 @export("netif_set_carrier")
 unsafe fn setCarrier(nif: *mut netif, on: bool) {
@@ -1251,14 +1255,16 @@ unsafe fn setCarrier(nif: *mut netif, on: bool) {
         }
     } else {
         let was = changeFlags(nif, 0, NETIF_NOCARRIER);
-        if ((was & NETIF_DORMANT) != 0) {
+        if ((was & NETIF_NOCARRIER) != 0 && (was & NETIF_GONE) == 0) {
             let b = Ptr.toBorrow(nif as *netif);
             if ((was & (NETIF_AUTOCONF | NETIF_LOOPBACK)) == NETIF_AUTOCONF && !dhcp_client_restart(nif) &&
                 b.ip4.addr.loadWith(LoadOrdering.Relaxed) == 0) {
                 autoconfig(nif);
             }
-            addr6_start(nif);
-            notify(nif);
+            if ((was & NETIF_DORMANT) != 0) {
+                addr6_start(nif);
+                notify(nif);
+            }
         }
     }
     rtnetlink_changed();
