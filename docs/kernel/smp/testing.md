@@ -80,7 +80,7 @@ The test posts once two things read true:
 
 The idle wait is needed because `waitqueue_prepare` sets `BLOCKED` before
 the waiter switches out. A post in between finds the waiter itself still
-current, at equal priority, so `sched_wake` owes no IPI. That was the
+current, so `sched_wake` owes no IPI. That was the
 one CI failure (`docs/audit/next-subsystem-smp-wake.md`). A load of 0
 cannot be read while the waiter is current, since the hint reads high,
 never low (S29).

@@ -52,8 +52,8 @@ Open lines (struck lines are not counted):
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
-| Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **49** | **12** | **38** | **123** | **222** |
+| Virtualisation | 1 | 0 | 0 | 7 | 8 |
+| **all** | **49** | **12** | **38** | **124** | **223** |
 
 ## Block devices
 
@@ -414,6 +414,7 @@ Open lines (struck lines are not counted):
 - ~~**SMP-11** correctness, S. A signal to a process that was just being forked could stop the kernel: the new process can be found before its thread is on a processor's queue, and a wake asserted that every thread is on one.~~ Found and fixed 2026-12-27: such a wake does nothing, and the thread sees the signal when it starts ([report](audit/2026-12-27-unstarted-wake-report.md)).
 - ~~**SMP-12** correctness, S. Processes that each fork the next and end kept every other ready thread of their level from the CPU for as long as they went on: a new thread began 5 ms of virtual time before the queue's minimum, whatever its creator had run. Any program could hold a one-CPU machine, and `lxcgroup` hung there (issue 757).~~ Found and fixed 2026-12-27: a new thread begins where its creator is, and CI boots with one CPU ([report](audit/2026-12-27-fork-share-report.md)).
 - ~~**SMP-13** correctness, S. A process that was waited for was still found by its group and its user until the last reference to it went: `kill(-group, 0)` right after `waitpid` could say 0. `kill(-1, 0)`, which is new, did so in one of GitHub's boots.~~ Found and fixed 2026-12-28: the walks pass over it, as the lookup by number did ([report](audit/2026-12-24-pkg-build-report.md)).
+- ~~**SMP-14** performance, S. At the default level a woken thread waited for the next tick, up to 4 ms, beside one that always wants to run: the copy of a running virtual machine to another host ran at 1 MB/s while guests took every processor.~~ Found and fixed 2026-12-30: a wake interrupts a thread that is ahead of the woken one ([report](audit/2026-12-30-wake-preempt-fair-report.md)).
 
 ## Security and isolation
 
@@ -576,6 +577,7 @@ Open lines (struck lines are not counted):
 - **VIRT-20** correctness, S. By reading, not seen: under VT-x a guest that turns on PAE paging (not long mode) with a CR0 write that exits gets no PDPTEs. `vmx.c`'s CR0 exit does not load them from the guest's memory, as a CPU does and as a VM entry with EPT needs, so the guest goes on with what the VMCS had. No 32-bit PAE guest has run here (2026-12-28, `vcpu-state`'s review).
 - **VIRT-19** correctness, S. The SVM backend does not keep a guest's DR0-DR3, which VMRUN does not switch either: a guest that uses hardware breakpoints has the host CPU's values, and `SYS_vcpu_state` refuses it with `-ENOTSUP`. VMX's keeps and switches them (2026-12-28, `vcpu-state`).
 - **VIRT-18** correctness, S. Under SVM a guest's RDMSR or WRMSR of TSC_AUX is #GP though CPUID offers it RDTSCP, whose ECX is then the host's value: `svm_be_vcpu_msr` has no TSC_AUX, and the run does not switch it as VMX's does (2026-12-28, `hv-guest-msr`'s review).
+- **VIRT-25** nice-to-have, S. A Linux guest compares its TSC with the HPET, whose read leaves the guest, and gives its TSC up for good when such reads are slow: seen under Hyper-V on a host that was receiving another machine (0.4 ms against 0.1 ms allowed; [report](audit/2026-12-30-wake-preempt-fair-report.md)). Linux does not compare when CPUID says the TSC is invariant, which guests are told, and IA32_TSC_ADJUST is there, which they are not given.
 - **VIRT-17** correctness, S. The VMX backend keeps EFER.LMA as the guest wrote it, where a CPU ignores the bit: a long-mode guest that writes EFER with LMA clear (0x901), or changes LME under paging (a #GP on a CPU), fails its next entry and the vCPU is dead. SVM computes LMA. Guests that read, change and write EFER do not meet it (2026-12-28, the same review).
 - ~~**VIRT-16** security, S. Under VT-x a guest can stop the host: `vcpu_emulate_msr` keeps any value a guest writes to LSTAR, CSTAR, SFMASK, KERNEL_GS_BASE or TSC_AUX, and `vmx.c` writes it into the CPU before the next entry, where one the CPU refuses (an address that is not canonical, bits above 31) is a #GP in the kernel. The VMX backend also took an XCR0 with only a part of AVX-512, which XSETBV refuses.~~ Done 2026-12-28 (`guest-msr-check`): `msrValid` and `hv_xcr0_valid` (`msr.cee`) refuse what the CPU does, with the guest's #GP; `hv-guest-msr`.
 - ~~**VIRT-14** correctness, S. A Linux guest that a boot loader starts (so with no TSC rate on its command line) cannot measure its TSC under a nested hypervisor, where a read of the PIT, HPET or ACPI timer exits to the VM's owner and takes too long, and then waits for ever for a timer tick to measure the local APIC timer by (CeeVM's cosmoengine under Hyper-V, 2026-12-22: Alpine's ISO stops in its first second).~~ Done 2026-12-23 (`vmm-cpuid-tsc`): on an Intel host whose TSC runs at one rate a guest is told the rate in CPUID leaf 0x15 (`cpuid.cee`; design.md, "The TSC's rate"); `hv-guest-leaves` checks the leaf against the frequency MSR.

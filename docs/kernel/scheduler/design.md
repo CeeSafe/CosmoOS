@@ -198,8 +198,21 @@ better level always runs first.
   more than `FAIR_GRANULARITY_NS` (4 ms, a tick) of virtual time ahead
   of the leftmost ready thread (`fair_should_preempt`), or a better
   level has a thread. Two equal threads take turns of 12 to 16 ms, about
-  the 10 ms slice. The slice does not count at this level, and a wake
-  preempts only from a better level, as before.
+  the 10 ms slice. The slice does not count at this level.
+- **A wake** (`sched_wake_preempts`, `kernel/scheduler/preempt.cee`)
+  interrupts the running thread for one of a better level, and at this
+  level for one that is more than 1 ms of virtual time behind it, the
+  run since the last charge included. A thread that sleeps between short
+  turns is placed up to 5 ms behind (below), so it runs at once and not
+  at the next tick; threads that share the CPU evenly do not switch at
+  every wake, and one that runs much less than its waker does. With an
+  idle CPU that the woken thread may run on, the wake does not interrupt:
+  the idle one takes it at its next tick, where a thread that was
+  interrupted could not be moved (S26). A control group's weight is not
+  in what the wake reckons, only in the charge that follows. The shares stay those of the
+  weights: only the order changes. Until 2026-12-30 an equal's wake never
+  interrupted, and each cost up to a tick beside a thread that always
+  wants to run.
 - **Placement.** The queue keeps `fair_min`, which only grows: the
   smaller of the running thread's vruntime and the leftmost's
   (`fair_min`). A thread that is woken or back from a boost starts no

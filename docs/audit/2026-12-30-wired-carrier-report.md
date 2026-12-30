@@ -51,6 +51,12 @@ monitor's `set_link`.
   serial port with interrupts off. The unchanged kernel (`c24f2592`), with no cable touched, does the same when it
   logs to a console that nobody reads (three times of three), and does not when the console is read (none of three).
 
+## On the laptop
+
+2026-12-30, a release build of main with this change, a cable and a Wi-Fi network joined. The cable pulled: the default
+route was Wi-Fi's within a second, and the laptop answered over its VPN again after 9 seconds, in which the VPN connected
+anew. The cable back: the route was the cable's again, with the address it had, and no ping a second was lost.
+
 ## Open
 
 - `e1000e`, `virtio_net` and `netvsc` say nothing yet (NET-42): they learn of the link where nothing may sleep, and have
@@ -58,4 +64,4 @@ monitor's `set_link`.
 - An address set with `IPV4_SET` at the very moment a link returns can be cleared by the client that starts over, or
   replaced by its lease. The window is the length of that restart.
 - A link that comes after probe's wait (one to five seconds) no longer holds the boot for its address.
-- Not yet run on the laptop. ARM64 was built (debug), not booted.
+- ARM64 was built (debug), not booted.

@@ -58,6 +58,7 @@ extern "C" {
     fn arch_cpu_relax();
     fn cpu_count() -> u32;
     fn cpu_online(cpu: u32) -> bool;
+    fn sched_cpu_load(cpu: u32) -> u32;
     fn clock_now_ns() -> u64;
     /// compiler.h: whether this build has the self-tests' seams (CONFIG_SELFTEST).
     @constant
@@ -386,7 +387,10 @@ unsafe fn wakeUnstarted(reason: *mut *CChar) -> bool {
     if (STARTED.loadWith(LoadOrdering.Acquire) != 1) {
         return failed(reason, "the thread did not run after it\0");
     }
-    KernelLog.write(LogLevel.Info, "selftest: sched-wake-unstarted: a wake before its start left the thread alone, and it ran");
+    KernelLog.write(
+        LogLevel.Info,
+        "selftest: sched-wake-unstarted: a wake before its start left the thread alone, and it ran",
+    );
     return true;
 }
 
@@ -463,4 +467,157 @@ unsafe fn chain(reason: *mut *CChar) -> bool {
     line.text(" links in one stretch");
     KernelLog.send(LogLevel.Info, line);
     return if (most <= STRETCH) true else failed(reason, "a chain of new threads kept a ready one waiting (S38)\0");
+}
+
+/// sched-wake-fair: so many wakes of a thread that sleeps between short turns, and how many of them must run it at once:
+/// not all, since another thread of the level may be there too.
+const WAKES: u32 = 50;
+const AT_ONCE: u32 = 40;
+/// The turn that the sleeper waits for, and the turns it has run.
+static TURN: AtomicU32 = AtomicU32.constant(0);
+static RAN: AtomicU32 = AtomicU32.constant(0);
+
+/// Safety: the thread is woken by selftest_sched_wake_fair alone, through the pointer that it holds.
+@callback
+unsafe fn sleeperMain(arg: *mut void) {
+    for (turn in 1..WAKES + 1) {
+        while (TURN.loadWith(LoadOrdering.Acquire) < turn) {
+            {
+                let off = IrqGuard.enter();
+                sched_prepare_block_current();
+            }
+            if (TURN.loadWith(LoadOrdering.Acquire) < turn) {
+                sched_block_current();
+            }
+            sched_set_running_current();
+        }
+        RAN.storeWith(turn, StoreOrdering.Release);
+    }
+}
+
+/// sched-wake-spread: so many rounds, of which at most so many may find the woken thread run at once: a tick can fall in,
+/// or work of its own reach the idle CPU. And how long a round waits for an idle CPU.
+const SPREADS: u32 = 10;
+const MAY_RUN: u32 = 3;
+const IDLE_WAIT_NS: u64 = 100 * NS_PER_MS;
+
+/// Whether a CPU other than `here` that `mask` allows is idle.
+/// Safety: a hint, read without a lock.
+fn anotherIdle(here: u32, mask: u64) -> bool {
+    unsafe {
+        for (cpu in 0..cpu_count()) {
+            if (cpu != here && (mask >> cpu & 1) != 0 && cpu_online(cpu) && sched_cpu_load(cpu) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Waits for its one turn, and says that it ran.
+/// Safety: as sleeperMain.
+@callback
+unsafe fn onceMain(arg: *mut void) {
+    while (TURN.loadWith(LoadOrdering.Acquire) == 0) {
+        {
+            let off = IrqGuard.enter();
+            sched_prepare_block_current();
+        }
+        if (TURN.loadWith(LoadOrdering.Acquire) == 0) {
+            sched_block_current();
+        }
+        sched_set_running_current();
+    }
+    RAN.storeWith(1, StoreOrdering.Release);
+}
+
+/// A thread that computes wakes another on its own CPU while a CPU is idle, where the other may run: the wake does not
+/// interrupt, and the idle CPU can take the woken thread from the queue. Had it interrupted, the two would stay on one CPU
+/// (S26, S39). Judged by the wake alone: which CPU's tick comes first afterwards is chance. A thread for each round, since
+/// one that was taken stays where it went.
+/// Safety: the runner's `reason`.
+@export("selftest_sched_wake_spread")
+unsafe fn wakeSpread(reason: *mut *CChar) -> bool {
+    let saved = thread_pin_self();
+    let here = arch_cpu_id();
+    var rounds: u32 = 0;
+    var ran: u32 = 0;
+    for (_ in 0..SPREADS) {
+        TURN.storeWith(0, StoreOrdering.Relaxed);
+        RAN.storeWith(0, StoreOrdering.Relaxed);
+        let t = thread_create_on(
+            onceMain, 0 as *mut void, "wake-spread\0".ptr as *CChar, SCHED_PRIO_DEFAULT, 1u64 << here,
+        );
+        if (t.isNull()) {
+            thread_set_affinity_self(saved);
+            return failed(reason, "could not make the thread\0");
+        }
+        thread_sleep_ns(NS_PER_MS); // it runs, and blocks
+        thread_set_affinity(t, saved);
+        spin(2 * NS_PER_MS);
+        let from = now();
+        var idle = anotherIdle(here, saved);
+        while (!idle && now() - from < IDLE_WAIT_NS) {
+            arch_cpu_relax();
+            idle = anotherIdle(here, saved);
+        }
+        TURN.storeWith(1, StoreOrdering.Release);
+        let _ = sched_wake(t);
+        let atOnce = RAN.loadWith(LoadOrdering.Acquire) == 1;
+        if (idle) {
+            rounds += 1;
+            if (atOnce) {
+                ran += 1;
+            }
+        }
+        let _ = thread_join(t);
+    }
+    thread_set_affinity_self(saved);
+    var buffer: [u8; 96] = [0; 96];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("selftest: sched-wake-spread: ");
+    line.decimal((rounds - ran) as u64);
+    line.text(" of ");
+    line.decimal(rounds as u64);
+    line.text(" woken threads were left to an idle CPU");
+    KernelLog.send(LogLevel.Info, line);
+    return if (ran <= MAY_RUN) true else failed(reason, "a wake kept two busy threads on one CPU beside an idle one\0");
+}
+
+/// A thread that always wants to run wakes another of its level on its own CPU. The other slept, so it is behind, and it
+/// runs before the wake returns; without that it waits for a tick. Counted, and not timed: a host that is busy takes from
+/// both. A tick that falls between the wake and the look lets it run too, which is rare.
+/// Safety: the runner's `reason`.
+@export("selftest_sched_wake_fair")
+unsafe fn wakeFair(reason: *mut *CChar) -> bool {
+    let saved = thread_pin_self();
+    let here = 1u64 << arch_cpu_id();
+    TURN.storeWith(0, StoreOrdering.Relaxed);
+    RAN.storeWith(0, StoreOrdering.Relaxed);
+    let t = thread_create_on(sleeperMain, 0 as *mut void, "wake-fair\0".ptr as *CChar, SCHED_PRIO_DEFAULT, here);
+    if (t.isNull()) {
+        thread_set_affinity_self(saved);
+        return failed(reason, "could not make the thread\0");
+    }
+    var atOnce: u32 = 0;
+    for (turn in 1..WAKES + 1) {
+        thread_sleep_ns(NS_PER_MS); // it runs, and blocks
+        spin(2 * NS_PER_MS);
+        TURN.storeWith(turn, StoreOrdering.Release);
+        let _ = sched_wake(t);
+        if (RAN.loadWith(LoadOrdering.Acquire) == turn) {
+            atOnce += 1;
+        }
+    }
+    let _ = thread_join(t);
+    thread_set_affinity_self(saved);
+    var buffer: [u8; 96] = [0; 96];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("selftest: sched-wake-fair: ");
+    line.decimal(atOnce as u64);
+    line.text(" of ");
+    line.decimal(WAKES as u64);
+    line.text(" wakes ran the sleeper at once");
+    KernelLog.send(LogLevel.Info, line);
+    return if (atOnce >= AT_ONCE) true else failed(reason, "a woken thread waited for a tick beside an equal (S39)\0");
 }

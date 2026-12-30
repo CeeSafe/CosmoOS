@@ -1,0 +1,85 @@
+// preempt.cee - Whether a wake interrupts the thread its CPU runs (docs/kernel/scheduler/design.md, "Preemption"), in
+// CeeSafe. A better level always does. At the fair level the woken thread does when it is far enough behind in virtual
+// time: one that sleeps between short turns, as what copies a virtual machine's memory to another host, else waited
+// for the next tick, up to 4 ms at each wake, beside a thread that always wants to run.
+
+@header(
+    "kernel/fair.h",
+    "kernel/sched.h",
+    "kernel/thread.h",
+)
+extern "C" {
+    struct thread {
+        priority: i32;
+        nice: i32;
+        vruntime: u64;
+        vruntime_stamp_ns: u64;
+        last_start_ns: u64;
+        affinity: u64;
+    }
+    struct runqueue {
+        current: *mut thread;
+        idle: *mut thread;
+        cpu: u32;
+    }
+    @effects()
+    fn cpu_count() -> u32;
+    @effects()
+    fn cpu_online(cpu: u32) -> bool;
+    /// A hint, read without the other queue's lock: threads queued there and running, 0 for an idle CPU.
+    @effects()
+    fn sched_cpu_load(cpu: u32) -> u32;
+    @effects()
+    fn fair_weight(nice: i32) -> u32;
+    @effects()
+    fn fair_charge(vruntime: u64, delta: u64, w: u32) -> u64;
+    @effects()
+    fn fair_should_preempt(current: u64, leftmost: u64, granularity: u64) -> bool;
+}
+
+const SCHED_PRIO_DEFAULT: i32 = 32;
+
+/// How far, in virtual time, the running thread must be ahead of a woken one to give way at once: 1 ms, so that threads
+/// that share the CPU evenly do not switch at every wake.
+const WAKE_GRANULARITY_NS: u64 = 1000000;
+
+/// Whether `t`, just queued on `rq` by a wake, runs before the thread that runs there now. The running thread's virtual
+/// time is as of `nowNs`, its run since the last charge included, and only read: the tick and the switch charge it. The
+/// clock of another CPU may be a hair behind its stamps: that is no run time.
+/// Safety: `rq` is a run queue whose lock the caller holds, with a running thread; `t` is queued on it.
+@export("sched_wake_preempts")
+@context(irq)
+unsafe fn wakePreempts(rq: *mut runqueue, t: *mut thread, nowNs: u64) -> bool {
+    let queue = Ptr.toBorrow(rq as *runqueue);
+    let current = Ptr.toBorrow(queue.current as *thread);
+    let woken = Ptr.toBorrow(t as *thread);
+    if (queue.current as usize == queue.idle as usize || woken.priority < current.priority) {
+        return true;
+    }
+    if (woken.priority != SCHED_PRIO_DEFAULT || current.priority != SCHED_PRIO_DEFAULT) {
+        return false;
+    }
+    if (queue.current as usize == t as usize) {
+        return false; // woken before it stopped: it runs on
+    }
+    let from =
+        if (current.last_start_ns > current.vruntime_stamp_ns) current.last_start_ns else current.vruntime_stamp_ns;
+    let ran = nowNs.saturatingSub(from);
+    // Its process's setpriority stores the nice value atomically, with no lock of this queue.
+    let nice = Ptr.toBorrow(borrow current.nice as *i32 as *AtomicU32).loadWith(LoadOrdering.Relaxed);
+    let at = fair_charge(current.vruntime, ran, fair_weight(truncate<i32>(nice)));
+    return fair_should_preempt(at, woken.vruntime, WAKE_GRANULARITY_NS) && !idleElsewhere(queue.cpu, woken.affinity);
+}
+
+/// Whether a CPU other than `here` that `affinity` allows is idle. Its next tick takes the woken thread, which waits in
+/// the queue for that; had it interrupted, the running thread would wait there, and one that was interrupted is not
+/// moved (S26): two that compute would share a CPU beside an idle one.
+/// Safety: the CPUs' queues are the scheduler's own, read as a hint.
+unsafe fn idleElsewhere(here: u32, affinity: u64) -> bool {
+    for (cpu in 0..cpu_count()) {
+        if (cpu != here && (affinity >> cpu & 1) != 0 && cpu_online(cpu) && sched_cpu_load(cpu) == 0) {
+            return true;
+        }
+    }
+    return false;
+}

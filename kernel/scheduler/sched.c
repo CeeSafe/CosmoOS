@@ -599,7 +599,7 @@ bool sched_wake(struct thread *t)
     if (t->state == THREAD_BLOCKED) {
         t->state = THREAD_READY;
         g_policy->enqueue(rq, t, false);
-        bool resched = rq->current == rq->idle || t->priority < rq->current->priority;
+        bool resched = sched_wake_preempts(rq, t, clock_now_ns());
 #if CONFIG_DEBUG
         /* What this wake decided, and the target's handled count before it
          * sends: an IPI the target handled earlier is not this wake's. */

@@ -26,11 +26,6 @@
 
 #define FAIR_LEVEL SCHED_PRIO_DEFAULT
 
-static uint64_t fair_vruntime(const struct thread *t)
-{
-    return t->vruntime;
-}
-
 /*
  * Into the fair level's list in vruntime order, after its equals. A thread
  * that yielded goes behind everyone there, its vruntime raised to the last
@@ -44,7 +39,7 @@ static void fair_enqueue(struct runqueue *rq, struct thread *t)
     struct list_node *head = &rq->ready[FAIR_LEVEL];
     if (t->yield_pending) {
         if (!list_empty(head)) {
-            uint64_t last = fair_vruntime(list_entry(head->prev, struct thread, rq_link));
+            uint64_t last = list_entry(head->prev, struct thread, rq_link)->vruntime;
             if (fair_before(t->vruntime, last))
                 t->vruntime = last;
         }
@@ -53,7 +48,7 @@ static void fair_enqueue(struct runqueue *rq, struct thread *t)
     }
     t->vruntime = fair_place(t->vruntime, rq->fair_min, FAIR_WAKE_BONUS_NS);
     struct list_node *at = head->prev;
-    while (at != head && fair_before(t->vruntime, fair_vruntime(list_entry(at, struct thread, rq_link))))
+    while (at != head && fair_before(t->vruntime, list_entry(at, struct thread, rq_link)->vruntime))
         at = at->prev;
     list_insert_after(at, &t->rq_link);
 }

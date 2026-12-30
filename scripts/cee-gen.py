@@ -262,6 +262,8 @@ PORTS = [
      "The weighted fair share at the default priority level (fair.h)", None, False),
     ("kernel/scheduler/lead.cee", "kernel/scheduler/lead.c", "Where a new thread begins at the fair level (sched.h)", None,
      False),
+    ("kernel/scheduler/preempt.cee", "kernel/scheduler/preempt.c",
+     "Whether a wake interrupts the running thread (sched.h)", None, False),
     ("kernel/object/object.cee", "kernel/object/object.c", "The reference-counted kernel object header (object.h)", None,
      False),
     ("kernel/object/handle.cee", "kernel/object/handle.c", "The per-process handle table (handle.h)",

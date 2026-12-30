@@ -389,13 +389,15 @@ warning forbidden).
 ## Gaps (documented, not invariants)
 
 - Cross-CPU `need_resched` is signalled by `IPI_RESCHEDULE` when the
-  target is idle or running lower priority; equal-priority wakes wait
-  for the target's slice to end (at most `SCHED_SLICE_NS`).
+  target is idle, running lower priority, or, at the fair level, ahead
+  of the woken thread (S39); at the other levels equal-priority wakes
+  wait for the target's slice to end (at most `SCHED_SLICE_NS`).
 - **A thread time-slicing with another on the same CPU is never
   moved.** Two compute-bound threads sharing a CPU alternate by
   preemption, so whichever of them is in the queue always carries
   `THREAD_FLAG_PREEMPTED` and S26 forbids moving it. The balancer
-  therefore corrects an imbalance *as work becomes runnable* -- a wake,
+  therefore corrects an imbalance *as work becomes runnable* -- a wake
+  (which for that reason interrupts nobody while a CPU is idle, S39),
   a yield, a new thread -- and cannot correct one that has already
   settled into two threads alternating on one CPU while another is idle.
   Found by `sched-balance-hysteresis`, which passed under a deliberately
@@ -494,4 +496,12 @@ starves" does not hold: each new thread began 5 ms before the queue's
 minimum, ran for less than that, and left its place to the next. Check:
 `sched-chain` (`kernel/scheduler/waketest.cee`), `lxcgroup` in `make
 test-smp1`; `tools/fork-chain-probe.py`.
+
+**S39. At the fair level a wake runs the woken thread at once when it is
+behind.** `sched_wake` asks for a reschedule when the running thread is
+more than 1 ms of virtual time ahead of the woken one and no idle CPU
+could take that one. S35 holds as it
+did: virtual time alone decides, and a sleeper's lead is still at most
+`FAIR_WAKE_BONUS_NS`. Check: `sched-wake-fair`, `sched-wake-spread`
+(`kernel/scheduler/waketest.cee`); `tools/wake-fair-probe.py`.
 

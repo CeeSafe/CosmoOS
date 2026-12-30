@@ -5893,3 +5893,8 @@ See the [history index](README.md).
   - Step t of `make test-ports` copies a tree there and back with such a key, and tries to get out of the folder, to run
     a command and to use sftp.
   - Backlog BUILD-15, BUILD-16. Report: `docs/audit/2026-12-30-ceessh-0.1.10-report.md`.
+- **A woken thread runs at once beside an equal** (2026-12-30, `sched-wake-preempt`):
+  - SMP-14: at the fair level a wake waited for the next tick, up to 4 ms, beside a thread that always wants to run. It
+    interrupts that thread now when the woken one is more than 1 ms of virtual time behind (S39).
+  - `kernel/scheduler/preempt.cee`; `sched-wake-fair`; `tools/wake-fair-probe.py`.
+  - Report: `docs/audit/2026-12-30-wake-preempt-fair-report.md`.
