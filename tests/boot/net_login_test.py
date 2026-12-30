@@ -99,6 +99,12 @@ Exit 0 PASS, 1 FAIL.
      address that nobody has, of either family, is unreachable in seconds;
      an address and a route are given and taken by hand, and what the router
      gave goes with `ip -6 addr auto off` and comes back with `on`.
+  w. `wifi join`, `leave`, `forget` and `up` (DRV-48), on the net boot, on
+     a machine without an adapter: a start has nothing to do and says
+     nothing, a join and a leave say so and keep nothing, the service's
+     definition is where `wifi join` copies it from. After m, which looks
+     for a line of the boot in the kernel's log, a ring that every command
+     here writes to.
 """
 
 import argparse
@@ -702,6 +708,34 @@ def stage_inspect(b, results):
                    "ENODEV; refused without PRIV_NET")
 
 
+def stage_wifi_join(b, results):
+    """w: `wifi join`, `leave`, `forget` and `up` (DRV-48) on the machine without an adapter. After the stick's
+    stage, which reads the kernel's log for a line of the boot: every command here writes to that log."""
+    # Nothing is kept, so a start has nothing to do and says nothing; a join and a leave say that there is no
+    # adapter; and a kept network is no failure of a start either.
+    out = b.status("wifi up", "wifi-up")
+    need(out, r"^wifi-up=0$", "wifi up with nothing kept")
+    if "wifi:" in out:
+        raise Fail(f"wifi up with nothing kept said something: {out[-300:]}")
+    out = b.status("wifi join Home correct-horse", "wifi-join")
+    need(out, r"^wifi: no Wi-Fi adapter$", "wifi join without an adapter")
+    need(out, r"^wifi-join=1$", "wifi join's status without an adapter")
+    out = b.status("wifi leave", "wifi-leave")
+    need(out, r"^wifi: no Wi-Fi adapter$", "wifi leave without an adapter")
+    out = b.run("ls /etc/wifi.conf /etc/svc/wifi 2>&1; cat /usr/share/svc/wifi | grep -c '^exec /sbin/wifi up$'")
+    need(out, r"^1$", "the service's definition in /usr/share/svc")
+    if out.count("No such file") != 2:
+        raise Fail(f"a join that failed kept something: {out[-300:]}")
+    out = b.status("echo network 486f6d65 - > /etc/wifi.conf && wifi up; echo up=$?; wifi forget Home; echo forget=$?; "
+                   "wifi forget Home; cat /etc/wifi.conf | grep -c '^network'; rm /etc/wifi.conf", "wifi-kept")
+    need(out, r"^up=0$", "wifi up with a network kept and no adapter")
+    need(out, r"^forget=0$", "wifi forget")
+    need(out, r"^wifi: no such network is kept$", "wifi forget of a network that is not kept")
+    need(out, r"^0$", "nothing kept after forgetting")
+    results.append("w. wifi join: without an adapter up does nothing and says nothing, join and leave say so and "
+                   "keep nothing, the service's definition is in /usr/share/svc, forget forgets")
+
+
 def stage_ipv6(b, results, www, port):
     """n: IPv6 from slirp's router (NET-10): an address in its network, the
     default route and the neighbour, a file over it where this host has IPv6
@@ -1290,6 +1324,7 @@ def stage_net(args, results, inst):
         inst["nonce"] = os.urandom(8).hex()
         inst["blank"] = stage_mounting(b, results, inst)
         stage_stick(b, results, picture)
+        stage_wifi_join(b, results)
         job_ran(b, results)
 
         rc = b.finish()

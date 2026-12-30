@@ -554,15 +554,32 @@ ed25519`), and the seeds are written by `tools/mkseed.py`.
 
 `wifi` (`userland/system/wifi.cee`) run whole on the host, in `make
 host-test`: its system calls are the test's, and `/dev/net/wlan`'s state
-is text the test writes. Four tests: the table (eight networks of eight
-kinds, printed strongest first, with and without a scan before); names
-(32 bytes, UTF-8, an escape sequence that must not reach the terminal);
-states (no adapter, one that heard nothing, one scanning, two adapters,
-lines that are no network's); refusals (usage, no node, no privilege,
-and each way a scan fails, after which what was heard before is still
-printed). What the kernel really writes there is `test_wlan`'s
+is text the test writes, and so are `/etc/wifi.conf`, the service's
+definition and the terminal. Seven tests: the table (eight networks of
+eight kinds, printed strongest first, with and without a scan before);
+names (32 bytes, UTF-8, an escape sequence that must not reach the
+terminal); states (no adapter, one that heard nothing, one scanning, one
+that has joined, is joining or is not joined for each reason the kernel
+gives, two adapters, lines that are no network's); refusals (usage, no
+node, no privilege, and each way a scan fails, after which what was
+heard before is still printed); joining (an open network and one with a
+passphrase, given, kept or asked for, with the terminal's echo off
+while it is typed and on again after, however the command ends; the keys
+of the prompt, erase, kill and end of input, and Ctrl-C, which gives the
+prompt up with the terminal as it was; with two adapters, only what the
+first heard; what is no passphrase; a network that is listened for first, is not there, or
+cannot be joined; the stronger of two access points that can be; each
+refusal of the kernel's in words, with nothing kept; sixteen kept and
+the seventeenth; a file that cannot be written; the service switched on
+once); leaving and forgetting (and a file as people may have left it);
+and a start (nothing kept, no Wi-Fi, no adapter, the first kept network
+in range, the next when one refuses, three looks, a kept network whose
+security changed, a missing firmware file). What the kernel really writes there is `test_wlan`'s
 (docs/kernel-services/network/testing.md, "Wi-Fi"); the two meet in the
-format, which each test spells out, and in `test-net-login`'s stage g.
+format, which each test spells out, and in `test-net-login`'s stages g
+(the node and `wifi` without an adapter) and w (`wifi up`, `join`,
+`leave` and `forget` without one; after the stick's stage, whose line
+of the boot these commands would push out of the kernel's log).
 
 ## `make test-net-login` (`tests/boot/net_login_test.py`)
 
@@ -626,7 +643,11 @@ networking with no fw_cfg address, so the kernel's DHCP client configures
   and root's alone, its state is empty, `wifi` and `wifi scan` say `wifi:
   no Wi-Fi adapter` with status 1, a `scan` written to the node is `No
   such device`, and `priv -d net -- wifi` is told that Wi-Fi takes the
-  network privilege.
+  network privilege. `wifi up` with nothing kept does nothing and says
+  nothing; `wifi join` and `wifi leave` say that there is no adapter and
+  keep nothing; the service's definition is in `/usr/share/svc`; with a
+  network kept by hand `wifi up` is still no failure, and `wifi forget`
+  forgets it once.
 - **h. Process tools** (shell completeness S3), at the end of the same
   boot: `echo $$ $PPID` gives the console shell's pid and init's (its
   parent), and `svc status dropbear` the ssh server's supervisor; `ps -o

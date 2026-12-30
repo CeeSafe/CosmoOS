@@ -605,12 +605,18 @@ does, so an unprivileged `ip` is refused where Linux's would answer
 
 ## wifi (`userland/system/wifi.cee`; DRV-48)
 
-`/sbin/wifi` shows the Wi-Fi adapters and the networks they hear; `wifi
-scan` has the adapter listen on every channel first, which takes a few
-seconds.
+`/sbin/wifi` shows the Wi-Fi adapters, what each has joined and the
+networks they hear; `wifi scan` has the adapter listen on every channel
+first, which takes a few seconds; `wifi join` joins a network and keeps
+it for the next start.
 
-    # wifi scan
+    # wifi join Home
+    Passphrase for Home:
+    wifi: joined Home
+    wifi: this network will be joined at every start (the service `wifi`)
+    # wifi
     wlan0  3c:a9:f4:00:11:22
+      joined Home, channel 36, -48 dBm
     NETWORK                           SIGNAL    CHANNEL  SECURITY
     Home                              -48 dBm        36  WPA2
     Cafe                              -80 dBm        11  none
@@ -629,13 +635,46 @@ chip has not been started yet has no address to show (its line is
 `wlan0` alone): the first `wifi scan` starts it.
 
 It needs root and the network privilege, as changing an interface does.
-Exit status 0; 1 when there is no adapter or the scan failed (what was
-heard before is still printed); 2 for a usage error. When the adapter's
+Exit status 0; 1 when there is no adapter or the scan or the join failed
+(what was heard before is still printed); 2 for a usage error. When the adapter's
 firmware file is missing from `/lib/firmware`, `wifi scan` says so and
 the kernel's log names the file.
 
-Joining a network (`wifi join`, a passphrase, a configuration kept over
-restarts) comes with the kernel's part of it.
+**Joining.** `wifi join NAME [PASSPHRASE]` writes `join` to the node,
+with the name and the passphrase in hexadecimal, and the write returns
+when the network is joined or will not be; what the kernel says of a
+join that failed is put in words (the passphrase is not the network's,
+the access point does not answer, no such network is in range). A
+network that was not among those last heard is listened for first. One
+that wants a passphrase gets the one on the command line, or the one
+kept for it, or is asked for it on the terminal, which does not echo
+meanwhile. A passphrase on the command line can be read by whoever may
+list processes while the command runs; asked for, it cannot. `wifi
+leave` leaves the network. Once the interface has a link, the kernel's
+DHCP client configures it as it does a cable's
+(docs/kernel-services/network/design.md).
+
+**Kept.** A network that was joined is kept in `/etc/wifi.conf`, which is
+root's alone (mode 0600), the last joined first, sixteen at most:
+
+    network 486f6d65 636f72726563742d686f727365
+    network 43616665 -
+
+a name and its passphrase in hexadecimal, `-` for none. The passphrase
+is kept as it was typed, as other systems keep it: the kernel makes the
+network's key of it at every join. `wifi forget NAME` takes a network
+out.
+
+**At a start.** `wifi up` joins the first kept network that is heard and
+can be joined, looking three times before it gives up; on a machine
+that keeps none, or has no adapter, it does nothing and says nothing.
+The service `wifi` (`/usr/share/svc/wifi`) runs it once at a start. It
+is one of the services the image carries and does not start; the first
+`wifi join` that keeps a network switches it on, by copying it to
+`/etc/svc` as a person would. While a network is joined the kernel's
+station looks after it: one that goes away is joined again when it is
+back. Not yet: moving to another kept network when the joined one stays
+away, and a network that keeps its name to itself.
 
 ## nft (`userland/system/nft.cee`; containers)
 

@@ -164,6 +164,7 @@ USER_ARCHIVE_ENTRIES := \
 	etc/svc/netcfg=$(ROOT)/userland/etc/svc/netcfg etc/ntp.conf=$(ROOT)/userland/etc/ntp.conf \
 	usr/share/svc/dropbear=$(ROOT)/userland/share/svc/dropbear \
 	usr/share/svc/ntpd=$(ROOT)/userland/share/svc/ntpd usr/share/svc/crond=$(ROOT)/userland/share/svc/crond \
+	usr/share/svc/wifi=$(ROOT)/userland/share/svc/wifi \
 	etc/pkg/repos.conf=$(ROOT)/userland/etc/pkg/repos.conf etc/pkg/provides=$(ROOT)/userland/etc/pkg/provides \
 	etc/cosmo-release.conf=$(ROOT)/userland/etc/cosmo-release.conf \
 	$(foreach k,$(PKG_TRUST_PUBS),etc/pkg/keys/$(notdir $(k))=$(k))
@@ -174,7 +175,7 @@ endif
 USER_ARCHIVE_DEPS := $(USER_ELFS) $(ROOT)/pkg/build.sh $(ROOT)/userland/etc/rc $(ROOT)/userland/etc/fstab $(ROOT)/userland/etc/rc.test $(ROOT)/userland/etc/rc.linux \
 	$(ROOT)/userland/etc/pkg/repos.conf $(ROOT)/userland/etc/pkg/provides $(ROOT)/userland/etc/cosmo-release.conf $(PKG_TRUST_PUBS) $(ROOT)/userland/etc/passwd $(ROOT)/userland/etc/group $(ROOT)/userland/etc/hosts \
 	$(ROOT)/userland/etc/svc/hello $(ROOT)/userland/etc/svc/greeter $(ROOT)/userland/etc/svc/syslogd $(ROOT)/userland/etc/svc/klogd \
-	$(ROOT)/userland/etc/svc/netcfg $(ROOT)/userland/etc/ntp.conf $(ROOT)/userland/share/svc/ntpd $(ROOT)/userland/share/svc/dropbear $(ROOT)/userland/share/svc/crond \
+	$(ROOT)/userland/etc/svc/netcfg $(ROOT)/userland/etc/ntp.conf $(ROOT)/userland/share/svc/ntpd $(ROOT)/userland/share/svc/dropbear $(ROOT)/userland/share/svc/crond $(ROOT)/userland/share/svc/wifi \
 	$(ROOT)/userland/system/cosmo-console.sh $(ROOT)/userland/system/cosmo-welcome.sh $(ROOT)/userland/etc/profile
 
 .PHONY: userland
