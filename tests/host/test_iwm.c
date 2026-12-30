@@ -1249,7 +1249,7 @@ static void command(const uint8_t *cmd, uint32_t total, unsigned idx)
         uint32_t action = len == 36 ? r32(p + 4) : 0;
         if (action == 1) {
             if (r32(p) != 0 || r32(p + 8) != 0 || r32(p + 12) != 0 || r32(p + 24) != 1 || p[32] != 1 || p[33] != 0 ||
-                r16(p + 34) != (0x1 | 0x2 | 0x800) || !S.net.sta || S.net.te || r32(p + 28) != 4 * r32(p + 16) ||
+                r16(p + 34) != (0x1 | 0x2 | 0x800) || !S.net.sta || S.net.te || r32(p + 16) != r32(p + 28) / 4 ||
                 r32(p + 20) != 0)
                 sim_bad("the time to join in", r32(p + 28));
             S.net.te_delay = r32(p + 16);
@@ -3096,6 +3096,27 @@ static void test_join_failures(void)
     teardown();
 }
 
+/* What a beacon says is anybody's to say: the longest interval a network can announce, the highest DTIM count and
+ * period, and an access point's clock about to wrap. The sums the firmware is told wrap as iwm(4)'s do; done with
+ * checked arithmetic, the first of them is a kernel panic that any transmitter in range can cause. */
+static void test_beacon_extremes(void)
+{
+    uint8_t f[128];
+    setup();
+    EXPECT(probe() == 0);
+    net_low();
+    g_join.interval = 65535;
+    EXPECT(join() == 0 && g_bad == 0);
+    g_stamp = 0xfffffff0u;
+    hear_status(f, beacon_of(f, AP, 0xffffffffffffff00ull, 255, 255), 6, 50, 0, 3, 0);
+    EXPECT(assoc(5) == 0 && g_bad == 0 && S.net.assoc);
+    const uint8_t *m = S.net.mac_cmd;
+    const uint32_t off = (uint32_t)(255ull * 65535 * 1024);   /* 0xfbfc0400: what is left of it in 32 bits */
+    EXPECT(r32(m + 100) == 1 && r32(m + 104) == 0xfffffff0u + off && r32(m + 108) == 0xffffff00u + off);
+    EXPECT(r32(m + 112) == 0 && r32(m + 116) == 65535 && r32(m + 124) == 65535u * 255 && r32(m + 140) == 0xfffffff0u);
+    teardown();
+}
+
 static const struct host_test tests[] = {
     { "iwm: found and removed, never started", test_probe },
     { "iwm: the first scan starts the chip", test_first_scan },
@@ -3109,6 +3130,7 @@ static const struct host_test tests[] = {
     { "iwm: joins that are refused, and the other band", test_join_refused },
     { "iwm: the queue of frames", test_frames },
     { "iwm: a step of a join that fails", test_join_failures },
+    { "iwm: a beacon whose numbers are the largest there are", test_beacon_extremes },
     { "iwm: where iwm(4) goes on", test_goes_on },
     { "iwm: failures in probe", test_probe_failures },
     { "iwm: remove", test_remove },

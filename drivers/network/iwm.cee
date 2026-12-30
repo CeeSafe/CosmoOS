@@ -2826,13 +2826,17 @@ fn sendMacContext(a: borrow Iwm, c: borrow mut Ctl, action: u32, assoc: bool) ->
     var filter = MAC_FILTER_ACCEPT_GRP;
     let interval = c.bss.interval as u32;
     if (assoc && c.bss.aid != 0 && seen && period != 0) {
-        // iwm_mac_ctxt_cmd_fill_sta.
-        let off = count * interval * TU;
+        // iwm_mac_ctxt_cmd_fill_sta. The count, the interval and the access point's clock are a beacon's, which
+        // anybody can send: the sums wrap, as iwm(4)'s do in C, and a beacon that says nonsense gets the firmware
+        // told nonsense about when to wake, not the kernel stopped by a checked overflow. (255 beacons of 65535
+        // time units are more microseconds than 32 bits hold.)
+        let off = count.wrappingMul(interval).wrappingMul(TU);
+        let dtimTsf = tsf.wrappingAdd(off as u64);
         let st = O_MAC_CTX_STA;
         put32(p, st + O_MAC_STA_IS_ASSOC, 1);
         put32(p, st + O_MAC_STA_DTIM_TIME, stamp.wrappingAdd(off));
-        put32(p, st + O_MAC_STA_DTIM_TSF, lo32(tsf + off as u64));
-        put32(p, st + O_MAC_STA_DTIM_TSF + 4, hi32(tsf + off as u64));
+        put32(p, st + O_MAC_STA_DTIM_TSF, lo32(dtimTsf));
+        put32(p, st + O_MAC_STA_DTIM_TSF + 4, hi32(dtimTsf));
         put32(p, st + O_MAC_STA_BI, interval);
         put32(p, st + O_MAC_STA_BI_RECIPROCAL, 0xffffffffu32 / interval);
         put32(p, st + O_MAC_STA_DTIM_INTERVAL, interval * period);

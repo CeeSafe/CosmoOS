@@ -137,6 +137,30 @@ while joined had the layer say "leave" before the next join, which forgets the n
 join that fails" now also scans, and joins, straight after such a death: the simulated chip refuses a joined
 station's scan and anything taken back that the new firmware was never told, and the mistake fails it.
 
+## After review
+
+One finding of the review on the pull request, right and serious, fixed in a commit after the first; and what the
+review found in the units below, carried into what this unit added to the driver.
+
+- **A beacon could stop the kernel.** When the station is associated the firmware is told when the access point's
+  next DTIM is: `count * interval * 1024` microseconds from the last beacon, added to the chip's stamp and to the
+  access point's clock. The count is a beacon's byte and the clock a beacon's eight; the product does not fit 32 bits
+  for a long interval (255 beacons of 65535 time units), and the clock can be near its end. CeeSafe's arithmetic is
+  checked, so either was an overflow, which in the kernel is a panic, and a beacon is anybody's to send. The sums now
+  wrap, as iwm(4)'s do in C: nonsense in a beacon gets the firmware told nonsense about when to wake. Test:
+  `test_beacon_extremes` joins a network with the longest interval and hears a beacon with the highest count and
+  period and a clock about to wrap; the association goes through and the firmware is told the wrapped values. On the
+  first commit's driver the test ends in the checked multiplication's panic. (The simulated chip refused the time
+  asked for that join, because it compared the duration with four times the delay and the interval is odd; it now
+  compares the delay with a quarter of the duration.)
+- **From the units below:** the data queue's doorbell is written after `dma_sync_for_device` on the frame's memory,
+  its descriptor and its count, as the command queue's is, and the simulated chip refuses a frame handed over without
+  it; `ensureStarted` tells the layer the adapter's address until it is taken; a stop that finds the chip powered down
+  answers from the stop that last looked at the DMA channels.
+
+Checked again after the fix: `make host-test`, `make cee-check`, the analyzer gate, and the debug boots of both
+architectures.
+
 ## Validation
 
 Run where this was written, a four-CPU x86-64 Linux machine without KVM, with clang 18.1.3 and QEMU 10.0.13 built from
