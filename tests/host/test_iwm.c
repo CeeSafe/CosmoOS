@@ -1222,20 +1222,22 @@ static void command(const uint8_t *cmd, uint32_t total, unsigned idx)
         return;
     }
     case CMD_LQ: {
-        /* The rates of a data frame to the access point: sixteen tries, one antenna, never back up iwm_rates' places. */
+        /* The rates of a data frame to the access point: sixteen tries, one antenna, and never a faster rate after a
+         * slower one (which a walk down iwm_rates' places is not: 11 Mb/s has its place before 6). */
         bool ok = len == 88 && p[0] == 0 && p[1] == 0 && r16(p + 2) == 0 && p[4] == 0 && p[5] == 0 && r32(p + 8) == 0 &&
                   p[6] == 1 && p[7] == 3 && r16(p + 12) == 4000 && p[14] == 3 && p[15] == 0x3f && r32(p + 16) == 0 &&
                   r32(p + 84) == 0 && S.net.sta;
         static const uint8_t plcp[12] = { 10, 20, 55, 110, 13, 15, 5, 7, 9, 11, 1, 3 };
+        static const uint8_t speed[12] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };   /* in 500 kb/s */
         unsigned last = 255;
         for (unsigned i = 0; ok && i < 16; i++) {
             uint32_t w = r32(p + 20 + 4 * i);
             unsigned k = 0;
             while (k < 12 && plcp[k] != (w & 0xff))
                 k++;
-            ok = k < 12 && w == (plcp[k] | 0x4000u | (k < 4 ? 0x200u : 0u)) && k <= last;
+            ok = k < 12 && w == (plcp[k] | 0x4000u | (k < 4 ? 0x200u : 0u)) && speed[k] <= last;
             if (ok)
-                last = k;
+                last = speed[k];
         }
         if (!ok)
             sim_bad("the table of rates", len >= 24 ? r32(p + 20) : len);
@@ -2649,8 +2651,9 @@ static void test_join(void)
     EXPECT(r32(m + 4) == 2 && r32(m + 52) == 0x4 && r32(m + 100) == 1 && r32(m + 104) == 5000000 + 102400);
     EXPECT(r32(m + 108) == 0x34567890u + 102400 && r32(m + 112) == 0x12 && r32(m + 116) == 100 && r32(m + 120) == 42949672);
     EXPECT(r32(m + 124) == 300 && r32(m + 128) == 14316557 && r32(m + 132) == 10 && r32(m + 136) == 5 && r32(m + 140) == 5000000);
-    static const uint32_t down[16] = { 0x4003, 0x4001, 0x400b, 0x4009, 0x4007, 0x4005, 0x400f, 0x400d,
-                                       0x426e, 0x4237, 0x4214, 0x420a, 0x420a, 0x420a, 0x420a, 0x420a };
+    /* Down by speed: 11 Mb/s, which is in the table before 6, is tried between 12 and 9, not after 6. */
+    static const uint32_t down[16] = { 0x4003, 0x4001, 0x400b, 0x4009, 0x4007, 0x4005, 0x426e, 0x400f,
+                                       0x400d, 0x4237, 0x4214, 0x420a, 0x420a, 0x420a, 0x420a, 0x420a };
     EXPECT(memcmp(S.net.lq, down, sizeof(down)) == 0);
 
     /* Data to the access point goes by the table of rates, seven tries; a frame with a QoS field keeps its own

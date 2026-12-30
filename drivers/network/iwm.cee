@@ -2999,6 +2999,9 @@ fn sendQuota(a: borrow Iwm, c: borrow mut Ctl, running: bool) -> i32 {
 
 /// iwm_setrates, iwm_set_rate_table: the rates the firmware tries a data frame at, one after the other: from the
 /// place `top` down through the access point's rates to the lowest basic one, which fills the rest of the table.
+/// Down by speed, not by place: iwm_rates has the four CCK rates before the OFDM ones, so a walk down its places
+/// (which is iwm(4)'s) goes from 6 Mb/s up to 11 on a network that has both, and spends tries of a weak link on
+/// a rate faster than the one that just failed.
 /// Safety: klog copies its arguments: a static format and the device's terminated name (device.h).
 fn sendLq(a: borrow Iwm, c: borrow mut Ctl, top: usize) -> i32 {
     let p = cmdBegin(a.cmd.va, LQ_CMD);
@@ -3009,13 +3012,25 @@ fn sendLq(a: borrow Iwm, c: borrow mut Ctl, top: usize) -> i32 {
     p[O_LQ_AGG_DISABLE_START_TH] = 3;
     p[O_LQ_AGG_FRAME_CNT_LIMIT] = 0x3f;
     var n: usize = 0;
-    var place = RATE_PLACES;
-    while (place > c.bss.lowest && n < LQ_MAX_RETRY_NUM as usize) {
-        place -= 1;
-        if ((c.bss.have & (1u32 << truncate<u32>(place))) != 0 && RATE_500[place] <= RATE_500[top]) {
-            put32(p, O_LQ_RS_TABLE + 4 * n, rateWord(place));
-            n += 1;
+    var below = RATE_500[top] as u32 + 1; // the rates slower than this are still to come
+    let least = RATE_500[c.bss.lowest] as u32;
+    while (n < LQ_MAX_RETRY_NUM as usize) {
+        // The fastest of the access point's rates that is slower than the last one taken and no slower than the
+        // lowest basic one.
+        var next = RATE_PLACES;
+        for (place in 0..RATE_PLACES) {
+            let speed = RATE_500[place] as u32;
+            if ((c.bss.have & (1u32 << truncate<u32>(place))) != 0 && speed < below && speed >= least &&
+                (next == RATE_PLACES || speed > RATE_500[next] as u32)) {
+                next = place;
+            }
         }
+        if (next == RATE_PLACES) {
+            break;
+        }
+        put32(p, O_LQ_RS_TABLE + 4 * n, rateWord(next));
+        n += 1;
+        below = RATE_500[next] as u32;
     }
     while (n < LQ_MAX_RETRY_NUM as usize) {
         put32(p, O_LQ_RS_TABLE + 4 * n, rateWord(c.bss.lowest));
