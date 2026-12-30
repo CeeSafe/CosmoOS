@@ -139,8 +139,8 @@ station's scan and anything taken back that the new firmware was never told, and
 
 ## After review
 
-One finding of the review on the pull request, right and serious, fixed in a commit after the first; and what the
-review found in the units below, carried into what this unit added to the driver.
+Two findings of the review on the pull request, both right and one serious, fixed in commits after the first; and
+what the review found in the units below, carried into what this unit added to the driver.
 
 - **A beacon could stop the kernel.** When the station is associated the firmware is told when the access point's
   next DTIM is: `count * interval * 1024` microseconds from the last beacon, added to the chip's stamp and to the
@@ -153,6 +153,13 @@ review found in the units below, carried into what this unit added to the driver
   first commit's driver the test ends in the checked multiplication's panic. (The simulated chip refused the time
   asked for that join, because it compared the duration with four times the delay and the interval is odd; it now
   compares the delay with a quarter of the duration.)
+- **The retry rates went up again.** A second finding, marked optional and right. The table of rates the firmware
+  retries a frame through was filled by walking down iwm_rates' places, as iwm(4) fills it. The four CCK rates have
+  their places before the OFDM ones, so on a network with both the walk went 12, 9, 6, then 11 and 5.5 Mb/s: after
+  failing at 6 the firmware tried 11. The table is now filled down by speed (12, 11, 9, 6, 5.5), from the first rate
+  to the lowest basic one. This is one place where the driver does not do as iwm(4) does. Test: the table told for
+  the low band's network in `test_join`, and the simulated chip refuses any table with a faster rate after a slower
+  one, which the walk by place produces.
 - **From the units below:** the data queue's doorbell is written after `dma_sync_for_device` on the frame's memory,
   its descriptor and its count, as the command queue's is, and the simulated chip refuses a frame handed over without
   it; `ensureStarted` tells the layer the adapter's address until it is taken; a stop that finds the chip powered down
