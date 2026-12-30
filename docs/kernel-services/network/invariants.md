@@ -741,6 +741,32 @@ taken away while a program waits for its scan). Gap: nothing limits how
 often an access point may be heard, and a station that invents access
 points can push real ones out of the 32 for as long as it sends.
 
+**N38. A key that is in use is never installed again, a packet number
+is never taken twice, and a frame reaches the stack from a network with
+keys only if its check held under them.** (`wlansta.cee`, `wpa.cee`.)
+The handshake's first message is not authenticated and changes only keys
+that wait; the third installs them when its check holds under them, its
+counter is above the last taken and it confirms the RSN element the
+beacon announced, byte for byte; and when the key it confirms is the one
+in use, that key and its packet numbers stay as they are, the group's
+too. A frame out takes the next packet number under the lock, and none
+goes out under a key before the handshake's last message has. A frame in
+is decrypted, its check compared, and only then its packet number held
+against the last one of its traffic class (or its group key) and
+counted. Once there are keys, an unencrypted frame is neither data nor
+handshake. What was queued and the keys go when the network is left or
+lost and when the adapter is unregistered. Check: `test_wlansta`'s
+"WPA2, frame by frame against the model" (the station's frames byte for
+byte against Python's and OpenSSL's arithmetic; the third message
+repeated, and the next packet number; recordings of each kind),
+"what a handshake does not take", "frames that are almost right" (every
+model frame cut at every length and with every byte changed); `test_wpa`
+(the standard's own vectors and the model's); `fuzz_wpa` (the bounds).
+Gap: without protected management frames (802.11w) a forged farewell
+sends the station away, and during a handshake after the second message
+it reads as a wrong passphrase and ends the wanting; the keys are in
+kernel memory in the clear, as every key is here.
+
 **N32. Every view of the stack's state is rendered from one listing's
 copy, taken under that table's lock and formatted outside it.**
 `/proc/net/*`, the Linux interface ioctls and netctl's version-8

@@ -23,6 +23,8 @@
 #include <kernel/wlan.h>
 #include <kernel/net/wlanparse.h>
 
+#include "wpa_vectors.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,6 +78,44 @@ void kobject_put(struct kobject *obj)
 }
 static unsigned g_freed;
 void m_freem(struct mbuf *m) { (void)m; g_freed++; }
+static unsigned g_held;
+void kobject_get(struct kobject *obj) { (void)obj; g_held++; }
+
+/* The station (wlansta.cee, which test_wlansta.c runs for real) is here what records what the layer asks of it. */
+static struct wlan_bss g_join_bss;
+static uint8_t g_join_mac[6], g_join_pmk[32];
+static bool g_join_open;
+static unsigned g_joins, g_leaves, g_gone, g_sta_inits, g_sta_frames;
+static int g_join_rc, g_settled;
+static const char *g_link = "";
+int wlan_sta_init(void) { g_sta_inits++; return 0; }
+int wlan_sta_join(uint32_t index, const struct wlan_bss *bss, const uint8_t *mac, const uint8_t *pmk)
+{
+    EXPECT(index == 0);
+    g_join_bss = *bss;
+    memcpy(g_join_mac, mac, 6);
+    g_join_open = pmk == NULL;
+    if (pmk != NULL)
+        memcpy(g_join_pmk, pmk, 32);
+    g_joins++;
+    return g_join_rc;
+}
+void wlan_sta_leave(uint32_t index) { EXPECT(index == 0); g_leaves++; }
+void wlan_sta_gone(uint32_t index) { (void)index; g_gone++; }
+int wlan_sta_settled(uint32_t index) { (void)index; return g_settled; }
+size_t wlan_sta_report(uint32_t index, uint8_t *buf, size_t max)
+{
+    size_t n = index == 0 ? strlen(g_link) : 0;
+    EXPECT(max == 200);
+    memcpy(buf, g_link, n);
+    return n;
+}
+void wlan_sta_input(uint32_t index, const uint8_t *frame, uint32_t len, int32_t rssi)
+{
+    (void)index, (void)frame, (void)len, (void)rssi;
+    g_sta_frames++;
+}
+int wlan_sta_output(uint32_t index, struct mbuf *m) { (void)index; m_freem(m); return -ENETUNREACH; }
 
 /* Who calls: a thread that waits unless its file says otherwise. */
 static struct thread g_me;
@@ -102,7 +142,7 @@ unsigned waitqueue_wake_all(struct waitqueue *wq) { (void)wq; EXPECT(g_inits == 
 int wait_floor_until_killable_timeout(struct waitqueue *wq, bool (*cond)(void *), void *arg, uint64_t ns)
 {
     (void)wq;
-    EXPECT(ns == 20 * SECOND);
+    EXPECT(ns == 20 * SECOND || ns == 12 * SECOND);   /* a scan's end, or a joining's */
     EXPECT(harness_locks_held() == 0);   /* nobody sleeps with the adapters' lock */
     g_waits++;
     if (cond(arg))
@@ -133,7 +173,11 @@ static int drv_scan(void *arg, const struct wlan_scan *req)
         wlan_scan_done((uint32_t)g_dev, req->id, 0);
     return g_scan_rc;
 }
-static const struct wlan_ops g_drv = { .scan = drv_scan };
+static int drv_join(void *arg, const struct wlan_join *req) { (void)arg, (void)req; return 0; }
+static int drv_assoc(void *arg, const struct wlan_assoc *req) { (void)arg, (void)req; return 0; }
+static void drv_leave(void *arg) { (void)arg; }
+static int drv_tx(void *arg, const uint8_t *frame, uint32_t len) { (void)arg, (void)frame, (void)len; return 0; }
+static const struct wlan_ops g_drv = { .scan = drv_scan, .join = drv_join, .assoc = drv_assoc, .leave = drv_leave, .tx = drv_tx };
 static const uint8_t g_mac[6] = { 0x3c, 0xa9, 0xf4, 0x00, 0x11, 0x22 };
 static int g_cookie;
 
@@ -450,14 +494,15 @@ static void test_commands(void)
     EXPECT(say("") == -EINVAL && say("\n") == -EINVAL && say("scam") == -EINVAL && say("scanner") == -EINVAL);
     EXPECT(say("scan wlan2") == -EINVAL && say("scan wlan") == -EINVAL && say("scan wlan00") == -EINVAL);
     EXPECT(say("scan eth0") == -EINVAL && say("scan wlan0 now") == -EINVAL && say("join wlan0") == -EINVAL);
-    char many[200];
+    EXPECT(say("leave wlan2") == -EINVAL && say("leave now") == -EINVAL && say("leave wlan0 now") == -EINVAL);
+    char many[300];
     memset(many, ' ', sizeof(many));
     memcpy(many, "scan", 4);
-    many[129] = '\0';
+    many[257] = '\0';
     EXPECT(say(many) == -EINVAL);
     unsigned before = g_scans;
-    many[128] = '\0';
-    EXPECT(say(many) == 128 && g_scans == before + 1);   /* spaces and an end of line are no words */
+    many[256] = '\0';
+    EXPECT(say(many) == 256 && g_scans == before + 1);   /* spaces and an end of line are no words */
     wlan_scan_done(0, g_asked.id, 0);
     EXPECT(say("  scan\twlan0\r\n") == 14 && g_scans == before + 2);
     wlan_scan_done(0, g_asked.id, 0);
@@ -933,12 +978,141 @@ static void test_networks(void)
     end();
 }
 
+/* `join` and `leave`, up to the station: which network is chosen, what key is made of the passphrase, what is waited
+ * for. (The station itself is test_wlansta.c's.) */
+static void scan_finds_cosmonet(void)
+{
+    home(0x0c, "CosmoNet", 6);
+    hear(6, -50);
+    wlan_scan_done((uint32_t)g_dev, g_asked.id, 0);
+}
+static void scan_finds_nothing(void) { wlan_scan_done((uint32_t)g_dev, g_asked.id, 0); }
+static void station_joins(void) { g_settled = 1; }
+static void test_join(void)
+{
+    static const uint8_t tkip[] = { TKIP, 0 }, psk[] = { AKM_PSK, 0 };
+    /* "CosmoNet" and "correct horse battery", as wpa_vectors.py has them. */
+#define NAME "436f736d6f4e6574"
+#define PASS "636f727265637420686f7273652062617474657279"
+    uint8_t pmk[32];
+    for (unsigned i = 0; i < 32; i++)
+        EXPECT(sscanf(V_PMK + 2 * i, "%2hhx", &pmk[i]) == 1);
+    begin();
+    EXPECT(g_sta_inits >= 1);   /* the station's worker is started with the device */
+    unsigned joins = g_joins, leaves = g_leaves, scans = g_scans, gone = g_gone;
+    g_settled = 0;
+    g_join_rc = 0;
+
+    /* Nothing heard: a program that does not wait is told so; nothing is asked of the chip or the station. */
+    EXPECT(say("join " NAME " " PASS) == -ENOENT && g_scans == scans && g_joins == joins);
+    /* What is no name and no passphrase. */
+    EXPECT(say("join") == -EINVAL && say("join wlan0") == -EINVAL && say("join 436") == -EINVAL);
+    EXPECT(say("join 43zz") == -EINVAL && say("join " NAME " " PASS " more") == -EINVAL);
+    EXPECT(say("join " NAME NAME NAME NAME "00") == -EINVAL);                       /* 33 bytes of name */
+    EXPECT(say("join " NAME " 31323334353637") == -EINVAL);                       /* seven of passphrase */
+    EXPECT(say("join " NAME " " PASS PASS PASS "00") == -EINVAL);                   /* sixty-four */
+    EXPECT(say("join wlan1 " NAME " " PASS) == -ENODEV && say("leave wlan1") == -ENODEV);
+    EXPECT(g_joins == joins && g_leaves == leaves);
+
+    /* The networks around: the one wanted twice, weak and strong, and by an access point that cannot be joined. */
+    home(0x0a, "CosmoNet", 1);
+    hear(1, -80);
+    home(0x0b, "CosmoNet", 36);
+    hear(36, -55);
+    frame_begin(false, 0x0d, CAP_ESS | CAP_PRIVACY);
+    ie_ssid("CosmoNet"), ie_rates(), ie_channel(11), ie_rsn(TKIP, tkip, psk, 0);
+    hear(11, -30);
+    frame_begin(false, 0x0e, CAP_ESS);
+    ie_ssid("Cafe"), ie_rates(), ie_channel(6);
+    hear(6, -60);
+    frame_begin(false, 0x0f, CAP_ESS | CAP_PRIVACY);
+    ie_ssid("Old"), ie_rates(), ie_channel(3), ie_rsn(TKIP, tkip, psk, 0);
+    hear(3, -40);
+
+    /* A network with a passphrase wants one; one that only speaks TKIP is not joined with any. */
+    EXPECT(say("join " NAME) == -ENOKEY && say("join 4f6c64 " PASS) == -ENOTSUP && g_joins == joins);
+    /* The strongest that can be joined, with the key that the passphrase and the name make (IEEE 802.11-2020 J.4,
+     * here Python's PBKDF2), and the adapter's address. */
+    EXPECT(say("join " NAME " " PASS) == (ssize_t)strlen("join " NAME " " PASS) && g_joins == joins + 1);
+    EXPECT(g_join_bss.bssid[5] == 0x0b && g_join_bss.channel == 36 && g_join_bss.rssi == -55 && !g_join_open);
+    EXPECT(memcmp(g_join_pmk, pmk, 32) == 0 && memcmp(g_join_mac, g_mac, 6) == 0);
+    EXPECT(g_join_bss.ssid_len == 8 && memcmp(g_join_bss.ssid, "CosmoNet", 8) == 0 && g_join_bss.rsn_len != 0);
+    /* Capitals in the hexadecimal, the adapter by name. */
+    EXPECT(say("join wlan0 436F736D6F4E6574 " PASS "\n") > 0 && g_joins == joins + 2 && memcmp(g_join_pmk, pmk, 32) == 0);
+    /* An open network has no key, with or without a passphrase said. */
+    EXPECT(say("join 43616665") == 13 && g_joins == joins + 3 && g_join_open && g_join_bss.bssid[5] == 0x0e);
+    EXPECT(say("join 43616665 " PASS) > 0 && g_joins == joins + 4 && g_join_open);
+    /* What the station says of the request is the command's answer. */
+    g_join_rc = -EIO;
+    EXPECT(say("join 43616665") == -EIO && g_joins == joins + 5);
+    g_join_rc = 0;
+
+    /* A program that waits: until the station has joined, */
+    g_nonblock = false;
+    unsigned waits = g_waits;
+    g_while_waiting = station_joins;
+    EXPECT(say("join " NAME " " PASS) > 0 && g_waits == waits + 1 && g_joins == joins + 6);
+    /* or gave up, with its reason, */
+    g_while_waiting = NULL;
+    g_settled = -EKEYREJECTED;
+    EXPECT(say("join " NAME " " PASS) == -EKEYREJECTED);
+    /* or as long as a joining takes at most; the station goes on trying, */
+    g_settled = 0;
+    g_wait_rc = -ETIMEDOUT;
+    uint64_t before = g_now;
+    EXPECT(say("join " NAME " " PASS) == -ETIMEDOUT && g_now == before + 12 * SECOND);
+    /* or until a signal. */
+    g_wait_rc = -EINTR;
+    EXPECT(say("join " NAME " " PASS) == -EINTR);
+    g_wait_rc = 0;
+    EXPECT(g_joins == joins + 9 && g_scans == scans);
+
+    /* A network that is not among those heard: one that waits scans first, and joins what the scan found, */
+    g_now += 200 * SECOND;   /* what was heard is forgotten */
+    g_while_waiting = scan_finds_nothing;
+    EXPECT(say("join " NAME " " PASS) == -ENOENT && g_scans == scans + 1 && g_joins == joins + 9);
+    g_while_waiting = scan_finds_cosmonet;
+    g_settled = 1;
+    EXPECT(say("join " NAME " " PASS) > 0 && g_scans == scans + 2 && g_joins == joins + 10);
+    EXPECT(g_join_bss.bssid[5] == 0x0c && g_join_bss.channel == 6);
+    /* and a scan that fails is the answer. */
+    g_now += 200 * SECOND;
+    g_scan_rc = -ENOENT;
+    EXPECT(say("join " NAME " " PASS) == -ENOENT && g_joins == joins + 10);
+    g_scan_rc = 0;
+    g_while_waiting = NULL;
+    g_nonblock = true;
+
+    /* The station's line follows the adapter's networks, as it wrote it. */
+    g_link = "link wlan0 joined 00:1d:7e:aa:bb:0c 6 -50 error=0 rx=0 tx=0 dropped=0 436f736d6f4e6574\n";
+    const char *text = state();
+    size_t n = strlen(text), l = strlen(g_link);
+    EXPECT(n > l && strcmp(text + n - l, g_link) == 0 && strncmp(text, "wlan0 ", 6) == 0);
+    g_link = "";
+
+    /* Every frame the adapter receives is the station's to look at, whatever it is. */
+    unsigned frames = g_sta_frames;
+    home(0x0c, "CosmoNet", 6);
+    hear(6, -50);
+    g_frame[0] = 0x08;
+    hear(6, -50);
+    EXPECT(g_sta_frames == frames + 2);
+
+    EXPECT(say("leave") == 5 && say("leave wlan0\n") == 12 && g_leaves == leaves + 2);
+    /* An adapter that goes takes its station with it. */
+    end();
+    EXPECT(g_gone == gone + 1);
+#undef NAME
+#undef PASS
+}
+
 static const struct host_test tests[] = {
     { "wlan: no adapter", test_none },
     { "wlan: an adapter comes and goes", test_adapter },
     { "wlan: an adapter whose address comes later", test_late_address },
     { "wlan: a probe request's pieces", test_probe },
     { "wlan: commands", test_commands },
+    { "wlan: join and leave, up to the station", test_join },
     { "wlan: a scan", test_scan },
     { "wlan: each kind of security", test_security },
     { "wlan: a network's fields, a frame's header", test_fields },

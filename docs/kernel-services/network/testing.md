@@ -1324,7 +1324,7 @@ the options once for all of them instead of once per option was
 tried and was slower (1.27x and 1.48x): the table it fills costs more
 than the walks it saves, since the message type comes first.
 
-## Wi-Fi (`tests/host/test_wlan.c`, `tests/fuzz/fuzz_wlan.c`)
+## Wi-Fi (`tests/host/test_wlan.c`, `test_wlansta.c`, `test_wpa.c`; `tests/fuzz/fuzz_wlan.c`, `fuzz_wpa.c`)
 
 QEMU has no Wi-Fi adapter, so nothing of Wi-Fi is tested by a boot but
 that its node is there and says that there is no adapter
@@ -1373,11 +1373,52 @@ send, a probe response, an open network, three malformed elements, a
 data frame), each in a buffer of exactly its size, and asserts the
 bounds of invariant N37 on what is accepted.
 
+`test_wlan` has the station as a stand-in that records what it is asked
+("join and leave, up to the station": which access point of several is
+chosen, the key that PBKDF2 makes of a passphrase against Python's, what
+a program that waits is told). The station itself is `test_wlansta`,
+which links `wlan.cee`, `wlansta.cee`, `wpa.cee`, `mbuf.cee` and the
+kernel's SHA-1 and AES whole. The test is the access point and the
+clock, and its driver records the frames it is handed:
+
+- **an open network**: each request byte for byte, data both ways as
+  Ethernet frames, every kind of frame that is not the stack's, the
+  longest frame and one byte more, a driver and an allocator that fail;
+- **WPA2, frame by frame against the model**: `tests/host/wpa_vectors.py`
+  plays a station's life with Python's hashing and OpenSSL's AES (none
+  of this tree's code): the handshake, data up and down, the group's
+  frames, the group's key changing, the third message repeated. What the
+  station sends is the model's byte for byte, including its packet
+  numbers; what it takes is the model's, once each;
+- **no answer, and the answer no**: each request's three tries, each
+  refusal, the ten seconds to the next try;
+- **a passphrase that is not the network's**, in each of the three ways
+  an access point shows it;
+- **what a handshake does not take**: eleven messages that are none,
+  and a third message whose RSN element is not the beacon's;
+- **a network that goes and comes back**: ten seconds without a beacon,
+  a farewell, the new keys of the next joining;
+- **more frames than it holds**, and an adapter that goes with frames
+  waiting (every buffer is counted);
+- **a program that waits** for `join`;
+- **frames that are almost right**: every model frame cut at every
+  length and with every byte changed, while joined.
+
+`test_wpa` holds `wpa.cee` to the standard's vectors (the PRF's, CCMP's)
+and to the model's handshake and frames of each header shape. `fuzz_wpa`
+gives the handshake's and CCMP's decoders whatever a fuzzer makes of the
+model's frames, with the model's keys, so that it works behind the
+checks too.
+
 `tests/host/test_wifi.c` runs the `wifi` command whole against a state
 the test writes (docs/userland/testing.md).
 
 Gap: no frame here came from a real access point; the first ones will be
-those the Intel adapter hears on the owner's laptop.
+those the Intel adapter hears on the owner's laptop. The access point of
+`test_wlansta` is written from the same standard as the station, by the
+same hand: where both read the standard wrongly in the same way, only a
+real access point will say so (the model checks the arithmetic, not the
+order of the frames).
 
 ## Releases however a test returns (the net-leftover unit)
 

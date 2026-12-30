@@ -135,6 +135,13 @@ static void test_states(void)
     EXPECT(run(NULL, NULL) == 0 && strcmp(g_out, "wlan0\n  no network heard\n") == 0);
     g_state = "wlan0 - scanning scans=0 error=0\n";
     EXPECT(run(NULL, NULL) == 0 && strcmp(g_out, "wlan0  scanning\n  no network heard\n") == 0);
+    /* An adapter that has joined a network: the line that says so is no adapter. */
+    g_state = ADAPTER "bss 00:1d:7e:aa:bb:01 11 -80 open join 3 43616665\n"
+              "link wlan0 joined 00:1d:7e:aa:bb:01 11 -80 error=0 rx=120 tx=98 dropped=0 43616665\n";
+    EXPECT(run(NULL, NULL) == 0 && g_err[0] == '\0');
+    EXPECT(strcmp(g_out, "wlan0  3c:a9:f4:00:11:22\n"
+                         "NETWORK                           SIGNAL    CHANNEL  SECURITY\n"
+                         "Cafe                              -80 dBm        11  none\n") == 0);
     /* Two adapters, each with what it heard. */
     g_state = ADAPTER "bss 00:1d:7e:aa:bb:01 11 -80 open join 3 43616665\n"
               "wlan1 02:00:00:00:00:09 idle scans=0 error=0\n"

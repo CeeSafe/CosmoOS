@@ -307,6 +307,9 @@ unsafe fn show(state: Slice<u8>) -> usize {
                 }
                 null => {}
             }
+        } else if (kind == "link".bytes()) {
+            // An adapter's network, joined or wanted (wlansta.cee): `wifi join` and what it shows are the unit that
+            // follows; here the line is only not taken for an adapter.
         } else if (kind.length != 0) {
             // An adapter: the networks before it were the one's before.
             if (adapters != 0) {
