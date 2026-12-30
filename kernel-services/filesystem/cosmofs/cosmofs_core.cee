@@ -166,6 +166,7 @@ extern "C" {
         wb_enabled: bool;
         wb_interval_ms: u32;
         first_dirty_ns: u64;
+        data_dirty_ns: u64;
         wb_commits: u64;
         mount_done: bool;
         mount_dirty_notes: u64;
@@ -259,22 +260,15 @@ extern "C" {
     const CFS_VERSION: u32 = 16;
 }
 
-/// The next hashed regular file of bucket `b` with dirty pages behind `after` (null: the first), with a reference for
-/// the caller; null when there is none. An `after` that left the table meanwhile starts the bucket again. The hash lock
-/// is a spinlock; a hashed vnode always holds a reference (vnode_put unhashes before the last drop).
-/// Safety: `mnt` is a live mount; `b` below VNODE_HASH; the caller holds a reference to `after`.
-unsafe fn dirtyVnode(mnt: *mut mount, b: u32, after: *mut vnode) -> *mut vnode {
+/// The next hashed regular file of bucket `b` with dirty pages, with a reference for the caller; null when there is
+/// none. The hash lock is a spinlock; a hashed vnode always holds a reference (vnode_put unhashes before the last drop).
+/// Safety: `mnt` is a live mount; `b` below VNODE_HASH.
+unsafe fn dirtyVnode(mnt: *mut mount, b: u32) -> *mut vnode {
     let lock = borrow mut Ptr.toBorrowMut(mnt).lock as *mut spinlock_t;
     let s = spin_lock_irqsave(lock);
     let head = (borrow mut Ptr.toBorrowMut(mnt).vnodes as *mut [list_node; 64] as *mut list_node).add(b as usize);
     var found = 0 as *mut vnode;
     var node = List.first(head as *list_node);
-    if (!after.isNull()) {
-        while (!node.isNull() && containerOf(node, offsetOf<vnode>(hash_link)) as *mut vnode != after) {
-            node = List.next(head as *list_node, node);
-        }
-        node = if (node.isNull()) List.first(head as *list_node) else List.next(head as *list_node, node);
-    }
     while (!node.isNull()) {
         let it = containerOf(node, offsetOf<vnode>(hash_link)) as *mut vnode;
         let v = Ptr.toBorrow(it as *vnode);
@@ -394,6 +388,9 @@ const CFS_WB_DIRTY_BUFS: u32 = 64;
 const CFS_WB_PENDING: u32 = 512;
 const CFS_WB_DIRTY_PAGES: u64 = 256;
 const CFS_WB_INTERVAL_MS: u32 = 5000;
+/// The writeback thread rests this many times as long as its last commit took, so that commits take a fifth of a slow
+/// device's time at most, however fast something writes.
+const CFS_WB_REST: u64 = 4;
 /// The magic a superblock starts with: "COSMOFS1".
 const CFS_MAGIC: StringView = "COSMOFS1";
 /// Failed mounts remembered, by device.
@@ -511,22 +508,15 @@ unsafe fn noteDirty(fs: *mut cfs) {
 
 // ---- The page cache's write-back ----
 
-/// Write back every dirty page of every cached regular file. Called with no cfs lock held (writepage takes it). Each
-/// file once: what is written to it meanwhile is the next pass's, or a file that is written without end would keep this
-/// one, and the commit after it, from ending.
+/// Write back every dirty page of every cached regular file. Called with no cfs lock held (writepage takes it).
 /// Safety: `fs` is a mounted filesystem's state.
 @export("cfs_sync_vnodes")
 unsafe fn syncVnodes(fs: *mut cfs) -> i32 {
     let mnt = fsOf(fs).mnt;
     var rc: i32 = 0;
     for (b in 0u32..VNODE_HASH) {
-        var last = 0 as *mut vnode; // its reference is kept until the next is found, so that it has a place in the list
         while (true) {
-            let vn = dirtyVnode(mnt, b, last);
-            if (!last.isNull()) {
-                vnode_put(last);
-            }
-            last = vn;
+            let vn = dirtyVnode(mnt, b);
             if (vn.isNull()) {
                 break;
             }
@@ -534,9 +524,9 @@ unsafe fn syncVnodes(fs: *mut cfs) -> i32 {
             mutex_lock(lock);
             let r = pagecache_sync(vn);
             mutex_unlock(lock);
+            vnode_put(vn);
             if (r != 0) {
                 rc = r;
-                vnode_put(vn);
                 break;
             }
         }
@@ -642,9 +632,7 @@ unsafe fn loadBitmap(fs: *mut cfs) -> i32 {
         // A member that grew at this mount (cfs_members_load) has on disk only the chunks of its old size; its index
         // names no others (design.md, "Growing a member").
         let grew = f.grown_from != 0 && v + 1 == f.nmembers;
-        let onDisk = if (grew) truncate<u32>(
-            (f.grown_from + CFS_BITS_PER_BITMAP - 1) / CFS_BITS_PER_BITMAP,
-        ) else m.nchunks;
+        let onDisk = if (grew) truncate<u32>((f.grown_from + CFS_BITS_PER_BITMAP - 1) / CFS_BITS_PER_BITMAP) else m.nchunks;
         var c: u32 = 0;
         while (c < onDisk && rc == 0) {
             var bm = 0 as *mut cfs_buf;
@@ -700,9 +688,7 @@ unsafe fn loadBitmap(fs: *mut cfs) -> i32 {
     // below frees the blocks the commit released after its root was durable: compared after it, every mount following
     // an unmount warned by the last commit's frees (4-7 blocks, roadmap 1.1 P3). Blocks grown at this mount are not
     // in the superblock's count yet.
-    let grownFree = if (f.grown_from != 0) Ptr.toBorrow(
-        f.mem.add((f.nmembers - 1) as usize),
-    ).nblocks - f.grown_from else 0;
+    let grownFree = if (f.grown_from != 0) Ptr.toBorrow(f.mem.add((f.nmembers - 1) as usize)).nblocks - f.grown_from else 0;
     if (f.free_blocks - grownFree != f.sb.free_blocks) {
         var buffer = [0u8; 160];
         var line = TextWriter.create(mut buffer[..]);
@@ -958,33 +944,47 @@ unsafe fn dataPages(fs: *mut cfs) -> u64 =>
     Ptr.toBorrow(borrow mut Ptr.toBorrowMut(fsOf(fs).mnt).cache_dirty as *mut u64 as *AtomicU64)
         .loadWith(LoadOrdering.Relaxed);
 
-/// Data alone is a change too, though it leaves the transaction empty until it is written back: its age counts from
-/// here. A page that became dirty while a commit ran, which ended with the clock at 0, is found here as well.
-/// Safety: as dataPages, the filesystem's lock not held.
+/// When the oldest dirty data page of the mount may have become dirty, 0 for none: the data's own clock. The open
+/// transaction's does not do, since every commit sets it to 0, and an fsync's commits without the other files' data: a
+/// file synced often would keep another's from ever being due.
+/// Safety: `fs` is a filesystem's state.
+unsafe fn dataSince(fs: *mut cfs) -> u64 =>
+    Ptr.toBorrow(borrow mut fsOf(fs).data_dirty_ns as *mut u64 as *AtomicU64).loadWith(LoadOrdering.Relaxed);
+
+/// Set dataSince's answer.
+/// Safety: as dataSince.
+unsafe fn setDataSince(fs: *mut cfs, ns: u64) {
+    Ptr.toBorrow(borrow mut fsOf(fs).data_dirty_ns as *mut u64 as *AtomicU64).storeWith(ns, StoreOrdering.Relaxed);
+}
+
+/// The writeback thread's look at the data: its clock starts at the first poll that finds a page dirty, and ends when
+/// none is.
+/// Safety: as dataPages.
 unsafe fn noteData(fs: *mut cfs) {
-    if (fsOf(fs).first_dirty_ns == 0 && dataPages(fs) != 0) {
-        mutex_lock(lockOf(fs));
-        noteDirty(fs);
-        mutex_unlock(lockOf(fs));
+    if (dataPages(fs) == 0) {
+        setDataSince(fs, 0);
+    } else if (dataSince(fs) == 0) {
+        setDataSince(fs, clock_now_ns());
     }
 }
 
-/// The writeback thread (design.md): commits when the open transaction has grown past a threshold or aged past the
-/// interval. It takes the mount's sync lock with a trylock so it never waits on an unmount or a vfs_sync in progress,
-/// and never commits when the test hook has turned autonomous commits off.
+/// The writeback thread (design.md): commits when the open transaction or the dirty data has grown past a threshold or
+/// aged past the interval. It takes the mount's sync lock with a trylock so it never waits on an unmount or a vfs_sync
+/// in progress, and never commits when the test hook has turned autonomous commits off.
 /// Safety: `fs` is a mounted filesystem's state.
 unsafe fn wbDue(fs: *mut cfs) -> bool {
     let f = fsOf(fs);
-    if (f.failed != 0 || f.first_dirty_ns == 0) {
+    if (f.failed != 0) {
         return false;
     }
-    if (f.nr_dirty >= CFS_WB_DIRTY_BUFS || f.nr_pending >= CFS_WB_PENDING) {
+    let interval = f.wb_interval_ms as u64 * 1000000;
+    if (f.first_dirty_ns != 0 &&
+        (f.nr_dirty >= CFS_WB_DIRTY_BUFS || f.nr_pending >= CFS_WB_PENDING ||
+            clock_since_ns(f.first_dirty_ns) >= interval)) {
         return true;
     }
-    if (dataPages(fs) >= CFS_WB_DIRTY_PAGES) {
-        return true;
-    }
-    return clock_since_ns(f.first_dirty_ns) >= f.wb_interval_ms as u64 * 1000000;
+    let since = dataSince(fs);
+    return dataPages(fs) >= CFS_WB_DIRTY_PAGES || (since != 0 && clock_since_ns(since) >= interval);
 }
 
 /// Safety: `arg` is a mounted filesystem's state, which outlives the thread (cfs_destroy joins it).
@@ -993,20 +993,27 @@ unsafe fn wbThread(arg: *mut void) {
     let fs = arg as *mut cfs;
     let mnt = fsOf(fs).mnt;
     let syncLock = borrow mut Ptr.toBorrowMut(mnt).sync_lock as *mut mutex;
+    var rested: u64 = 0; // no commit of this thread's before then
     while (!stopOf(fs).loadWith(LoadOrdering.Acquire)) {
         thread_sleep_ns(CFS_WB_POLL_MS * 1000000);
         if (!fsOf(fs).wb_enabled) {
             continue;
         }
         noteData(fs);
-        if (!wbDue(fs)) {
+        if (clock_now_ns() < rested || !wbDue(fs)) {
             continue;
         }
         if (!mutex_trylock(syncLock)) {
             continue; // an unmount or vfs_sync is at it: they commit
         }
         if (!Ptr.toBorrow(mnt as *mount).unmounted && !stopOf(fs).loadWith(LoadOrdering.Acquire)) {
-            let rc = syncCounted(mnt, true);
+            var took: u64 = 0;
+            let rc = syncCounted(mnt, borrow mut took as *mut u64);
+            // A write that fails is tried again an interval later, not at every poll: each try may cost a block, and
+            // says so on the console.
+            let interval = fsOf(fs).wb_interval_ms as u64 * 1000000;
+            let rest = if (rc != 0 || took >= interval / CFS_WB_REST) interval else took * CFS_WB_REST;
+            rested = clock_now_ns() + rest;
             if (rc != 0) {
                 var buffer = [0u8; 64];
                 var line = TextWriter.create(mut buffer[..]);
@@ -1409,7 +1416,7 @@ unsafe fn mountFs(fst: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mo
 /// pair (docs/audit/2026-09-deferred-work-inventory.md). The increment was also an unlocked read-modify-write on a
 /// field read under the lock.
 /// Safety: `mnt` is a mount.
-unsafe fn syncCounted(mnt: *mut mount, writeback: bool) -> i32 {
+unsafe fn syncCounted(mnt: *mut mount, took: *mut u64) -> i32 {
     let fs = Ptr.toBorrow(mnt as *mount).fs_priv as *mut cfs;
     if (fs.isNull()) {
         return 0;
@@ -1417,11 +1424,15 @@ unsafe fn syncCounted(mnt: *mut mount, writeback: bool) -> i32 {
     if (fsOf(fs).discard_on_unmount) {
         return 0; // test hook: behave as if the root write never happened
     }
+    let from = clock_now_ns();
     var rc = syncVnodes(fs);
     if (rc != 0) {
         return rc;
     }
+    // Everything that was dirty at `from` is written: what is dirty now is younger.
+    setDataSince(fs, if (dataPages(fs) != 0) from else 0);
     mutex_lock(lockOf(fs));
+    let began = clock_now_ns();
     // Counted only when this call actually published a root, which cfs_commit_ex reports rather than leaving to be
     // inferred.
     //
@@ -1432,7 +1443,10 @@ unsafe fn syncCounted(mnt: *mut mount, writeback: bool) -> i32 {
     // republishes the same number and would go uncounted.
     var published = false;
     rc = cfs_commit_ex(fs, borrow mut published as *mut bool);
-    if (rc == 0 && writeback && published) {
+    if (!took.isNull()) {
+        took.write(clock_now_ns() - began);
+    }
+    if (rc == 0 && !took.isNull() && published) {
         // Published with the generation, not after it.
         assertHeld(fs);
         let f = fsOf(fs);
@@ -1467,7 +1481,7 @@ unsafe fn statfs(mnt: *mut mount, out: *mut vfs_statfs) -> i32 {
 
 /// Safety: `mnt` is a mount.
 @export("cfs_core_sync")
-unsafe fn sync(mnt: *mut mount) -> i32 => syncCounted(mnt, false);
+unsafe fn sync(mnt: *mut mount) -> i32 => syncCounted(mnt, 0 as *mut u64);
 
 /// A commit of this mount now, as the writeback thread makes one (under the mount's sync lock): what a pool command
 /// changed is on disk when the command returns (cosmofs_poolctl).
@@ -1476,7 +1490,7 @@ unsafe fn sync(mnt: *mut mount) -> i32 => syncCounted(mnt, false);
 unsafe fn commitMount(mnt: *mut mount) -> i32 {
     let syncLock = borrow mut Ptr.toBorrowMut(mnt).sync_lock as *mut mutex;
     mutex_lock(syncLock);
-    let rc = if (Ptr.toBorrow(mnt as *mount).unmounted) 0 else syncCounted(mnt, false);
+    let rc = if (Ptr.toBorrow(mnt as *mount).unmounted) 0 else syncCounted(mnt, 0 as *mut u64);
     mutex_unlock(syncLock);
     return rc;
 }

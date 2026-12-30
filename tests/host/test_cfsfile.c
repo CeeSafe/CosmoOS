@@ -377,6 +377,14 @@ int cfs_commit(struct cfs *fs)
     return chance(10) ? -EIO : 0;
 }
 
+static unsigned g_notes;
+
+void cfs_note_dirty(struct cfs *fs)
+{
+    EXPECT(fs == &g_fs && g_locked == 1);
+    g_notes++;
+}
+
 /* CF36's seams. As the digest's rounds leave them, a transaction is never full and a cut has one step, so cosmofs_file
  * makes the calls the C made and nothing here is in the digest. test_cut_steps and test_orphans_finish set a step of
  * g_step blocks and a transaction that is full whenever it is asked. */
@@ -805,6 +813,36 @@ static void test_orphans_finish(void)
     g_full = false;
 }
 
+/* CF38: a page about to be dirty starts the writeback thread of a live, writable mount that has none, and only that. */
+static void test_dirty_starts_thread(void)
+{
+    static char t;
+    g_rng = SEED + 78;
+    g_faults = false;
+    vnode();
+    struct cfs_vnode *v = g_vn.fs_priv;
+    g_mnt.fs_priv = &g_fs;
+    g_mnt.cache_dirty = 0;
+    g_fs.failed = 0;
+    g_fs.free_blocks = 1000;
+    g_fs.reserve = 0;
+    g_vn.type = VNODE_REG;
+    v->snap_tag = 0;
+    for (unsigned m = 0; m < 16; m++) {
+        g_fs.wb_thread = m & 1 ? (struct thread *)&t : NULL;
+        g_fs.wb_enabled = !(m & 2);
+        g_fs.mount_done = !(m & 4);
+        g_fs.rdonly = m & 8;
+        g_notes = 0;
+        EXPECT(cfs_dirty_check(&g_vn, 0, 0) == 0);
+        EXPECT(g_notes == (m == 0 ? 1u : 0u));
+    }
+    g_fs.wb_thread = NULL;
+    g_fs.wb_enabled = g_fs.mount_done = g_fs.rdonly = false;
+    cfs_evict(&g_vn);
+    EXPECT(g_live == 0 && g_locked == 0);
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
@@ -812,6 +850,7 @@ int main(void)
         { "truncate_fails", test_truncate_fails },
         { "cut_steps", test_cut_steps },
         { "orphans_finish", test_orphans_finish },
+        { "dirty_starts_thread", test_dirty_starts_thread },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

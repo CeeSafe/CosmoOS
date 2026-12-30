@@ -66,7 +66,7 @@ _Static_assert(sizeof(struct cfs_super) <= 21 * 8 && sizeof(struct cfs_mac) <= 5
  * only where a version is compared with the newest the kernel reads, and in the line cosmofs_init logs, which names
  * that version and carries the marker cosmofs-format-max=16: with the constant and the line put back to 15 and nothing
  * else changed, the digest was still the C's (0x2756f4329f66990b). */
-#define CORE_DIGEST 0x2ce2aeb6ca7d0839ull
+#define CORE_DIGEST 0x88397e1a372a2b24ull
 #define ROUNDS 6000u
 #define SEED 0xC05E0F5A2026C0DEull
 
@@ -208,6 +208,9 @@ static void (*g_entry)(void *);
 static void *g_arg;
 static unsigned g_sleeps;                 /* before the thread is told to stop */
 static bool g_thread_fail;
+static bool g_neighbour;
+static unsigned g_tries;                  /* commits asked for */
+static bool g_commit_fails;
 
 struct thread *thread_create(void (*entry)(void *arg), void *arg, const char *name, int priority)
 {
@@ -238,6 +241,8 @@ void thread_sleep_ns(uint64_t ns)
 {
     note(11, ns);
     g_now += ns;
+    if (g_neighbour)
+        g_fs->first_dirty_ns = 0;         /* another file's fsync committed meanwhile */
     if (g_sleeps == 0 || --g_sleeps == 0)
         __atomic_store_n(&g_fs->wb_stop, true, __ATOMIC_RELEASE);
 }
@@ -730,6 +735,9 @@ int cfs_commit_ex(struct cfs *fs, bool *published)
 {
     EXPECT(g_mutexes > 0);
     note(58, fs->gen);
+    g_tries++;
+    if (g_commit_fails)
+        return -EIO;
     if (chance(6)) {
         note(59, 0);
         return -EIO;
@@ -1010,7 +1018,8 @@ static void live_op(void)
         g_fs->first_dirty_ns = pick(2) ? 0 : g_now - pick(10) * 1000000000ull;
         g_fs->nr_dirty = pick(2) ? CFS_WB_DIRTY_BUFS : 0;
         g_fs->nr_pending = pick(2) ? CFS_WB_PENDING : 0;
-        g_mnt.cache_dirty = pick(2) ? CFS_WB_DIRTY_PAGES : 0;
+        g_mnt.cache_dirty = pick(2) ? CFS_WB_DIRTY_PAGES : pick(2);
+        g_fs->data_dirty_ns = pick(2) ? 0 : g_now - pick(10) * 1000000000ull;
         g_fs->failed = pick(6) == 0 ? -EIO : 0;
         g_fs->wb_enabled = pick(4) != 0;
         run_thread();
@@ -1024,6 +1033,7 @@ static void live_op(void)
     }
     note(91, (uint64_t)(int64_t)rc);
     note(92, g_fs->first_dirty_ns != 0);
+    note(98, g_fs->data_dirty_ns != 0);
     note(93, g_fs->free_blocks);
     note(94, g_fs->wb_commits);
     note(95, g_fs->mount_dirty_notes);
@@ -1162,11 +1172,58 @@ static void test_orphans_owed(void)
     EXPECT(g_finishes == g_owed - g_owed_kept);
 }
 
+/* The commits the writeback thread asks for in `polls` polls, with `pages` dirty data pages and an empty transaction. */
+static unsigned thread_tries(unsigned polls, uint64_t pages)
+{
+    g_faults = false;
+    g_thread_fail = false;
+    g_publish = true;
+    do {
+        unmount();
+        memset(&g_mnt, 0, sizeof(g_mnt));
+        vnodes();
+        devices();
+        mount_one();
+    } while (g_fs == NULL || g_fs->rdonly || !g_fs->wb_enabled);
+    cfs_note_dirty(g_fs);
+    EXPECT(g_thread != NULL);
+    g_fs->first_dirty_ns = 0;
+    g_fs->nr_dirty = 0;
+    g_fs->nr_pending = 0;
+    g_mnt.cache_dirty = pages;
+    g_tries = 0;
+    g_sleeps = polls;
+    g_entry(g_arg);
+    unsigned tries = g_tries;
+    g_neighbour = g_commit_fails = false;
+    g_mnt.cache_dirty = 0;
+    unmount();
+    return tries;
+}
+
+/* CF38: data alone is due by its age and by its amount, whoever else commits, and a failure is not tried at every
+ * poll. 50 ms a poll, 5 s an interval. */
+static void test_data_clock(void)
+{
+    g_rng = SEED + 5;
+    EXPECT(thread_tries(200, 0) == 0);
+    EXPECT(thread_tries(90, 1) == 0);
+    EXPECT(thread_tries(110, 1) == 1);
+    g_neighbour = true;
+    EXPECT(thread_tries(110, 1) == 1);
+    EXPECT(thread_tries(3, CFS_WB_DIRTY_PAGES) >= 1);
+    g_commit_fails = true;
+    harness_klog_min = KLOG_ERROR + 1;
+    EXPECT(thread_tries(110, CFS_WB_DIRTY_PAGES) == 2);
+    harness_klog_min = KLOG_WARN;
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "core_digest", test_digest },
         { "orphans_owed", test_orphans_owed },
+        { "data_clock", test_data_clock },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }
