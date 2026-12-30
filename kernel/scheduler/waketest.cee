@@ -386,7 +386,10 @@ unsafe fn wakeUnstarted(reason: *mut *CChar) -> bool {
     if (STARTED.loadWith(LoadOrdering.Acquire) != 1) {
         return failed(reason, "the thread did not run after it\0");
     }
-    KernelLog.write(LogLevel.Info, "selftest: sched-wake-unstarted: a wake before its start left the thread alone, and it ran");
+    KernelLog.write(
+        LogLevel.Info,
+        "selftest: sched-wake-unstarted: a wake before its start left the thread alone, and it ran",
+    );
     return true;
 }
 
@@ -463,4 +466,68 @@ unsafe fn chain(reason: *mut *CChar) -> bool {
     line.text(" links in one stretch");
     KernelLog.send(LogLevel.Info, line);
     return if (most <= STRETCH) true else failed(reason, "a chain of new threads kept a ready one waiting (S38)\0");
+}
+
+/// sched-wake-fair: so many wakes of a thread that sleeps between short turns, and how many of them must run it at once:
+/// not all, since another thread of the level may be there too.
+const WAKES: u32 = 50;
+const AT_ONCE: u32 = 40;
+/// The turn that the sleeper waits for, and the turns it has run.
+static TURN: AtomicU32 = AtomicU32.constant(0);
+static RAN: AtomicU32 = AtomicU32.constant(0);
+
+/// Safety: the thread is woken by selftest_sched_wake_fair alone, through the pointer that it holds.
+@callback
+unsafe fn sleeperMain(arg: *mut void) {
+    for (turn in 1..WAKES + 1) {
+        while (TURN.loadWith(LoadOrdering.Acquire) < turn) {
+            {
+                let off = IrqGuard.enter();
+                sched_prepare_block_current();
+            }
+            if (TURN.loadWith(LoadOrdering.Acquire) < turn) {
+                sched_block_current();
+            }
+            sched_set_running_current();
+        }
+        RAN.storeWith(turn, StoreOrdering.Release);
+    }
+}
+
+/// A thread that always wants to run wakes another of its level on its own CPU. The other slept, so it is behind, and it
+/// runs before the wake returns; without that it waits for a tick. Counted, and not timed, so that a busy host does not
+/// matter: a tick that falls between the wake and the look lets it run too, which is rare.
+/// Safety: the runner's `reason`.
+@export("selftest_sched_wake_fair")
+unsafe fn wakeFair(reason: *mut *CChar) -> bool {
+    let saved = thread_pin_self();
+    let here = 1u64 << arch_cpu_id();
+    TURN.storeWith(0, StoreOrdering.Relaxed);
+    RAN.storeWith(0, StoreOrdering.Relaxed);
+    let t = thread_create_on(sleeperMain, 0 as *mut void, "wake-fair\0".ptr as *CChar, SCHED_PRIO_DEFAULT, here);
+    if (t.isNull()) {
+        thread_set_affinity_self(saved);
+        return failed(reason, "could not make the thread\0");
+    }
+    var atOnce: u32 = 0;
+    for (turn in 1..WAKES + 1) {
+        thread_sleep_ns(NS_PER_MS); // it runs, and blocks
+        spin(2 * NS_PER_MS);
+        TURN.storeWith(turn, StoreOrdering.Release);
+        let _ = sched_wake(t);
+        if (RAN.loadWith(LoadOrdering.Acquire) == turn) {
+            atOnce += 1;
+        }
+    }
+    let _ = thread_join(t);
+    thread_set_affinity_self(saved);
+    var buffer: [u8; 96] = [0; 96];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("selftest: sched-wake-fair: ");
+    line.decimal(atOnce as u64);
+    line.text(" of ");
+    line.decimal(WAKES as u64);
+    line.text(" wakes ran the sleeper at once");
+    KernelLog.send(LogLevel.Info, line);
+    return if (atOnce >= AT_ONCE) true else failed(reason, "a woken thread waited for a tick beside an equal (S39)\0");
 }
