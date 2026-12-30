@@ -2532,7 +2532,11 @@ one, a state under a lock (`STA`) and no memory of its own, and one
 worker thread serves them all: frames that matter are queued for it
 (`wlan_sta_input`, from the driver's interrupt), and it does what time
 asks (a request sent again, a try given up, a network gone silent). The
-worker's whole body is `wlan_sta_work`, which the host tests call.
+worker's whole body is `wlan_sta_work`, which the host tests call. The
+worker has the default priority, as `netrx` has ("The worker's
+priority"), and while no network is joined or wanted time brings it
+nothing: it sleeps until a join or a frame wakes it, so a machine
+without Wi-Fi never sees it run.
 
 A try goes: the driver tunes to the network (`wlan_ops.join`, with what
 the chosen beacon said); the authentication request, open system, which

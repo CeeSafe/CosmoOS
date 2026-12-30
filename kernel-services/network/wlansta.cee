@@ -114,6 +114,8 @@ extern "C" {
         seen_ns: u64;
     }
 
+    @cvalue("SCHED_PRIO_DEFAULT")
+    const SCHED_PRIO_DEFAULT: i32 = 32;
     @cvalue("EINVAL")
     const EINVAL: i32 = 22;
     @cvalue("ENODEV")
@@ -232,6 +234,9 @@ const KEYS_NS: u64 = 5000 * MS;
 const BEACON_NS: u64 = 10000 * MS;
 /// A lost network is tried again after this long, and then as often.
 const RETRY_NS: u64 = 10000 * MS;
+/// With no network joined or wanted the worker has nothing that time brings: it sleeps until it is woken (a join,
+/// a frame), and this is only the longest it sleeps at a stretch.
+const IDLE_NS: u64 = 3600 * 1000 * MS;
 /// The first message again this often after the second was sent means the access point did not like the second:
 /// the passphrase is not the network's.
 const REPEATS: u8 = 3;
@@ -1410,6 +1415,8 @@ unsafe fn timers(index: usize, now: u64) -> u64 {
             if (!due && s.retry_ns - now < next) {
                 next = s.retry_ns - now;
             }
+        } else {
+            return IDLE_NS; // idle, and nothing wanted: time brings nothing
         }
     }
     if (state == S_AUTH || state == S_ASSOC) {
@@ -1450,7 +1457,7 @@ unsafe fn timers(index: usize, now: u64) -> u64 {
 @export("wlan_sta_work")
 unsafe fn work() -> u64 {
     PENDING.storeWith(false, StoreOrdering.Release);
-    var next: u64 = 1000 * MS;
+    var next: u64 = IDLE_NS;
     for (index in 0..DEVS) {
         while (true) {
             let m = pop(index);
@@ -1494,7 +1501,9 @@ unsafe fn init() -> i32 {
     }
     waitqueue_init(workQueue(), "wlansta\0".ptr as *CChar);
     STARTED.storeWith(true, StoreOrdering.Release);
-    let t = thread_create(worker, 0 as *mut void, "wlan\0".ptr as *CChar, 0);
+    // The default priority, as the network's other workers have (docs/kernel-services/network/design.md, "The
+    // worker's priority"): nothing here is worth a place before anyone else's thread.
+    let t = thread_create(worker, 0 as *mut void, "wlan\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
     return if (t == (0 as *mut thread)) -ENOMEM else 0;
 }
 

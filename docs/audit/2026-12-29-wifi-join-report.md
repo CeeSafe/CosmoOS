@@ -12,7 +12,8 @@ written against it, and because all of it can be tested without the chip.
 
 **A station** (`kernel-services/network/wlansta.cee`). One for each adapter: it authenticates, associates, agrees keys,
 and then is the interface's link. A worker thread serves them: the frames that matter are queued for it from the
-driver's interrupt, at most 32, and it does what time asks. A request without an answer is sent again after half a
+driver's interrupt, at most 32, and it does what time asks. It has the default priority and sleeps until it is woken while
+no network is joined or wanted. A request without an answer is sent again after half a
 second, three times. A network stays wanted after a try that failed for a reason that may pass, and is tried again
 every ten seconds; a passphrase the access point does not take, or a handshake that does not confirm the beacon, ends
 the wanting. An access point not heard for ten seconds is gone, and the interface loses its link.
@@ -116,6 +117,16 @@ its source (boots are emulated, and other builds ran beside some of them, so the
 
 Left to branch CI: the analysis gate with its own compiler, the reproducible build, and the acceptance tests that a
 pull request runs.
+
+**After the first run on GitHub.** Two of CI's boots, one on each architecture, failed the kernel's `lockup-soft`
+self-test: a second report of a stall where it expects one. The cause was this unit's. The station's worker had been
+made with priority 0, which is the highest, where the default was meant, and it woke once a second with nothing to
+do; where that fell on the test's CPU it ran before the test's spinning thread, which ended the stall the detector
+was timing and began another. No boot here had met it. The worker now has the default priority, as the network's
+other workers have, and sleeps until it is woken while no network is joined or wanted. The host test's stand-in for
+`thread_create` had ignored the priority; it now holds it against the default, and "an open network" holds the
+worker's sleep. Run again after the change: `make host-test`, `make cee-check`, the gate and `make check-docs`, and
+`make test` on x86-64 (370 s) and on AArch64 (444 s), both debug; the other steps above ran before it.
 
 ## What could not be tested
 

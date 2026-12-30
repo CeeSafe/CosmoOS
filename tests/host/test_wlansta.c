@@ -78,6 +78,7 @@ static uint64_t g_now = 1000000000ull;
 uint64_t clock_now_ns(void) { return g_now; }
 #define MS 1000000ull
 #define SECOND 1000000000ull
+#define IDLE (3600 * SECOND)   /* the worker's sleep when no network is joined or wanted: until it is woken */
 
 /* The interface: its references are counted, since the station holds one while it hands a frame up. */
 static struct netif *g_nif;
@@ -132,8 +133,10 @@ void random_get_bytes(void *buf, size_t n)
 static unsigned g_threads;
 struct thread *thread_create(void (*entry)(void *), void *arg, const char *name, int priority)
 {
-    (void)arg, (void)priority;
-    EXPECT(entry != NULL && strcmp(name, "wlan") == 0);
+    (void)arg;
+    /* The default priority (thread.h's SCHED_PRIO_DEFAULT), and no place before anyone else's thread: at the
+     * highest, 0, the worker's wake-ups preempted whatever ran, the stall detector's test among them. */
+    EXPECT(entry != NULL && strcmp(name, "wlan") == 0 && priority == 32);
     g_threads++;
     return (struct thread *)&g_threads;   /* never run: the tests call the worker's body */
 }
@@ -286,7 +289,8 @@ static void deliver_hex(const char *hex)
 static uint64_t work(void)
 {
     uint64_t next = wlan_sta_work();
-    EXPECT(harness_locks_held() == 0 && next >= 10 * MS && next <= SECOND);
+    /* Within a second while a network is joined or wanted; with none, only when it is woken (IDLE). */
+    EXPECT(harness_locks_held() == 0 && next >= 10 * MS && (next <= SECOND || next == IDLE));
     return next;
 }
 
@@ -597,11 +601,12 @@ static void test_open(void)
     EXPECT(transmit(g_far, 0x0800, payload, n) == -ENETUNREACH && g_bufs == 0);
     EXPECT(wlan_sta_settled(0) == -ENOTCONN && wlan_sta_settled(2) == -ENODEV);
     g_now += 100 * SECOND;
-    work();
+    EXPECT(work() == IDLE);   /* and the worker asks to be run only when something wakes it */
     EXPECT(g_nsent == 0 && g_tunes == 0);
 
     unsigned leaves = g_drv_leaves;
     ask(false);
+    EXPECT(work() <= SECOND);   /* a network is wanted: time matters again */
     /* The driver is told where to listen, as the beacon said. */
     EXPECT(memcmp(g_tuned.bssid, g_aa, 6) == 0 && g_tuned.channel == 6 && g_tuned.band == 0 && g_tuned.interval == 100);
     EXPECT(g_tuned.capability == (CAP_ESS | CAP_SHORT_SLOT) && g_tuned.nrates == 12 && g_tuned.rates[0] == 0x82);
@@ -734,7 +739,7 @@ static void test_open(void)
     EXPECT(g_drv_leaves == leaves + 1 && !g_carrier && strcmp(link_line(), "") == 0);
     EXPECT(transmit(g_far, 0x0800, payload, n) == -ENETUNREACH);
     g_now += 100 * SECOND;
-    work();
+    EXPECT(work() == IDLE);
     EXPECT(g_nsent == 1 && wlan_sta_settled(0) == -ENOTCONN);
     EXPECT(say("leave") == 5 && g_nsent == 1 && g_drv_leaves == leaves + 1);   /* twice is once */
     end();
