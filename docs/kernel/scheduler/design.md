@@ -204,8 +204,12 @@ better level always runs first.
   level for one that is more than 1 ms of virtual time behind it, the
   run since the last charge included. A thread that sleeps between short
   turns is placed up to 5 ms behind (below), so it runs at once and not
-  at the next tick; two threads that wake each other after turns of less
-  than 1 ms do not switch at every wake. The shares stay those of the
+  at the next tick; threads that share the CPU evenly do not switch at
+  every wake, and one that runs much less than its waker does. With an
+  idle CPU that the woken thread may run on, the wake does not interrupt:
+  the idle one takes it at its next tick, where a thread that was
+  interrupted could not be moved (S26). A control group's weight is not
+  in what the wake reckons, only in the charge that follows. The shares stay those of the
   weights: only the order changes. Until 2026-12-30 an equal's wake never
   interrupted, and each cost up to a tick beside a thread that always
   wants to run.

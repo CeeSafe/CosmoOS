@@ -396,7 +396,8 @@ warning forbidden).
   moved.** Two compute-bound threads sharing a CPU alternate by
   preemption, so whichever of them is in the queue always carries
   `THREAD_FLAG_PREEMPTED` and S26 forbids moving it. The balancer
-  therefore corrects an imbalance *as work becomes runnable* -- a wake,
+  therefore corrects an imbalance *as work becomes runnable* -- a wake
+  (which for that reason interrupts nobody while a CPU is idle, S39),
   a yield, a new thread -- and cannot correct one that has already
   settled into two threads alternating on one CPU while another is idle.
   Found by `sched-balance-hysteresis`, which passed under a deliberately
@@ -498,8 +499,9 @@ test-smp1`; `tools/fork-chain-probe.py`.
 
 **S39. At the fair level a wake runs the woken thread at once when it is
 behind.** `sched_wake` asks for a reschedule when the running thread is
-more than 1 ms of virtual time ahead of the woken one. S35 holds as it
+more than 1 ms of virtual time ahead of the woken one and no idle CPU
+could take that one. S35 holds as it
 did: virtual time alone decides, and a sleeper's lead is still at most
-`FAIR_WAKE_BONUS_NS`. Check: `sched-wake-fair`
+`FAIR_WAKE_BONUS_NS`. Check: `sched-wake-fair`, `sched-wake-spread`
 (`kernel/scheduler/waketest.cee`); `tools/wake-fair-probe.py`.
 

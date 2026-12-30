@@ -29,12 +29,18 @@ The guest stood still for 255 ms in the second, no SSH session lost anything, an
 take as long now says that something else sets the pace: they pause for half a minute at the same places in the data,
 probably for the receiving host's disk. Not looked into.
 
+## What an independent review found, and is changed here
+
+- With an idle processor, the first version kept two threads that compute on one: the woken one ran, and the other, which
+  had been interrupted, could not be moved (S26). Before, the idle processor took the woken thread from the queue. A wake
+  now interrupts only when no idle processor could take the woken thread: `sched-wake-spread`.
+- A thread woken before it had stopped was compared with itself.
+
 ## Tests
 
 - `sched-wake-fair`: a thread that always wants to run wakes one that slept, on its own processor, 50 times. 50 of 50
   ran before the wake returned; with the old rule none did.
-- `tools/wake-fair-probe.py`, x86-64, two processors: the debug boot passes (565 self-tests, `sched-fair` and `sched-chain`
-  among them); `--old`, `sched-wake-fair` alone fails.
+@@TESTS@@
 
 **The C gate.** `policy_rr.c`'s accessor of one field is gone, for the declarations and the test's entry.
 
@@ -42,4 +48,5 @@ probably for the receiving host's disk. Not looked into.
 
 - A thread in a control group of its own weight: the run since its last charge, at most a tick, is weighed by its nice
   value alone when a wake looks. The charge itself is as it was.
-- Two threads that wake each other after turns of more than 1 ms now switch at the wake, not at the tick.
+- A thread that runs much less than its waker (the reader of small writes to a pipe) now runs at each wake, where it
+  took a batch at the tick. What that costs such a pipe on one processor was not measured.

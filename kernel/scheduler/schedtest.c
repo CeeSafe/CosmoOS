@@ -1194,8 +1194,8 @@ static bool wake_bench_one(const char **reason, unsigned nwaiters, uint64_t *unl
 /* --- mutex-handoff: a waiter overtaken once gets the mutex next (S33) -------
  *
  * The releaser re-takes the mutex before the waiter it woke can run, every
- * time, deterministically: both threads on one CPU at one priority, so the
- * unlock's wake never preempts the owner, and the owner yields while it
+ * time, deterministically: both threads on one CPU at one priority, and both just
+ * ran, so the unlock's wake does not preempt the owner (S39), and the owner yields while it
  * holds the mutex, so the waiter runs only when the mutex is taken. Without
  * a handoff the waiter fails every retry and gets the mutex only after the
  * owner's last round; with it, the unlock after the waiter's first failed
