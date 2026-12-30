@@ -683,6 +683,24 @@ def stage_inspect(b, results):
                    "and ESRCH), route -n and ip r list them; a host route through a host that is not there stops the "
                    "gateway's ping, route del brings it back; default taken away and added again")
 
+    # Wi-Fi (DRV-48). QEMU has no Wi-Fi adapter to offer, so this is the machine without one: the node is there, the
+    # state is empty, a scan has nothing to scan with, and wifi says so.
+    out = b.status("wifi", "wifi")
+    need(out, r"^wifi: no Wi-Fi adapter$", "wifi without an adapter")
+    need(out, r"^wifi=1$", "wifi's status without an adapter")
+    out = b.status("wifi scan", "wifi-scan")
+    need(out, r"^wifi: no Wi-Fi adapter$", "wifi scan without an adapter")
+    need(out, r"^wifi-scan=1$", "wifi scan's status without an adapter")
+    out = b.run("ls -l /dev/net/wlan; cat /dev/net/wlan | wc -c; echo scan > /dev/net/wlan; echo w=$?")
+    need(out, r"^crw------- .* /dev/net/wlan$", "/dev/net/wlan, for root alone")
+    need(out, r"^0$", "an empty state")
+    need(out, r"No such device", "a scan refused: no adapter")
+    need(out, r"^w=1$", "the refused scan's status")
+    out = b.status("priv -d net -- wifi", "wifi-unprivileged")
+    need(out, r"^wifi: only root, with the network privilege, may use Wi-Fi$", "wifi without the network privilege")
+    results.append("g. wifi: /dev/net/wlan is root's, its state empty; no adapter: wifi says so (status 1), a scan is "
+                   "ENODEV; refused without PRIV_NET")
+
 
 def stage_ipv6(b, results, www, port):
     """n: IPv6 from slirp's router (NET-10): an address in its network, the

@@ -27,6 +27,8 @@ IPv4, IPv6, UDP, TCP, sockets.
         netif.c       interfaces, the receive queue, deferred work and the network worker thread
         netns.cee     networks of their own (netns.md)
         netdev.cee    pairs of interfaces and bridges, which are only software
+        wlan.cee      Wi-Fi: the adapters' interfaces, scans, the networks heard, /dev/net/wlan
+        wlanparse.cee what Wi-Fi's frames say: a beacon as the network it announces
         mbuf.c        packet buffers: reference counted, chained, external clusters
         cksum.c       the Internet checksum
         inet.c        address helpers and the UAPI address conversion
@@ -114,6 +116,11 @@ through handles.
   every driver interface with no fw_cfg address, renewal at T1, rebind
   at T2, the address removed when the lease ends; the lease (with its DNS
   servers) in the netctl snapshot for `netcfg`.
+- **Wi-Fi** (`wlan.cee`, `wlanparse.cee`; DRV-48): the half of Wi-Fi
+  that is the same for every chip. An adapter's driver registers it and
+  gets `wlanN`, with no link; a scan is asked for through
+  `/dev/net/wlan`, the driver hands in the beacons, and the networks
+  they announce are kept and told there. Joining one is not built yet.
 
 ## Non-responsibilities
 

@@ -326,7 +326,6 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/filesystem/cosmofs/cosmofscrash.c \
 	kernel-services/network/mbuf.c \
 	kernel-services/network/cksum.c \
-	kernel-services/network/cksum_floor.c \
 	kernel-services/network/mbuf_floor.c \
 	kernel-services/network/inet.c \
 	kernel-services/network/netif.c \
@@ -335,6 +334,9 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/network/netns.c \
 	kernel-services/network/netdev.c \
 	kernel-services/network/netport.c \
+	kernel-services/network/wlan.c \
+	kernel-services/network/wlan_floor.c \
+	kernel-services/network/wlanparse.c \
 	kernel-services/network/tap.c \
 	kernel-services/network/tapsvc.c \
 	kernel-services/network/dhcp.c \

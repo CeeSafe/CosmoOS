@@ -603,6 +603,40 @@ restart; a line in `/etc/rc` or a service does that.
 does, so an unprivileged `ip` is refused where Linux's would answer
 (inventory).
 
+## wifi (`userland/system/wifi.cee`; DRV-48)
+
+`/sbin/wifi` shows the Wi-Fi adapters and the networks they hear; `wifi
+scan` has the adapter listen on every channel first, which takes a few
+seconds.
+
+    # wifi scan
+    wlan0  3c:a9:f4:00:11:22
+    NETWORK                           SIGNAL    CHANNEL  SECURITY
+    Home                              -48 dBm        36  WPA2
+    Cafe                              -80 dBm        11  none
+    Office                            -85 dBm         1  802.1X (cannot be joined yet)
+
+The kernel's Wi-Fi layer keeps both and tells them through
+`/dev/net/wlan` as text (docs/kernel-services/network/design.md,
+"Wi-Fi"); this program writes `scan` there, reads the state and prints
+it, the strongest network first. Signal is in dBm: -50 is next to the
+access point, -80 is two walls away. A name is printed as its bytes are,
+since most are UTF-8, but a byte below 32 or 127 is printed as `?`: a
+network's name is chosen by a stranger and must not move the terminal's
+cursor. A network that keeps its name to itself is `(hidden)`. What the
+kernel says cannot be joined by this version is marked. An adapter whose
+chip has not been started yet has no address to show (its line is
+`wlan0` alone): the first `wifi scan` starts it.
+
+It needs root and the network privilege, as changing an interface does.
+Exit status 0; 1 when there is no adapter or the scan failed (what was
+heard before is still printed); 2 for a usage error. When the adapter's
+firmware file is missing from `/lib/firmware`, `wifi scan` says so and
+the kernel's log names the file.
+
+Joining a network (`wifi join`, a passphrase, a configuration kept over
+restarts) comes with the kernel's part of it.
+
 ## nft (`userland/system/nft.cee`; containers)
 
 Podman's network tool, Netavark, hands the rules of a container's network to

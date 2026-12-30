@@ -8,7 +8,7 @@ USER_LD := $(ROOT)/userland/user.ld
 
 # name := directory
 USER_BIN_PROGRAMS  := sh echo cat ls cp mv rm mkdir mkfifo rmdir pwd true false sleep sync
-USER_SBIN_PROGRAMS := mount umount ps kill dmesg sysctl vmctl vmmtest polltest screentest trunctest locktest hostname svc fsctl cosmo-install cosmo-upgrade cosmo-verify netcfg nft priv ip syslogd \
+USER_SBIN_PROGRAMS := mount umount ps kill dmesg sysctl vmctl vmmtest polltest screentest trunctest locktest hostname svc fsctl cosmo-install cosmo-upgrade cosmo-verify netcfg nft priv ip wifi syslogd \
 	lsblk blkid mkfs.cosmofs cosmo-snap fsck.cosmofs cosmo-pool cosmo-key cosmo-tpm cosmo-done cosmo-programs cosmo-grow cosmo-seed cosmo-shrink
 
 PROG_DIR_sh     := shell
@@ -35,6 +35,7 @@ PROG_DIR_sysctl := system
 PROG_DIR_vmctl  := system
 PROG_EXTRA_SRCS_vmctl := tools/fdt/fdt.c tools/fdt/fdt_read.c userland/system/vq.c userland/system/vblk.c userland/system/vnet.c userland/system/vmnet.c
 PROG_DIR_hostname := system
+PROG_DIR_wifi := system
 PROG_DIR_vmmtest := system
 PROG_DIR_polltest := system
 PROG_DIR_screentest := system
@@ -121,7 +122,7 @@ PROG_EXTRA_SRCS_svc := userland/lib/signedfile.c
 # userland/<dir>/<name>.cee in scripts/cee-gen.py's PORTS; roadmap 1.3 R2) is the C generated from it; freestanding
 # CeeSafe has no main, so it exports cosmo_program_main and the link names that main. CeeSafe's runtime and the
 # programs' panic hook are in libc.a (libc/libc.mk), for these and for a C program with a CeeSafe part.
-USER_CEE_PROGRAMS := hostname cosmo-tpm cosmo-done cosmo-programs cosmo-grow cosmo-seed cosmo-shrink netcfg nft ip pkgpack sync syslogd vmmtest polltest screentest trunctest \
+USER_CEE_PROGRAMS := hostname cosmo-tpm cosmo-done cosmo-programs cosmo-grow cosmo-seed cosmo-shrink netcfg nft ip wifi pkgpack sync syslogd vmmtest polltest screentest trunctest \
 	locktest mathtest tptest porttest
 prog_srcs = userland/$(PROG_DIR_$(1))/$(1).c $(PROG_EXTRA_SRCS_$(1))
 prog_ldflags = $(if $(filter $(1),$(USER_CEE_PROGRAMS)),--defsym=main=cosmo_program_main)
