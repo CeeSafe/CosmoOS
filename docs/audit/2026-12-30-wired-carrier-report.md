@@ -58,4 +58,4 @@ monitor's `set_link`.
 - An address set with `IPV4_SET` at the very moment a link returns can be cleared by the client that starts over, or
   replaced by its lease. The window is the length of that restart.
 - A link that comes after probe's wait (one to five seconds) no longer holds the boot for its address.
-- Not yet run on the laptop.
+- Not yet run on the laptop. ARM64 was built (debug), not booted.
