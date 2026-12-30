@@ -5870,3 +5870,12 @@ See the [history index](README.md).
     switches that service on. Nothing happens, and nothing is said, on a machine without an adapter.
   - `test_wifi` has three tests more (seven); `test-net-login` checks the commands on a machine without an adapter.
   - Report: `docs/audit/2026-12-29-wifi-command-report.md`.
+- **Wi-Fi: the interface is set up when it is made** (2026-12-30, `wifi-up`):
+  - DRV-48, after the laptop's first joins: `wlan0` was registered and left down, and nothing set it up. A network
+    joined had a link and no address; an `ifconfig wlan0 up` after the join kicked a DHCP client that was not there,
+    and only another join asked for an address. A join at a start (`wifi up`) left the machine without one.
+  - `wlan.cee` sets the interface up when it makes it, as every Ethernet driver does after `netif_register`: dormant
+    without a link, up with the first join's, and its address asked for then.
+  - `test_wlan` checks it for an adapter that comes with its address and for one that learns it late;
+    `tools/wlan-up-probe.py` shows the check failing without the call.
+  - Report: `docs/audit/2026-12-30-wifi-up-report.md`.

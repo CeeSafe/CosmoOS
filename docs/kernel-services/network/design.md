@@ -2450,7 +2450,13 @@ networks they hear, the device), `wlanparse.cee` (frames from the air),
 sees as it sees an Ethernet card's: frames of Ethernet both ways. It is
 registered with no link (`NETIF_NOCARRIER`, "A link that comes and
 goes"), so nothing asks for an address on it, nothing routes through it,
-and boot does not wait for it. The interface belongs to `wlan.cee`, not
+and boot does not wait for it. It is set up when it is made
+(`netif_set_up`), as an Ethernet driver sets its own up, which without a
+link is dormant: the link that a join brings makes it up, and its address
+is asked for then. (It was left down at first, and the laptop's first
+joins on 2026-12-30 showed what that meant: a network joined, and no
+address until an `ifconfig wlan0 up` and another join.) The interface
+belongs to `wlan.cee`, not
 to the driver: its transmit and its memory are here, and it is gone when
 `wlan_unregister` returns.
 

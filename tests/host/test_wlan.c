@@ -62,6 +62,13 @@ int netif_register(struct netif *nif)
     g_nifs[g_registered++] = nif;
     return 0;
 }
+/* The interface is set up once, when it is made, and by nothing else here. */
+static unsigned g_set_up;
+void netif_set_up(struct netif *nif, bool up)
+{
+    EXPECT(g_registered > 0 && nif == g_nifs[g_registered - 1] && up);
+    g_set_up++;
+}
 void netif_unregister(struct netif *nif)
 {
     bool known = false;
@@ -335,7 +342,7 @@ static void begin(void)
     g_while_waiting = NULL;
     g_wait_rc = 0;
     g_register_rc = 0;
-    g_registered = g_unregistered = 0;
+    g_registered = g_unregistered = g_set_up = 0;
     g_dev = wlan_register(&g_cookie, &g_drv, g_mac);
     EXPECT(g_dev == 0);
 }
@@ -380,6 +387,9 @@ static void test_adapter(void)
     begin();
     struct netif *nif = g_nifs[0];
     EXPECT(g_registered == 1 && strcmp(nif->name, "wlan0") == 0 && memcmp(nif->mac, g_mac, 6) == 0);
+    /* Set up when it is made, as a cable's driver sets its own: the link a join brings then finds it dormant, and
+     * its address is asked for. Left down, a joined network had no address until an ifconfig and another join. */
+    EXPECT(g_set_up == 1);
     EXPECT(nif->mtu == 1500 && nif->flags == (NETIF_AUTOCONF | NETIF_NOCARRIER));
     EXPECT(strcmp(state(), "wlan0 3c:a9:f4:00:11:22 idle scans=0 error=0\n") == 0);
     /* Nothing is joined: there is nowhere to send, and the packet is not kept. */
@@ -435,7 +445,7 @@ static void test_late_address(void)
     g_done_inside = false;
     g_while_waiting = NULL;
     g_register_rc = 0;
-    g_registered = g_unregistered = 0;
+    g_registered = g_unregistered = g_set_up = 0;
     EXPECT(wlan_address(0, g_mac) == -ENODEV);
     EXPECT(wlan_register(&g_cookie, &g_drv, none) == 0 && g_registered == 0 && g_live == live);
     EXPECT(strcmp(state(), "wlan0 - idle scans=0 error=0\n") == 0);
@@ -454,7 +464,9 @@ static void test_late_address(void)
     g_no_memory = true;
     EXPECT(wlan_address(0, g_mac) == -ENOMEM && g_live == live && g_registered == 0);
     g_no_memory = false;
+    EXPECT(g_set_up == 0);
     EXPECT(wlan_address(0, g_mac) == 0 && g_registered == 1 && g_live == live + 1);
+    EXPECT(g_set_up == 1); /* made late, and set up then */
     struct netif *nif = g_nifs[0];
     EXPECT(strcmp(nif->name, "wlan0") == 0 && memcmp(nif->mac, g_mac, 6) == 0);
     EXPECT(nif->mtu == 1500 && nif->flags == (NETIF_AUTOCONF | NETIF_NOCARRIER));
