@@ -502,8 +502,10 @@ static uint8_t g_last[2048];
 static uint32_t g_last_len;
 static uint32_t g_rx_sum;
 
+static bool g_carrier;   /* the stack's idea of the link: what registration said, then netif_set_carrier */
 int netif_register(struct netif *nif)
 {
+    g_carrier = (nif->flags & NETIF_NOCARRIER) == 0;
     if (g_register_rc != 0)
         return g_register_rc;
     nif->obj.refcount = 1;
@@ -512,6 +514,7 @@ int netif_register(struct netif *nif)
 }
 void netif_unregister(struct netif *nif) { EXPECT(nif == g_nif); g_nif = NULL; }
 void netif_set_up(struct netif *nif, bool up) { EXPECT(nif == g_nif && up); }
+void netif_set_carrier(struct netif *nif, bool on) { EXPECT(nif == g_nif); g_carrier = on; }
 struct netif *netif_find(const char *name)
 {
     if (strcmp(name, "eth0") != 0)
@@ -962,10 +965,12 @@ static void test_link(void)
 {
     setup(REV_8168H);
     EXPECT(probe() == 0);
+    EXPECT(g_carrier);   /* registered with the link it has, so DHCP starts at once */
     S.link = S.negotiated = false;
     phystat();
     EXPECT(!run_worker(1));
     EXPECT(logged("eth1: link down"));
+    EXPECT(!g_carrier);
     EXPECT(transmit(1, 100, 1) == -ENETUNREACH);
     EXPECT(g_mbufs == 0);
     unsigned negotiations = S.negotiations;
@@ -976,11 +981,13 @@ static void test_link(void)
     g_log[0] = '\0';
     EXPECT(!run_worker(3));
     EXPECT(logged("eth1: link up, 1000 Mb/s, full duplex"));
+    EXPECT(g_carrier);
     EXPECT(transmit(1, 100, 1) == 0);
     EXPECT(S.nsent == 1);
     S.reg[0x6C] = 0x0A;   /* 100 Mb/s, half duplex */
     EXPECT(!run_worker(1));
     EXPECT(logged("eth1: link up, 100 Mb/s, half duplex"));
+    EXPECT(g_carrier);
     teardown();
 }
 
@@ -1085,6 +1092,12 @@ static void test_no_worker(void)
     EXPECT(transmit(1, 100, 1) == 0);
     EXPECT(S.nsent == 1);
     deliver_irqs();
+    teardown();
+    /* No link either: it says that it has one, since nobody would say when one comes. */
+    setup(REV_8168H);
+    S.link = S.negotiated = false;
+    g_no_threads = true;
+    EXPECT(probe() == 0 && g_carrier);
     teardown();
 }
 

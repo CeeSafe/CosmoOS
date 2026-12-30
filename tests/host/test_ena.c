@@ -659,8 +659,10 @@ static uint8_t g_last[2048];
 static uint32_t g_last_len;
 static uint32_t g_rx_sum;
 
+static bool g_carrier;   /* the stack's idea of the link: what registration said, then netif_set_carrier */
 int netif_register(struct netif *nif)
 {
+    g_carrier = (nif->flags & NETIF_NOCARRIER) == 0;
     if (g_register_rc != 0)
         return g_register_rc;
     nif->obj.refcount = 1;
@@ -669,6 +671,7 @@ int netif_register(struct netif *nif)
 }
 void netif_unregister(struct netif *nif) { EXPECT(nif == g_nif); g_nif = NULL; }
 void netif_set_up(struct netif *nif, bool up) { EXPECT(nif == g_nif && up); }
+void netif_set_carrier(struct netif *nif, bool on) { EXPECT(nif == g_nif); g_carrier = on; }
 struct netif *netif_find(const char *name)
 {
     if (strcmp(name, "eth0") != 0)
@@ -1147,10 +1150,12 @@ static void test_link(void)
 {
     setup();
     EXPECT(probe() == 0);
+    EXPECT(g_carrier);   /* registered with the link it has, so DHCP starts at once */
     S.link = false;
     event(0, 0);
     EXPECT(!run_worker(1));
     EXPECT(logged("eth1: link down"));
+    EXPECT(!g_carrier);
     EXPECT(transmit(1, 100, 1) == -ENETUNREACH);
     EXPECT(g_mbufs == 0);
     EXPECT(!run_worker(400));
@@ -1160,6 +1165,7 @@ static void test_link(void)
     g_log[0] = '\0';
     EXPECT(!run_worker(1));
     EXPECT(logged("eth1: link up"));
+    EXPECT(g_carrier);
     EXPECT(transmit(1, 100, 1) == 0);
     EXPECT(S.nsent == 1);
     for (unsigned i = 0; i < 100; i++) {   /* the event queue around, several at a time */
@@ -1181,6 +1187,7 @@ static void test_no_link(void)
     EXPECT(probe() == 0);
     EXPECT(g_slept_ns >= 5000000000ull && g_slept_ns < 5500000000ull);
     EXPECT(logged("eth1: link down"));
+    EXPECT(!g_carrier);
     event(0, 1);
     EXPECT(!run_worker(1));
     EXPECT(transmit(1, 100, 1) == 0);
@@ -1326,6 +1333,12 @@ static void test_no_worker(void)
     EXPECT(transmit(1, 100, 1) == 0);
     EXPECT(S.nsent == 1);
     deliver_irqs();
+    teardown();
+    /* No link either: it says that it has one, since nobody would say when one comes. */
+    setup();
+    S.link = false;
+    g_no_threads = true;
+    EXPECT(probe() == 0 && g_carrier);
     teardown();
 }
 

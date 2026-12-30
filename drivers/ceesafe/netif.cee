@@ -51,6 +51,9 @@ extern "C" {
     fn netif_unregister(nif: *mut netif);
     @effects(sleep)
     fn netif_set_up(nif: *mut netif, up: bool);
+    // The driver's word on its link (netif.h); told what it knows it does nothing.
+    @effects(sleep)
+    fn netif_set_carrier(nif: *mut netif, on: bool);
     // A referenced interface by name, or null; the reference is dropped with kobject_put (netif.h's netif_put).
     @effects(sleep)
     fn netif_find(name: *CChar) -> *mut netif;
@@ -67,6 +70,8 @@ extern "C" {
 
 /// netif.h's NETIF_AUTOCONF: a NIC driver's interface, IPv4 from fw_cfg or DHCP at registration.
 public const NETIF_AUTOCONF: u32 = 128;
+/// netif.h's NETIF_NOCARRIER: no link. Set up without one the interface is dormant, and no route is through it.
+public const NETIF_NOCARRIER: u32 = 0x2000;
 /// netif.h's NETIF_CAP_*: the interface finishes the transport checksums the stack leaves it (mbuf_pkt's csum_*), and may
 /// mark what it received as verified.
 public const NETIF_CAP_TXCSUM: u32 = 1;

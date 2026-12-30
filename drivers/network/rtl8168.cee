@@ -1081,6 +1081,19 @@ fn poll(a: borrow Rtl, down: borrow mut u32) {
     }
 }
 
+fn hasLink(a: borrow Rtl) -> bool {
+    var guard = a.state.lock();
+    return guard.data().link;
+}
+
+/// Tells the network of the link, from the worker after every pass, so that a link which a restart of the device lost
+/// is told of too; netif_set_carrier does nothing when it is told what it knows.
+/// Safety: thread context, no lock held; the interface lives until remove has joined the worker.
+fn tellLink(a: borrow Rtl) {
+    let up = hasLink(a);
+    unsafe { netif_set_carrier(borrow a.nif as *netif as *mut netif, up); }
+}
+
 /// The worker thread: polls until remove sets `stopping`.
 /// Safety: started by probe with the device's Rtl, which remove keeps until thread_join has returned.
 @callback
@@ -1093,6 +1106,7 @@ fn rtlWorker(arg: *mut void) {
             break;
         }
         poll(a, mut down);
+        tellLink(a);
     }
     unsafe { thread_exit(0); }
 }
@@ -1323,8 +1337,9 @@ unsafe fn start(pdev: *mut pci_device, raw: *mut Rtl) -> i32 {
     b.nif.mtu = 1500;
     b.nif.ops = borrow OPS as *netif_ops;
     b.nif.priv = raw as *mut void;
-    b.nif.flags = NETIF_AUTOCONF; // IPv4 from fw_cfg or DHCP at registration
-    b.nif.caps = 0;               // no offloads
+    // IPv4 from fw_cfg or DHCP: at registration, or, without a link, when one comes (tellLink).
+    b.nif.flags = if (hasLink(Ptr.toBorrow(raw as *Rtl))) NETIF_AUTOCONF else NETIF_AUTOCONF | NETIF_NOCARRIER;
+    b.nif.caps = 0; // no offloads
     {
         var guard = b.state.lock();
         let r = guard.data();
@@ -1357,6 +1372,7 @@ unsafe fn start(pdev: *mut pci_device, raw: *mut Rtl) -> i32 {
     let c = Ptr.toBorrowMut(raw);
     c.worker = thread_create(rtlWorker, raw as *mut void, "rtl8168\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
     if (c.worker.isNull()) {
+        netif_set_carrier(borrow a3.nif as *netif as *mut netif, true); // nobody would say when one comes
         // The device works without the worker, but a link change or a hung device would never be seen.
         klog(KLOG_WARN, "rtl8168: %s: no worker thread: the link will not be watched\0".ptr as *CChar, name);
     }

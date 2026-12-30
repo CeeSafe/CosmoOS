@@ -1246,16 +1246,24 @@ unsafe fn setUp(nif: *mut netif, up: bool) {
 /// and netif_set_up kicks the client then, as it does for an interface that was registered down with a link. (Asked
 /// only when it is dormant, an interface whose link came while it was down had no client to kick, and no address
 /// ever.)
+/// Told what it knows it does nothing, so a driver's worker may tell it at every pass.
 /// Safety: `nif` is a registered interface; thread context, no lock held.
 @export("netif_set_carrier")
 unsafe fn setCarrier(nif: *mut netif, on: bool) {
     if (!on) {
-        if ((changeFlags(nif, NETIF_NOCARRIER, 0) & NETIF_UP) != 0) {
+        let was = changeFlags(nif, NETIF_NOCARRIER, 0);
+        if ((was & NETIF_NOCARRIER) != 0) {
+            return;
+        }
+        if ((was & NETIF_UP) != 0) {
             wentDown(nif);
         }
     } else {
         let was = changeFlags(nif, 0, NETIF_NOCARRIER);
-        if ((was & NETIF_NOCARRIER) != 0 && (was & NETIF_GONE) == 0) {
+        if ((was & NETIF_NOCARRIER) == 0) {
+            return;
+        }
+        if ((was & NETIF_GONE) == 0) {
             let b = Ptr.toBorrow(nif as *netif);
             if ((was & (NETIF_AUTOCONF | NETIF_LOOPBACK)) == NETIF_AUTOCONF && !dhcp_client_restart(nif) &&
                 b.ip4.addr.loadWith(LoadOrdering.Relaxed) == 0) {
@@ -1264,6 +1272,13 @@ unsafe fn setCarrier(nif: *mut netif, on: bool) {
             if ((was & NETIF_DORMANT) != 0) {
                 addr6_start(nif);
                 notify(nif);
+            }
+            // Unregistered meanwhile, by a driver whose worker is here: unregister may have stopped the client before
+            // this one was started. It marks the interface gone under the lock changeFlags takes, and stops the client
+            // after: either it is seen here, or it saw what was started above.
+            if ((changeFlags(nif, 0, 0) & NETIF_GONE) != 0) {
+                dhcp_client_stop(nif);
+                addr6_forget(b.index, true);
             }
         }
     }

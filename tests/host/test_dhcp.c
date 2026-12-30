@@ -1074,6 +1074,21 @@ static void test_mtu(void)
 
 /* dhcp_client_restart, which a link that returns calls: the lease may be another network's, so the address is given up
  * and the client asks from the start. Without a client nothing is done. */
+/* An ACK that is processed as soon as a lock is let go (host.mk wraps the unlock): in test_restart, the first one that
+ * dhcp_client_restart lets go. */
+static bool g_ack_at_unlock;
+void __real_spin_unlock_irqrestore(spinlock_t *lock, arch_irq_state_t state);
+void __wrap_spin_unlock_irqrestore(spinlock_t *lock, arch_irq_state_t state);
+void __wrap_spin_unlock_irqrestore(spinlock_t *lock, arch_irq_state_t state)
+{
+    __real_spin_unlock_irqrestore(lock, state);
+    if (g_ack_at_unlock) {
+        g_ack_at_unlock = false;
+        static uint8_t f[2048];
+        fz_deliver(&g_f[0], f, (uint32_t)reply_to(0, f, DHCP_ACK, 3600));
+    }
+}
+
 static void test_restart(void)
 {
     g_rng = SEED;
@@ -1110,7 +1125,26 @@ static void test_restart(void)
     fz_run_work();
     EXPECT(nif->ip4.addr == 0 && g_seen[0].type == DHCP_DISCOVER);
     EXPECT(dhcp_lease_list(l, DHCP_MAX_CLIENTS) == clients);
+
+    /* An address set by hand while it asks is not the client's, and stays. */
+    netif_set_ipv4(nif, 0x0909000a, 0x00ffffff, 0x0109000a);
+    EXPECT(dhcp_client_restart(nif));
+    EXPECT(nif->ip4.addr == 0x0909000a && nif->ip4.gateway == 0x0109000a);
+    netif_set_ipv4(nif, 0, 0, 0);
+    fz_run_work();
     EXPECT(leased(r, 4) == 0);
+
+    /* Its ACK comes while it is being started over: the address is the lease's, not one set by hand, and goes. */
+    EXPECT(dhcp_client_restart(nif));
+    fz_run_work();
+    static uint8_t f[2048];
+    fz_deliver(&g_f[0], f, (uint32_t)reply_to(0, f, DHCP_OFFER, 3600));
+    fz_run_work();
+    EXPECT(g_seen[0].type == DHCP_REQUEST && nif->ip4.addr == 0);
+    g_ack_at_unlock = true;
+    EXPECT(dhcp_client_restart(nif));
+    EXPECT(!g_ack_at_unlock && nif->ip4.addr == 0);
+    fz_run_work();
     teardown(baseline);
     g_benching = false;
 }

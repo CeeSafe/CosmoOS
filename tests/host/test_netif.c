@@ -187,7 +187,14 @@ int dhcp_client_start(struct netif *nif) { note(8, slot_of(nif)); return 0; }
 void dhcp_client_stop(struct netif *nif) { note(9, slot_of(nif)); }
 void dhcp_client_kick(struct netif *nif) { note(10, slot_of(nif)); }
 static bool g_dhcp_client;   /* whether the interface has a DHCP client, for dhcp_client_restart to say */
-bool dhcp_client_restart(struct netif *nif) { note(24, slot_of(nif)); return g_dhcp_client; }
+static bool g_gone_meanwhile;   /* the interface is unregistered while its client starts over */
+bool dhcp_client_restart(struct netif *nif)
+{
+    note(24, slot_of(nif));
+    if (g_gone_meanwhile)
+        netif_unregister(nif);
+    return g_dhcp_client;
+}
 void arp_flush(struct netif *nif) { note(11, slot_of(nif)); }
 void ipv4_routes_drop(uint32_t index, bool lease_only) { (void)index, (void)lease_only; }
 void ipv4_frag_flush(uint32_t index) { (void)index; }
@@ -557,6 +564,11 @@ static int carrier_send(struct netif *nif)
     return netif_transmit(nif, m);
 }
 
+/* rtnetlink's word that an interface changed, which wakes every program that watches them. */
+static unsigned g_changed;
+void rtnetlink_changed(void);
+void rtnetlink_changed(void) { g_changed++; }
+
 static void test_carrier(void)
 {
     const unsigned state = NETIF_UP | NETIF_DORMANT | NETIF_NOCARRIER;
@@ -591,9 +603,10 @@ static void test_carrier(void)
     EXPECT(way == nif);
     if (way != NULL)
         kobject_put(&way->obj);
-    /* Told again, nothing happens again. */
+    /* Told again, nothing happens again, and nobody is told: a driver's worker says it at every pass. */
+    unsigned changed = g_changed;
     netif_set_carrier(nif, true);
-    EXPECT((nif->flags & state) == NETIF_UP);
+    EXPECT((nif->flags & state) == NETIF_UP && g_changed == changed);
     EXPECT(g_seen[24] == 1 && g_seen[8] == 1);
 
     /* The link goes: dormant again, with its neighbours forgotten, and an address it had is kept. */
@@ -605,8 +618,9 @@ static void test_carrier(void)
     EXPECT(nif->ip4.addr == 0x0f02000a);
     EXPECT(carrier_send(nif) == -ENETUNREACH);
     EXPECT(netif_connected(0, 0x2002000a) == NULL);
+    changed = g_changed;
     netif_set_carrier(nif, false);
-    EXPECT(g_seen[11] == flushed + 1);
+    EXPECT(g_seen[11] == flushed + 1 && g_changed == changed);
 
     /* It comes back with a DHCP client running: the client starts over, and no second one is made. */
     g_dhcp_client = true;
@@ -641,6 +655,17 @@ static void test_carrier(void)
     netif_unregister(nif);
     netif_set_carrier(nif, true);
     EXPECT((nif->flags & (state | NETIF_GONE)) == NETIF_GONE);
+
+    /* Unregistered while its link comes (a driver's remove, its worker in the call): unregister's stop of the client
+     * came before the new one, which is stopped again. */
+    nif = carrier_nif("eth0", NETIF_AUTOCONF | NETIF_NOCARRIER);
+    memset(g_seen, 0, sizeof(g_seen));
+    EXPECT(netif_register(nif) == 0);
+    netif_set_up(nif, true);
+    g_dhcp_client = g_gone_meanwhile = true;
+    netif_set_carrier(nif, true);
+    g_dhcp_client = g_gone_meanwhile = false;
+    EXPECT(g_seen[24] == 1 && g_seen[9] == 2);
 
     /* The link comes while the interface is down, and it is set up after: the address is asked for when the link
      * comes (nothing is sent until it is up), and setting it up kicks that client. Asked for only by a dormant

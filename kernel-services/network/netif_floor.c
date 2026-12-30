@@ -1,9 +1,10 @@
 /* netif_floor.c - What the interface layer, now CeeSafe (kernel-services/network/netif.cee), keeps in C: its exports to
  * modules (module ABI v1, docs/kernel/module/api.md). A network driver built as a module registers its interface, hands
- * it received packets and configures it; a debug build's test module installs the worker hooks. */
+ * it received packets and configures it; a debug build's test module installs the worker hooks. Wi-Fi's as well. */
 
 #include <kernel/netif.h>
 #include <kernel/module.h>
+#include <kernel/wlan.h>
 
 #if CONFIG_DEBUG
 EXPORT_SYMBOL(netif_test_worker_hooks_set);
@@ -17,3 +18,9 @@ EXPORT_SYMBOL(netif_rx_on);
 EXPORT_SYMBOL(net_flow_hash);
 EXPORT_SYMBOL(netif_set_ipv4);
 EXPORT_SYMBOL(netif_set_up);
+EXPORT_SYMBOL(netif_set_carrier);
+EXPORT_SYMBOL(wlan_register);
+EXPORT_SYMBOL(wlan_unregister);
+EXPORT_SYMBOL(wlan_address);
+EXPORT_SYMBOL(wlan_rx);
+EXPORT_SYMBOL(wlan_scan_done);
