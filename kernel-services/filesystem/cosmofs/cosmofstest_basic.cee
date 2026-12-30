@@ -24,6 +24,7 @@ extern "C" {
     struct vnode;
     struct file;
     struct cfs_mac;
+    struct thread;
     struct pool_copy {
         sectors_per_block: u32;
     }
@@ -88,6 +89,9 @@ extern "C" {
     fn cfs_mhdr_fault_of(mac: *cfs_mac, block: *void, dva: u64, kind: u32) -> u32; // enum mhdr_fault
     fn clock_now_ns() -> u64;
     fn thread_sleep_ns(ns: u64);
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    fn thread_join(t: *mut thread) -> i32;
+    const SCHED_PRIO_DEFAULT: i32;
     fn memcmp(a: *void, b: *void, n: usize) -> i32;
     fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
     fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
@@ -1433,6 +1437,158 @@ unsafe fn selftestWriteback(reason: *mut *CChar) -> bool {
     line.text(" on its own");
     KernelLog.send(LogLevel.Info, line);
     return cfst_engine_unmount(bd, reason);
+}
+
+/// Data written over data leaves the transaction empty until it is written back: the writeback thread sees to it by its
+/// age all the same, and by its amount, while the file stays open and nobody syncs (CF38).
+/// Safety: `reason` writable.
+@export("selftest_cosmofs_writeback_data")
+unsafe fn selftestWritebackData(reason: *mut *CChar) -> bool {
+    if (cfg("!CONFIG_DEBUG")) {
+        return true; // a debug build's test
+    }
+    var bd = 0 as *mut blkdev;
+    if (!cfst_engine_mount(borrow mut bd as *mut *mut blkdev, 512, reason)) {
+        return false;
+    }
+    let before = "what was there";
+    let after = "what came then";
+    if (!cfst_write_file(c("/mnt/eng/over\0"), before.ptr as *void, before.length) || vfs_sync() != 0 ||
+        umount(eng()) != 0 || vfs_mount(eng(), c("cosmofs\0"), bd, 0) != 0) {
+        return failed(reason, "the file could not be prepared\0");
+    }
+    // A mount that has changed nothing has no writeback thread yet: the write must start it.
+    let mnt = cfst_mount_of(eng());
+    cosmofs_test_set_writeback(mnt, true);
+    cosmofs_test_set_writeback_interval(mnt, 50);
+    var s0Slot = [0u64; 16];
+    var s1Slot = [0u64; 16];
+    let st0 = borrow mut s0Slot as *mut [u64; 16] as *mut cosmofs_stats;
+    let st1 = borrow mut s1Slot as *mut [u64; 16] as *mut cosmofs_stats;
+    var f = 0 as *mut file;
+    if (vfs_open(0 as *mut vnode, c("/mnt/eng/over\0"), O_RDWR, 0, borrow mut f as *mut *mut file) != 0) {
+        return failed(reason, "the file could not be opened\0");
+    }
+    var ok = true;
+    for (_ in 0..2) { // the second with a thread that has been at rest
+        ok = ok && cfst_stats(mnt, st0 as *mut cosmofs_stats) == 0 &&
+            file_pwrite(f, after.ptr as *void, after.length, 0) == truncate<i64>(after.length);
+        let deadline = clock_now_ns() + 2000000000;
+        while (ok) {
+            thread_sleep_ns(20000000);
+            ok = cfst_stats(mnt, st1 as *mut cosmofs_stats) == 0 && clock_now_ns() < deadline;
+            if (sv(st1).wb_commits != sv(st0).wb_commits) {
+                break;
+            }
+        }
+        thread_sleep_ns(100000000);
+    }
+    // What is on the disk now, whatever the last close would write.
+    cosmofs_test_set_writeback(mnt, false);
+    cosmofs_test_discard_on_unmount(mnt, true);
+    filePut(f);
+    if (umount(eng()) != 0 || vfs_mount(eng(), c("cosmofs\0"), bd, 0) != 0) {
+        return failed(reason, "the filesystem could not be mounted again\0");
+    }
+    let there = cfst_read_matches(c("/mnt/eng/over\0"), after.ptr as *void, after.length);
+    let gone = cfst_engine_unmount(bd, reason);
+    if (!ok) {
+        return failed(reason, "data written over data waited for a sync (CF38)\0");
+    }
+    if (!there) {
+        return failed(reason, "the writeback thread committed, and the data was not in it\0");
+    }
+    return gone;
+}
+
+/// sync-beside-writer's file: what the writer writes to, and until when.
+static mut WRITER_FILE: *mut file = 0 as *mut file;
+static WRITER_STOP: AtomicU32 = AtomicU32.constant(0);
+static WRITER_WROTE: AtomicU32 = AtomicU32.constant(0);
+const WRITER_FOR_NS: u64 = 4000000000;
+const WRITER_PIECE: usize = 65536;
+
+/// Writes over the same 256 KiB without a pause, until told to stop, and for no longer than WRITER_FOR_NS.
+/// Safety: WRITER_FILE is open until this has been joined; `arg` holds WRITER_PIECE bytes.
+@callback
+unsafe fn writerMain(arg: *mut void) {
+    let end = clock_now_ns() + WRITER_FOR_NS;
+    var n: u64 = 0;
+    while (WRITER_STOP.loadWith(LoadOrdering.Acquire) == 0 && clock_now_ns() < end) {
+        if (file_pwrite(
+            WRITER_FILE,
+            arg as *void,
+            WRITER_PIECE,
+            n % 4 * WRITER_PIECE as u64,
+        ) != truncate<i64>(WRITER_PIECE)) {
+            return;
+        }
+        n += 1;
+        let _ = WRITER_WROTE.fetchAddWith(1, Ordering.Relaxed);
+    }
+}
+
+/// A sync ends while a file is written without end: it writes what was there when it came to the file, once (CF38).
+/// Safety: `reason` writable.
+@export("selftest_cosmofs_sync_beside_writer")
+unsafe fn selftestSyncBesideWriter(reason: *mut *CChar) -> bool {
+    if (cfg("!CONFIG_DEBUG")) {
+        return true; // a debug build's test
+    }
+    var bd = 0 as *mut blkdev;
+    if (!cfst_engine_mount(borrow mut bd as *mut *mut blkdev, 1024, reason)) {
+        return false;
+    }
+    let data = kmalloc(WRITER_PIECE, 0) as *mut u8;
+    if (data.isNull()) {
+        return failed(reason, "no memory\0");
+    }
+    cfst_fill_incompressible(data, WRITER_PIECE, 38);
+    if (vfs_open(
+        0 as *mut vnode,
+        c("/mnt/eng/busy\0"),
+        O_RDWR | O_CREAT,
+        0o644,
+        borrow mut WRITER_FILE as *mut *mut file,
+    ) !=
+        0) {
+        kfree(data as *mut void);
+        return failed(reason, "the file could not be made\0");
+    }
+    WRITER_STOP.storeWith(0, StoreOrdering.Relaxed);
+    WRITER_WROTE.storeWith(0, StoreOrdering.Relaxed);
+    let t = thread_create(writerMain, data as *mut void, "cfs-writer\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    var longest: u64 = 0;
+    var ok = !t.isNull();
+    if (ok) {
+        thread_sleep_ns(50000000);
+        for (_ in 0..5) {
+            let from = clock_now_ns();
+            ok = ok && vfs_sync() == 0;
+            let took = clock_now_ns() - from;
+            longest = if (took > longest) took else longest;
+        }
+        WRITER_STOP.storeWith(1, StoreOrdering.Release);
+        let _ = thread_join(t);
+    }
+    filePut(WRITER_FILE);
+    kfree(data as *mut void);
+    let gone = cfst_engine_unmount(bd, reason);
+    var buffer = [0u8; 128];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("selftest: cosmofs-sync-beside-writer: the longest of 5 syncs took ");
+    line.decimal(longest / 1000000);
+    line.text(" ms beside ");
+    line.decimal(WRITER_WROTE.loadWith(LoadOrdering.Relaxed) as u64);
+    line.text(" writes");
+    KernelLog.send(LogLevel.Info, line);
+    if (!ok) {
+        return failed(reason, "a sync, or the writer, failed\0");
+    }
+    if (longest >= WRITER_FOR_NS / 2) {
+        return failed(reason, "a sync ended only when the writer did (CF38)\0");
+    }
+    return gone;
 }
 
 /// The metadata header declares its checksum algorithm, and an algorithm this build cannot verify is a distinct fault

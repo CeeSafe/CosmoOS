@@ -31,6 +31,7 @@ extern "C" {
         fs_priv: *mut void;
         pc: pagecache;
     }
+    struct thread;
     struct cfs_super {
         inode_count: u64;
     }
@@ -45,6 +46,10 @@ extern "C" {
         last_store_n: u32;
         orphans: *mut u64;
         nr_orphans: u32;
+        wb_thread: *mut thread;
+        wb_enabled: bool;
+        mount_done: bool;
+        rdonly: bool;
         @cfg("CONFIG_DEBUG")
         fbig_injected: bool;
     }
@@ -86,6 +91,7 @@ extern "C" {
     fn cfs_map_levels(fs: *mut cfs, inode: *cfs_inode, out: *mut u32) -> i32;
     fn cfs_truncate_blocks(fs: *mut cfs, inode: *mut cfs_inode, keep: u64) -> i32;
     fn cfs_commit(fs: *mut cfs) -> i32;
+    fn cfs_note_dirty(fs: *mut cfs);
     fn cfs_clone_by_id(fs: *mut cfs, id: u64) -> *mut cfs_clone;
     fn cfs_inode_write(fs: *mut cfs, ino: u64, inode: *cfs_inode) -> i32;
     fn cfs_inode_read_raw(fs: *mut cfs, ino: u64, out: *mut cfs_inode) -> i32;
@@ -465,7 +471,18 @@ unsafe fn dirtyCheck(vn: *mut vnode, index: u64, dirty: u32) -> i32 {
     }
     // A directory's blocks come from the metadata class, the reserve included, so a deletion on a full pool still has
     // one to write.
-    return if (!isReg(vn) || spaceFits(fs, vn)) 0 else -ENOSPC;
+    if (isReg(vn) && !spaceFits(fs, vn)) {
+        return -ENOSPC;
+    }
+    // The first change of a mount may be data alone, which no transaction shows: its writeback thread starts here, and
+    // sees to every later one itself (cosmofs_core.cee, noteData).
+    let f = Ptr.toBorrow(fs as *cfs);
+    if (f.wb_thread.isNull() && f.wb_enabled && f.mount_done && !f.rdonly) {
+        mutex_lock(lockOf(fs));
+        cfs_note_dirty(fs);
+        mutex_unlock(lockOf(fs));
+    }
+    return 0;
 }
 
 /// The tree locked for a write-back and the inode made writable, or why not.
