@@ -1436,7 +1436,7 @@ unsafe fn selftestWriteback(reason: *mut *CChar) -> bool {
 }
 
 /// Data written over data leaves the transaction empty until it is written back: the writeback thread sees to it by its
-/// age all the same, and by its amount, while the file stays open and nobody syncs (CF38).
+/// age all the same, while the file stays open and nobody syncs it (CF38).
 /// Safety: `reason` writable.
 @export("selftest_cosmofs_writeback_data")
 unsafe fn selftestWritebackData(reason: *mut *CChar) -> bool {
@@ -1448,7 +1448,8 @@ unsafe fn selftestWritebackData(reason: *mut *CChar) -> bool {
         return false;
     }
     let before = "what was there";
-    let after = "what came then";
+    let after = "what came last";
+    let rounds = ["what came once", "what came then", after];
     if (!cfst_write_file(c("/mnt/eng/over\0"), before.ptr as *void, before.length) || vfs_sync() != 0 ||
         umount(eng()) != 0 || vfs_mount(eng(), c("cosmofs\0"), bd, 0) != 0) {
         return failed(reason, "the file could not be prepared\0");
@@ -1466,17 +1467,23 @@ unsafe fn selftestWritebackData(reason: *mut *CChar) -> bool {
         return failed(reason, "the file could not be opened\0");
     }
     var other = 0 as *mut file;
-    if (vfs_open(0 as *mut vnode, c("/mnt/eng/other\0"), O_RDWR | O_CREAT, 0o644, borrow mut other as *mut *mut file) !=
-        0) {
-        filePut(f);
-        return failed(reason, "the second file could not be made\0");
-    }
     // First with no thread yet, then with one that has been at rest, then beside a file that is synced all the time:
     // its commits are not this data's.
     var ok = true;
     for (round in 0..3) {
+        if (round == 2) { // not before: making it is a change, which starts the thread
+            ok = ok &&
+                vfs_open(
+                    0 as *mut vnode,
+                    c("/mnt/eng/other\0"),
+                    O_RDWR | O_CREAT,
+                    0o644,
+                    borrow mut other as *mut *mut file,
+                ) ==
+                    0;
+        }
         ok = ok && cfst_stats(mnt, st0 as *mut cosmofs_stats) == 0 &&
-            file_pwrite(f, after.ptr as *void, after.length, 0) == truncate<i64>(after.length);
+            file_pwrite(f, rounds[round].ptr as *void, after.length, 0) == truncate<i64>(after.length);
         let deadline = clock_now_ns() + 5000000000;
         while (ok) {
             thread_sleep_ns(10000000);
@@ -1492,7 +1499,9 @@ unsafe fn selftestWritebackData(reason: *mut *CChar) -> bool {
         }
         thread_sleep_ns(100000000);
     }
-    filePut(other);
+    if (!other.isNull()) {
+        filePut(other);
+    }
     // What is on the disk now, whatever the last close would write.
     cosmofs_test_set_writeback(mnt, false);
     cosmofs_test_discard_on_unmount(mnt, true);

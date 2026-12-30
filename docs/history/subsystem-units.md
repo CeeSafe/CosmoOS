@@ -5898,3 +5898,8 @@ See the [history index](README.md).
     interrupts that thread now when the woken one is more than 1 ms of virtual time behind (S39).
   - `kernel/scheduler/preempt.cee`; `sched-wake-fair`; `tools/wake-fair-probe.py`.
   - Report: `docs/audit/2026-12-30-wake-preempt-fair-report.md`.
+- **Data alone is written back too** (2026-12-31, `cosmofs-data-writeback`):
+  - CFS-47: data written over data waited in memory for a sync, a close or the bound on dirty pages. The write-back
+    thread sees to it now by its age and its amount (CF38), and rests after a commit by what the commit took.
+  - `cosmofs_core.cee`, `cosmofs_file.cee`; `cosmofs-writeback-data`; `tools/cosmofs-data-writeback-probe.py`.
+  - Report: `docs/audit/2026-12-31-cosmofs-data-writeback-report.md`.

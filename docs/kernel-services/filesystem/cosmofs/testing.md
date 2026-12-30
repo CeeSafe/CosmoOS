@@ -12,7 +12,7 @@ test holds are in `invariants.md`.
 |---|---|---|
 | Host (ASan/UBSan) | `test_cosmofs`: the on-disk layout compiled natively | `make host-test` |
 | Host fuzz (ASan/UBSan) | `fuzz_cosmofs`: the real `cosmofs_core.c`, `cosmofs.c`, `cosmofs_snap.cee` (generated), `cosmofs_member.cee` (generated), `cosmofs_scrub.cee` (generated), `cosmofs_check.cee` (generated) and `cosmofs_crypt.cee` (generated) mount, walk and read mutated images | `make fuzz` |
-| Target self-tests (debug builds) | 71 tests: 67 `cosmofs-*`, `pool`, and three `fsctl-*`, in `cosmofstest_*.cee`, `cosmofscrash.cee` and `vfstest_dev.cee`, listed below | `make test` |
+| Target self-tests (debug builds) | 72 tests: 68 `cosmofs-*`, `pool`, and three `fsctl-*`, in `cosmofstest_*.cee`, `cosmofscrash.cee` and `vfstest_dev.cee`, listed below | `make test` |
 | Other target self-tests on cosmofs | tests of other subsystems that use cosmofs as the filesystem under them | `make test` |
 | User mode (debug builds) | `init --selftest` mounts the kernel tests' cosmofs, commits a compressible file, and drives `/sbin/fsctl` | `make test` |
 | Shell (debug builds) | `/etc/rc.test` takes, reads and deletes a snapshot (`SNAPTEST`) | `make test` |
@@ -160,6 +160,14 @@ The bound on what a transaction frees (CFS-41, CF36) on the host:
   record with the bound at 16: inodes 100 blocks long with 50 mapped
   stay on the list with nothing of them touched; with 3 mapped all are
   released.
+- `test_cfscore` (`data_clock`): the thread's commits counted over its
+  polls: none for no dirty page or a young one, one for an old one, also
+  when another's commit cleared the transaction's clock at every poll, and
+  a failure tried once an interval; the clock after a slow pass; the rest
+  after a slow commit, and none while writers wait. `pass_ends`: CF39.
+  `test_cfsfile`
+  (`dirty_starts_thread`): only a live, writable mount without a thread
+  gets one.
 - `test_cfscore` (`orphans_owed`): a mount whose replay left an inode
   owed releases it (`cfs_orphans_finish`) when it comes up writable, and
   not when it is read-only or for maintenance.
@@ -198,6 +206,7 @@ writeback thread off so that generation counts are exact.
 | `cosmofs-reserve` | a 256-block device filled to `-ENOSPC` keeps its 32-block reserve; unlink and commit still work |
 | `cosmofs-fallback` | a newer root whose imap root is corrupt is passed over for the older one, with a warning; a commit repairs the pair |
 | `cosmofs-writeback` | with a 50 ms interval the thread commits on its own (generation and `wb_commits` advance together) and commits nothing while nothing is dirty |
+| `cosmofs-writeback-data` | CF38: data written over data in an open file, with no sync, is committed by the thread: on a mount that has no thread yet, with a thread at rest, and beside a file that is synced every 10 ms; after a discarded unmount the data is on the disk |
 | `cosmofs-mount-no-early-writeback` | the mount's replay makes dirty marks (must be non-zero) and none finds a writeback thread running (must be zero) |
 | `cosmofs-badmap` | an inode whose two direct runs were swapped and re-sealed reads `-EIO`, not a hole |
 | `cosmofs-symlink` | a link and its target survive a remount with a cold cache; one block per link, returned when it goes |

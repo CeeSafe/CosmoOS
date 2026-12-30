@@ -669,15 +669,36 @@ protocol above (finding #22). `vfs_sync` is unchanged.
 ### The writeback thread and dirty thresholds
 
 A mount that changes something starts one kernel thread (`cfs-wb`) that
-wakes every `CFS_WB_POLL_MS` (50 ms) and commits when any of these holds
-and the open transaction is non-empty:
+wakes every `CFS_WB_POLL_MS` (50 ms) and commits when any of these holds:
 
 | Trigger | Threshold |
 |---|---|
 | dirty metadata buffers | `CFS_WB_DIRTY_BUFS` (64) |
 | pending frees | `CFS_WB_PENDING` (512) |
 | dirty pages of the mount (`mount.cache_dirty`, kept by the page cache) | `CFS_WB_DIRTY_PAGES` (256, 1 MiB) |
-| age of the oldest uncommitted change | `CFS_WB_INTERVAL_MS` (5000) |
+| age of the open transaction's first change | `CFS_WB_INTERVAL_MS` (5000) |
+| age of the oldest dirty page | `CFS_WB_INTERVAL_MS` (5000) |
+
+**Data has a clock of its own** (`fs->data_dirty_ns`). Data written over
+data leaves the open transaction empty until it is written back, so the
+transaction's clock says nothing of it: until CFS-47 such data was never
+due, neither by its age nor by its amount. Nor can the two share a clock:
+every commit sets the transaction's to 0, and an `fsync`'s commits without
+the other files' pages, so that a file synced often would keep another's
+data from ever being due. The thread's poll starts the data's clock when it
+finds a page dirty. A pass over every dirty file that succeeds (the
+thread's, `vfs_sync`'s) sets it to the time the pass began if a page is
+dirty after it, else to 0.
+
+**The thread rests after a commit** four times as long as the commit took,
+and at most an interval, so that commits take a fifth of a slow device's
+time however fast something writes. It does not while writers sleep behind
+the bound on dirty pages, since they wait for it. After a failure it rests
+an interval: each try may cost a block, and says so on the console.
+
+**A pass goes to each file once.** It walks the mount's table of open files
+and holds the last file until it has found the next, so that it keeps its
+place. A file written again meanwhile is the next pass's.
 
 It commits through `cosmofs_sync` under `mount.sync_lock`, taken with
 `mutex_trylock` so it never waits on an unmount or a `vfs_sync` in
@@ -685,8 +706,8 @@ progress (it retries on the next poll). Unmount sets `fs->wb_stop` and
 joins the thread before destroying the filesystem, and `cfs_destroy`
 does the same for itself rather than trusting its caller to have.
 
-**The thread starts on the first dirty buffer, but never before the
-mount is live.** It is started lazily so that a mount which only reads
+**The thread starts on the first dirty buffer or page (`cfs_dirty_check`),
+but never before the mount is live.** It is started lazily so that a mount which only reads
 (the replay harness mounts hundreds of prefix images) has none to join,
 and `cosmofs_mount` starts it at the end if the replay left anything
 dirty. The second half of that rule is the load-bearing one: a mount
