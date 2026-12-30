@@ -1105,6 +1105,152 @@ chains' verdicts on an IPv6 datagram whose transport header starts at `at`;
 `fw_rule6_add`, `_del`, `_list` and `fw_flow6_list` are the rules and flows
 with IPv6 addresses. Contexts and locks as the IPv4 calls'.
 
+## Wi-Fi (`kernel/include/kernel/wlan.h`, `wlan.cee`; `kernel/include/kernel/net/wlanparse.h`, `wlanparse.cee`)
+
+Both headers are written by `ceesafec` from their sources (`make cee`),
+where the comments are; design.md, "Wi-Fi", has the reasons.
+
+**For an adapter's driver** (exported to modules):
+
+**`int32_t wlan_register(void *arg, const struct wlan_ops *ops, const uint8_t *mac)`**:
+an adapter whose address is `mac`'s six bytes. Makes its interface,
+`wlanN`, with no link. N (0 or 1), which the other calls name;
+`-ENOSPC` with two adapters registered, `-ENOMEM`, or
+`netif_register`'s errno. `ops` and what it names must stay good until
+`wlan_unregister` returns. Thread context; sleeps. Six zero bytes are an
+adapter that does not know its address yet (a chip tells it only once
+its firmware runs): it can scan, and has no interface until
+`wlan_address`.
+
+**`int32_t wlan_address(uint32_t index, const uint8_t *mac)`**: the
+address of an adapter registered without one, and with it its
+interface. 0; `-ENODEV` for no such adapter, `-EINVAL` for six zero
+bytes, `-EEXIST` when it has an interface, `-ENOMEM`, or
+`netif_register`'s errno, after which the adapter still scans. Thread
+context; sleeps. A driver may call it from its `scan`.
+
+**`struct wlan_ops`**: a driver's five functions. `scan`, `join`, `assoc`
+and `leave` are called in thread context, may sleep, and are never
+called after `wlan_unregister` has returned; `tx` may also be called
+where sleeping is not allowed, and must not sleep.
+
+`int32_t (*join)(void *arg, const struct wlan_join *req)`: tune to the
+access point `req->bssid` on `req->channel` (`req->band` 0 for 2.4 GHz,
+1 for 5 GHz) and take its frames; `req->interval`, `req->capability` and
+the `req->nrates` rates are what its beacon said. Frames for the station
+may be sent from now on. 0 or an errno (`-ENOTSUP` from a driver that
+only scans). `int32_t (*assoc)(void *arg, const struct wlan_assoc *req)`:
+the access point took the station, as number `req->aid`. `void
+(*leave)(void *arg)`: the network is left or lost; the chip may stop
+listening to it. `int32_t (*tx)(void *arg, const uint8_t *frame,
+uint32_t len)`: a whole 802.11 frame, header first, already encrypted
+when it is to be (the driver adds nothing but what its chip needs, such
+as a sequence number); it is copied or sent before the call returns. 0,
+or an errno (`-ENOBUFS` when the chip's queue is full).
+
+`int32_t (*scan)(void *arg, const struct wlan_scan *req)`. It has the chip listen on every channel it may use and ask on
+those where asking is allowed; 0 when the scan has begun, or an errno
+(`-ENOENT` without the firmware's file). `req->id` is given back to
+`wlan_scan_done`; `req->ssid_len` and `req->ssid` name a network to ask
+for by name as well (0: any). `req->low` and `req->high` (`low_len`,
+`high_len` bytes) are the rates elements of the probe request, for the
+2.4 GHz band and for the 5 GHz band, as they go on the air: a chip that
+sends its own probe requests is given the frame's body, and this is the
+part of it that is the same for every chip.
+
+**`void wlan_unregister(uint32_t index)`**: the adapter and its
+interface are gone. After it returns no function of `ops` runs or will
+run. Thread context; sleeps.
+
+**`void wlan_rx(uint32_t index, const uint8_t *frame, uint32_t len, uint8_t channel, int32_t rssi)`**:
+a management frame the adapter received, from its frame control on and
+without the checksum at its end; `channel` is the one the chip was
+listening on (0 when it does not say), `rssi` the strength in dBm. A
+beacon or a probe response makes or refreshes a network; anything else
+is counted and dropped. Any context.
+
+**`void wlan_scan_done(uint32_t index, uint32_t id, int32_t status)`**:
+the scan `id` is over, with 0 or an errno. Any context.
+
+**For the kernel and its tests:**
+
+**`int32_t wlan_dev_init(void)`**: `/dev/net/wlan`, at boot
+(`tap_dev_init` calls it); 0 or `ramfs_mkchr`'s errno.
+
+**`int32_t wlan_command(const uint8_t *line, size_t len, bool wait)`**:
+one command as `/dev/net/wlan`'s write takes it, with spaces and an end
+of line or without, each with an adapter's name after its first word or
+without one (the first adapter):
+
+    scan [wlanN]
+    join [wlanN] <name, hexadecimal> [<passphrase, hexadecimal>]
+    leave [wlanN]
+
+0; `-EINVAL` for what is no command or longer than 256 bytes; `-ENODEV`
+for an adapter that is not there. `scan`: `-EBUSY` while it scans; the
+driver's errno. With `wait` it returns when the scan is over, with the
+scan's errno (`-ETIMEDOUT` after twenty seconds), or `-EINTR` when a
+signal ended the wait, which leaves the scan running. `join`: the name
+has 1 to 32 bytes, the passphrase 8 to 63 (`-EINVAL`); `-ENOENT` when no
+network of that name is heard (with `wait`, after a scan); `-ENOTSUP`
+for one this version cannot join; `-ENOKEY` when it wants a passphrase
+and none was written; the driver's errno. With `wait` it returns when
+the network is joined, or with what ended the try: `-EKEYREJECTED` (the
+passphrase is probably not the network's), `-ETIMEDOUT` (no answer, or
+twelve seconds are over, and the station goes on trying),
+`-ECONNREFUSED`, `-ECONNRESET` (the access point said no, or sent the
+station away), `-ECONNABORTED` (its handshake did not confirm its
+beacon), `-EINTR`. `leave`: the network is left and none is wanted.
+
+**`size_t wlan_report(uint8_t *buf, size_t max)`**: the state as
+`/dev/net/wlan`'s read gives it, cut at a line's end when `max` is too
+little. Any context.
+
+    wlan0 3c:a9:f4:00:11:22 idle scans=2 error=0
+    bss 00:1d:7e:aa:bb:cc 36 -48 wpa2 join 3 486f6d65
+    link wlan0 joined 00:1d:7e:aa:bb:cc 36 -48 error=0 rx=120 tx=98 dropped=0 486f6d65
+
+An adapter: its name, its address (`-` until its driver knows it),
+`scanning` or `idle`, the scans it finished and the last one's errno. A network: the access point's
+address, the channel, the strength in dBm, the security (`open`, `wep`,
+`wpa`, `wpa2`, `wpa2/wpa3`, `wpa3`, `enterprise`, `other`), `join` or
+`nojoin`, the seconds since it was last heard, and the name in
+hexadecimal (`-` for a network that keeps its name to itself). A program
+that reads it must take a line it does not know as nothing: later
+versions add lines. A link, when the adapter has or wants a network:
+`joined`, `joining` (asking, or agreeing keys) or `down` (wanted and not
+there, tried again every ten seconds); the access point, its channel,
+the strength of its last beacon, the errno that ended the last try, the
+data frames taken from it and sent to it, those of its that were not
+taken (a recording, a failed check, no room), and the name.
+
+**`bool wlan_parse_beacon(const uint8_t *frame, uint32_t len, uint8_t heard, struct wlan_bss *out)`**,
+**`bool wlan_parse_header(const uint8_t *frame, uint32_t len, struct wlan_header *out)`**
+(`wlanparse.h`): a beacon or probe response as the network it
+announces, and any management or data frame's MAC header. False for
+bytes that are neither or are malformed. `struct wlan_bss` is in
+`wlan.h`, where each field is explained.
+
+**The station** (`kernel/include/kernel/net/wlansta.h`, `wlansta.cee`),
+for `wlan.cee` alone: `wlan_sta_join(index, bss, mac, pmk)` (the
+network's 32-byte key, or null for an open network; 0 when the first
+request is out), `wlan_sta_leave`, `wlan_sta_gone` (the adapter is being
+unregistered), `wlan_sta_settled` (1 joined, 0 asking, or the errno the
+last try ended with), `wlan_sta_report` (the link's line),
+`wlan_sta_input` (a received frame; any context), `wlan_sta_output` (an
+Ethernet frame from the interface's transmit), `wlan_sta_init` (the
+worker, at boot) and `wlan_sta_work` (the worker's body, once through:
+the tests' handle on time).
+
+**WPA2's arithmetic** (`kernel/include/kernel/net/wpa.h`, `wpa.cee`), for
+`wlansta.cee`: `wpa_prf` and `wpa_ptk_derive` (12.7.1), `wpa_key_parse`,
+`wpa_key_checked`, `wpa_key_build`, `wpa_key_unwrap`, `wpa_kde_gtk` and
+`wpa_kde_has_rsn` (the EAPOL-Key frame and its key data, 12.7.2; key
+descriptor version 2, which is HMAC-SHA1 and AES key wrap, and no
+other), `wpa_ccmp_seal`, `wpa_ccmp_pn` and `wpa_ccmp_open` (12.5.3). The
+comments in `wpa.cee` have each one's contract. None is exported to
+modules.
+
 ## Boot parameters (`kernel/include/kernel/fwcfg.h`, `kernel/include/arch/fwcfg.h`)
 
 **`bool fwcfg_get_string(const char *key, char *buf, size_t len)`**
@@ -1135,4 +1281,9 @@ Added to module ABI v1 in this phase (`EXPORT_SYMBOL` at the end of
 `netif_rx`, `netif_set_ipv4`, `netif_set_up`; unit 11 adds
 `netif_rx_on`, `net_flow_hash` and `m_csum_complete`. This is the whole
 surface a NIC driver module needs; `virtio_net.ko` uses nothing else
-from the stack.
+from the stack. `m_csum_complete`'s export is in `mbuf_floor.c` with the
+other packet functions' since the Wi-Fi unit (`cksum_floor.c` held
+nothing else). A Wi-Fi adapter's driver uses `wlan_register`,
+`wlan_address`, `wlan_unregister`, `wlan_rx` and `wlan_scan_done`
+(`wlan_floor.c`), and
+`firmware_load` (docs/kernel/device/api.md).

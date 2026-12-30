@@ -550,6 +550,20 @@ ed25519`), and the seeds are written by `tools/mkseed.py`.
 - **silent**: Amazon's machine with nobody at that address: one line, and the boot goes on
   with what it had.
 
+## The wifi command (`tests/host/test_wifi.c`)
+
+`wifi` (`userland/system/wifi.cee`) run whole on the host, in `make
+host-test`: its system calls are the test's, and `/dev/net/wlan`'s state
+is text the test writes. Four tests: the table (eight networks of eight
+kinds, printed strongest first, with and without a scan before); names
+(32 bytes, UTF-8, an escape sequence that must not reach the terminal);
+states (no adapter, one that heard nothing, one scanning, two adapters,
+lines that are no network's); refusals (usage, no node, no privilege,
+and each way a scan fails, after which what was heard before is still
+printed). What the kernel really writes there is `test_wlan`'s
+(docs/kernel-services/network/testing.md, "Wi-Fi"); the two meet in the
+format, which each test spells out, and in `test-net-login`'s stage g.
+
 ## `make test-net-login` (`tests/boot/net_login_test.py`)
 
 Roadmap M4's acceptance. Release builds in CI (job `net-login`, both
@@ -608,6 +622,11 @@ networking with no fw_cfg address, so the kernel's DHCP client configures
   through eth0) and `ifconfig`; the broadcast, MTU and MAC it has are
   accepted, and `broadcast 10.0.3.1` (EINVAL), `mtu 1400` and another MAC
   (EOPNOTSUPP) refused, its MAC and MTU unchanged.
+  Wi-Fi (DRV-48), which QEMU has no adapter for: `/dev/net/wlan` is there
+  and root's alone, its state is empty, `wifi` and `wifi scan` say `wifi:
+  no Wi-Fi adapter` with status 1, a `scan` written to the node is `No
+  such device`, and `priv -d net -- wifi` is told that Wi-Fi takes the
+  network privilege.
 - **h. Process tools** (shell completeness S3), at the end of the same
   boot: `echo $$ $PPID` gives the console shell's pid and init's (its
   parent), and `svc status dropbear` the ssh server's supervisor; `ps -o

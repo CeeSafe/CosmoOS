@@ -1,0 +1,4397 @@
+// iwm.cee - Intel Wireless 3160 Wi-Fi (PCI 8086:08b3 and 8086:08b4), module `iwm` (scripts/cee-gen.py's MODULES;
+// drivers/network/README.md). The first Wi-Fi adapter's driver: the chip half of kernel-services/network/wlan.cee,
+// which is the same for every chip and knows 802.11.
+//
+// The hardware's behaviour -- registers, the power-up and stop sequences, how the firmware is loaded and talked to,
+// the layout of its commands and of what it reports -- is taken from OpenBSD's iwm(4) (sys/dev/pci/if_iwm.c,
+// if_iwmreg.h, if_iwmvar.h; ISC and BSD licences; Stefan Sperling, Antti Kantee, and Intel's dual-licensed
+// headers), cross-checked against FreeBSD's iwm(4) (sys/dev/iwm). The code is this tree's own; every sequence below
+// names the BSD function it follows. Linux's GPL driver was not read.
+//
+// The chip runs a program of Intel's, which the driver hands it each time it is switched on: the file
+// /lib/firmware/iwm-3160-17 (Intel's iwlwifi-3160-17.ucode under the name OpenBSD gives it), read through
+// kernel/firmware.h. The file is on the disk, and the disk's root is not there when the bus finds the device, so
+// the chip is started when it is first asked to scan, not at probe: probe maps it, gets its memory and its
+// interrupt, and registers the adapter with the Wi-Fi layer without an address; the first scan loads the firmware,
+// reads the address from the chip's own memory and tells the layer (wlan_address).
+//
+// What it does, and no more (backlog DRV-48):
+//   - one firmware, the 3160's version 17, as it describes itself in the file: a file that asks for what this driver
+//     does not do (another queue layout, another scan interface, paging) is refused with a line that says what;
+//   - the start OpenBSD's iwm_init makes: the "init" program once for the address and the channels the chip may use
+//     (iwm_preinit, iwm_nvm_init), again for its calibration (iwm_run_init_mvm_ucode), whose results are kept and
+//     handed to the "regular" program (iwm_send_phy_db_data), which is then configured (iwm_init_hw);
+//   - a scan of every channel the chip's memory allows, by the chip itself (iwm_lmac_scan): listening only, unless
+//     a network is asked for by name, as OpenBSD does; every management frame heard goes to wlan_rx with its
+//     channel and strength, and the scan's end to wlan_scan_done;
+//   - a network joined as OpenBSD's iwm_auth and iwm_run join one: the radio moved to its channel, this station and
+//     the access point told to the firmware, time asked for to authenticate and associate in; once the access point
+//     took the station and one of its beacons said when its DTIM is, the firmware is told so, with all of the
+//     radio's time and the rates. Leaving takes it all back in the reverse order (iwm_run_stop, iwm_deauth);
+//   - frames out through one queue of the firmware's (iwm_tx): the station's own at the lowest basic rate, data by a
+//     table of rates that begins where the access point's signal suggests and goes down with every retry. This
+//     version has no rate control beyond that, no 802.11n or 802.11ac rates, and no power saving;
+//   - frames in as they came: the firmware is given no key, and the Wi-Fi layer encrypts and decrypts (wpa.cee);
+//   - a firmware or hardware error, or the radio switch, stops the chip; the next scan or join starts it again. A
+//     firmware that does not let go of a network is stopped the same way.
+//
+// Memory is coherent DMA from dma_alloc below 4 GiB (dma_set_mask 32). Commands are sent one at a time, each waited
+// for, so one buffer serves them all. A device's state is one CeeSafe value in a KernelHeap box: what only the
+// thread that starts and commands the chip touches is under a mutex (`ctl`), what the interrupt shares with it under
+// a spin lock (`shared`); the interrupt runs wholly under that lock.
+
+@header("kernel/timer.h", "kernel/thread.h", "kernel/wait.h")
+extern "C" {
+    // Orders the CPU's stores to DMA memory before the register write that follows (dma.h: any context).
+    @effects()
+    fn dma_sync_for_device(dev: *mut device, dma: u64, len: usize, dir: u32);
+}
+
+/// dma.h's enum dma_dir.
+const DMA_BIDIRECTIONAL: u32 = 2;
+
+extern "C" {
+    // udelay spins (timer.h: usable anywhere).
+    @effects()
+    fn udelay(us: u64);
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+}
+
+@header("kernel/firmware.h")
+extern "C" {
+    struct firmware {
+        data: *mut u8;
+        size: u64;
+    }
+    // Reads a file: thread context, sleeps.
+    @effects(sleep)
+    fn firmware_load(name: *CChar, out: *mut firmware) -> i32;
+    @effects()
+    fn firmware_release(fw: *mut firmware);
+}
+
+@header("kernel/wlan.h")
+extern "C" {
+    struct wlan_scan {
+        id: u32;
+        ssid_len: u8;
+        ssid: [u8; 32];
+        low_len: u8;
+        low: [u8; 24];
+        high_len: u8;
+        high: [u8; 24];
+    }
+    struct wlan_join {
+        bssid: [u8; 6];
+        channel: u8;
+        band: u8;
+        interval: u16;
+        capability: u16;
+        nrates: u8;
+        rates: [u8; 16];
+    }
+    struct wlan_assoc {
+        aid: u16;
+    }
+    struct wlan_ops {
+        scan: extern "C" fn(*mut void, *wlan_scan) -> i32;
+        join: extern "C" fn(*mut void, *wlan_join) -> i32;
+        assoc: extern "C" fn(*mut void, *wlan_assoc) -> i32;
+        leave: extern "C" fn(*mut void);
+        tx: extern "C" fn(*mut void, *u8, u32) -> i32;
+    }
+    @effects(sleep)
+    fn wlan_register(arg: *mut void, ops: *wlan_ops, mac: *u8) -> i32;
+    @effects(sleep)
+    fn wlan_address(index: u32, mac: *u8) -> i32;
+    @effects(sleep)
+    fn wlan_unregister(index: u32);
+    @effects()
+    fn wlan_rx(index: u32, frame: *u8, len: u32, channel: u8, rssi: i32);
+    @effects()
+    fn wlan_scan_done(index: u32, id: u32, status: i32);
+}
+
+const EPERM: i32 = 1;
+const ENOENT: i32 = 2;
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const EBUSY: i32 = 16;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const EFBIG: i32 = 27;
+const ENOTSUP: i32 = 95;
+const ENOTCONN: i32 = 107;
+const ENOBUFS: i32 = 105;
+const EMSGSIZE: i32 = 90;
+const ETIMEDOUT: i32 = 110;
+
+const VENDOR_INTEL: u16 = 0x8086;
+const WL_3160_1: u16 = 0x08b3;
+const WL_3160_2: u16 = 0x08b4;
+
+// The values of OpenBSD's if_iwmreg.h (and the few of if_iwmvar.h and if_iwm.c), under its names without their
+// "IWM_": registers of the chip, numbers of commands, bits. O_ is a field's offset in a command or a report, SZ_ its
+// size; they were printed by a C program that includes that header, so each is what its compiler lays out.
+const ADD_STA: u32 = 0x18;
+const ADD_STA_STATUS_MASK: u32 = 0xff;
+const ADD_STA_SUCCESS: u32 = 0x1;
+const ALIVE: u32 = 0x1;
+const ALIVE_STATUS_OK: u32 = 0xcafe;
+const ANT_A: u32 = 0x1;
+const ANT_AB: u32 = 0x3;
+const APMG_CLK_DIS_REG: u32 = 0x3008;
+const APMG_CLK_EN_REG: u32 = 0x3004;
+const APMG_CLK_VAL_DMA_CLK_RQT: u32 = 0x200;
+const APMG_PCIDEV_STT_REG: u32 = 0x3010;
+const APMG_PCIDEV_STT_VAL_L1_ACT_DIS: u32 = 0x800;
+const APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS: u32 = 0x400000;
+const APMG_PS_CTRL_MSK_PWR_SRC: u32 = 0x3000000;
+const APMG_PS_CTRL_REG: u32 = 0x300c;
+const APMG_PS_CTRL_VAL_PWR_SRC_VMAIN: u32 = 0x0;
+const APMG_RTC_INT_STT_REG: u32 = 0x301c;
+const APMG_RTC_INT_STT_RFKILL: u32 = 0x10000000;
+const AUX_STA_ID: u32 = 0x1;
+const BINDING_CONTEXT_CMD: u32 = 0x2b;
+const BT_COEX_HIGH_BAND_RET: u32 = 0x10;
+const BT_COEX_WIFI: u32 = 0x3;
+const BT_CONFIG: u32 = 0x9b;
+const CALIB_RES_NOTIF_PHY_DB: u32 = 0x6b;
+const CMD_FAILED_MSK: u32 = 0x40;
+const CPU1_CPU2_SEPARATOR_SECTION: u32 = 0xffffcccc;
+const CSR_DBG_HPET_MEM_REG: usize = 0x240;
+const CSR_DBG_HPET_MEM_REG_VAL: u32 = 0xffff0000;
+const CSR_DBG_LINK_PWR_MGMT_REG: usize = 0x250;
+const CSR_DRAM_INIT_TBL_WRAP_CHECK: u32 = 0x8000000;
+const CSR_DRAM_INIT_TBL_WRITE_POINTER: u32 = 0x10000000;
+const CSR_DRAM_INT_TBL_ENABLE: u32 = 0x80000000;
+const CSR_DRAM_INT_TBL_REG: usize = 0xa0;
+const CSR_FH_INT_RX_MASK: u32 = 0x40030000;
+const CSR_FH_INT_STATUS: usize = 0x10;
+const CSR_FH_INT_TX_MASK: u32 = 0x3;
+const CSR_GIO_CHICKEN_BITS: usize = 0x100;
+const CSR_GIO_CHICKEN_BITS_REG_BIT_DIS_L0S_EXIT_TIMER: u32 = 0x20000000;
+const CSR_GIO_CHICKEN_BITS_REG_BIT_L1A_NO_L0S_RX: u32 = 0x800000;
+const CSR_GIO_REG: usize = 0x3c;
+const CSR_GIO_REG_VAL_L0S_ENABLED: u32 = 0x2;
+const CSR_GP_CNTRL: usize = 0x24;
+const CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP: u32 = 0x10;
+const CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW: u32 = 0x8000000;
+const CSR_GP_CNTRL_REG_FLAG_INIT_DONE: u32 = 0x4;
+const CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ: u32 = 0x8;
+const CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY: u32 = 0x1;
+const CSR_GP_CNTRL_REG_VAL_MAC_ACCESS_EN: u32 = 0x1;
+const CSR_HW_IF_CONFIG_REG: usize = 0x0;
+const CSR_HW_IF_CONFIG_REG_BIT_HAP_WAKE_L1A: u32 = 0x80000;
+const CSR_HW_IF_CONFIG_REG_BIT_MAC_SI: u32 = 0x100;
+const CSR_HW_IF_CONFIG_REG_BIT_NIC_READY: u32 = 0x400000;
+const CSR_HW_IF_CONFIG_REG_BIT_RADIO_SI: u32 = 0x200;
+const CSR_HW_IF_CONFIG_REG_ENABLE_PME: u32 = 0x10000000;
+const CSR_HW_IF_CONFIG_REG_MSK_MAC_DASH: u32 = 0x3;
+const CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP: u32 = 0xc;
+const CSR_HW_IF_CONFIG_REG_MSK_PHY_DASH: u32 = 0x3000;
+const CSR_HW_IF_CONFIG_REG_MSK_PHY_STEP: u32 = 0xc000;
+const CSR_HW_IF_CONFIG_REG_MSK_PHY_TYPE: u32 = 0xc00;
+const CSR_HW_IF_CONFIG_REG_POS_MAC_DASH: u32 = 0x0;
+const CSR_HW_IF_CONFIG_REG_POS_MAC_STEP: u32 = 0x2;
+const CSR_HW_IF_CONFIG_REG_POS_PHY_DASH: u32 = 0xc;
+const CSR_HW_IF_CONFIG_REG_POS_PHY_STEP: u32 = 0xe;
+const CSR_HW_IF_CONFIG_REG_POS_PHY_TYPE: u32 = 0xa;
+const CSR_HW_IF_CONFIG_REG_PREPARE: u32 = 0x8000000;
+const CSR_HW_REV: usize = 0x28;
+const CSR_HW_REV_TYPE_MSK: u32 = 0xfff0;
+const CSR_INI_SET_MASK: u32 = 0xba00008b;
+const CSR_INT: usize = 0x8;
+const CSR_INT_BIT_FH_RX: u32 = 0x80000000;
+const CSR_INT_BIT_FH_TX: u32 = 0x8000000;
+const CSR_INT_BIT_HW_ERR: u32 = 0x20000000;
+const CSR_INT_BIT_RF_KILL: u32 = 0x80;
+const CSR_INT_BIT_RX_PERIODIC: u32 = 0x10000000;
+const CSR_INT_BIT_SW_ERR: u32 = 0x2000000;
+const CSR_INT_BIT_SW_RX: u32 = 0x8;
+const CSR_INT_COALESCING: usize = 0x4;
+const CSR_INT_MASK: usize = 0xc;
+const CSR_INT_PERIODIC_DIS: u32 = 0x0;
+const CSR_INT_PERIODIC_ENA: u32 = 0xff;
+const CSR_INT_PERIODIC_REG: usize = 0x5;
+const CSR_MAC_SHADOW_REG_CTRL: usize = 0xa8;
+const CSR_MBOX_SET_REG: usize = 0x88;
+const CSR_MBOX_SET_REG_OS_ALIVE: u32 = 0x20;
+const CSR_RESET: usize = 0x20;
+const CSR_RESET_LINK_PWR_MGMT_DISABLED: u32 = 0x80000000;
+const CSR_RESET_REG_FLAG_MASTER_DISABLED: u32 = 0x100;
+const CSR_RESET_REG_FLAG_STOP_MASTER: u32 = 0x200;
+const CSR_RESET_REG_FLAG_SW_RESET: u32 = 0x80;
+const CSR_UCODE_DRV_GP1_BIT_CMD_BLOCKED: u32 = 0x4;
+const CSR_UCODE_DRV_GP1_CLR: usize = 0x5c;
+const CSR_UCODE_SW_BIT_RFKILL: u32 = 0x2;
+const DATA_PATH_GROUP: u32 = 0x5;
+const DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK: u32 = 0x1;
+const DQA_AUX_QUEUE: u32 = 0x1;
+const DQA_CMD_QUEUE: u32 = 0x0;
+const DQA_ENABLE_CMD: u32 = 0x0;
+const DQA_MIN_MGMT_QUEUE: u32 = 0x5;
+const DUMP_TX_FIFO_FLUSH: u32 = 0x2;
+const FH_KW_MEM_ADDR_REG: usize = 0x197c;
+const FH_MEM_RCSR_CHNL0_CONFIG_REG: usize = 0x1c00;
+const FH_MEM_RCSR_CHNL0_FLUSH_RB_REQ: usize = 0x1c10;
+const FH_MEM_RCSR_CHNL0_RBDCB_WPTR: usize = 0x1c08;
+const FH_MEM_RSSR_RX_STATUS_REG: usize = 0x1c44;
+const FH_MEM_TFDIB_DRAM_ADDR_LSB_MSK: u32 = 0xffffffff;
+const FH_MEM_TFDIB_REG1_ADDR_BITSHIFT: u32 = 0x1c;
+const FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL: u32 = 0x1000;
+const FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY: u32 = 0x4;
+const FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL: u32 = 0x80000000;
+const FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS: u32 = 0x14;
+const FH_RCSR_RX_CONFIG_REG_IRQ_RBTH_POS: u32 = 0x4;
+const FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K: u32 = 0x0;
+const FH_RSCSR_CHNL0_RBDCB_BASE_REG: usize = 0x1bc4;
+const FH_RSCSR_CHNL0_RBDCB_WPTR_REG: usize = 0x1bc8;
+const FH_RSCSR_CHNL0_RDPTR: usize = 0x1bcc;
+const FH_RSCSR_CHNL0_STTS_WPTR_REG: usize = 0x1bc0;
+const FH_RSCSR_CHNL0_WPTR: usize = 0x1bc8;
+const FH_RSCSR_FRAME_ALIGN: u32 = 0x40;
+const FH_RSCSR_FRAME_INVALID: u32 = 0x55550000;
+const FH_RSCSR_FRAME_SIZE_MSK: u32 = 0x3fff;
+const FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE: u32 = 0x1000000;
+const FH_SRVC_CHNL: u32 = 0x9;
+const FH_TCSR_CHNL_NUM: u32 = 0x8;
+const FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_IDX: u32 = 0xc;
+const FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM: u32 = 0x14;
+const FH_TCSR_CHNL_TX_BUF_STS_REG_VAL_TFDB_VALID: u32 = 0x3;
+const FH_TCSR_TX_CONFIG_REG_VAL_CIRQ_HOST_ENDTFD: u32 = 0x100000;
+const FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE: u32 = 0x80000000;
+const FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_PAUSE: u32 = 0x0;
+const FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_DISABLE: u32 = 0x0;
+const FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_ENABLE: u32 = 0x8;
+const FH_TSSR_TX_STATUS_REG: usize = 0x1eb0;
+const FH_TX_CHICKEN_BITS_REG: usize = 0x1e98;
+const FH_TX_CHICKEN_BITS_SCD_AUTO_RETRY_EN: u32 = 0x2;
+const FRAME_LIMIT: u32 = 0x40;
+const FW_CTXT_ACTION_ADD: u32 = 0x1;
+const FW_CTXT_ACTION_MODIFY: u32 = 0x2;
+const FW_CTXT_ACTION_REMOVE: u32 = 0x3;
+const FW_CTXT_INVALID: u32 = 0xffffffff;
+const FW_MAC_TYPE_BSS_STA: u32 = 0x5;
+const FW_MEM_EXTENDED_END: u32 = 0x57fff;
+const FW_MEM_EXTENDED_START: u32 = 0x40000;
+const FW_PHY_CFG_RADIO_DASH: u32 = 0x30;
+const FW_PHY_CFG_RADIO_DASH_POS: u32 = 0x4;
+const FW_PHY_CFG_RADIO_STEP: u32 = 0xc;
+const FW_PHY_CFG_RADIO_STEP_POS: u32 = 0x2;
+const FW_PHY_CFG_RADIO_TYPE: u32 = 0x3;
+const FW_PHY_CFG_RADIO_TYPE_POS: u32 = 0x0;
+const FW_PHY_CFG_RX_CHAIN: u32 = 0xf00000;
+const FW_PHY_CFG_RX_CHAIN_POS: u32 = 0x14;
+const FW_PHY_CFG_TX_CHAIN: u32 = 0xf0000;
+const FW_PHY_CFG_TX_CHAIN_POS: u32 = 0x10;
+const HBUS_TARG_MEM_WADDR: usize = 0x410;
+const HBUS_TARG_MEM_WDAT: usize = 0x418;
+const HBUS_TARG_PRPH_RADDR: usize = 0x448;
+const HBUS_TARG_PRPH_RDAT: usize = 0x450;
+const HBUS_TARG_PRPH_WADDR: usize = 0x444;
+const HBUS_TARG_PRPH_WDAT: usize = 0x44c;
+const HBUS_TARG_WRPTR: usize = 0x460;
+const HOST_INT_OPER_MODE: u32 = 0x80000000;
+const HW_ADDR: u32 = 0x15;
+const INIT_COMPLETE_NOTIF: u32 = 0x4;
+const LMAC_SCAN_FLAGS_RRM_ENABLED: u32 = 0x40;
+const LMAC_SCAN_FLAG_EXTENDED_DWELL: u32 = 0x80;
+const LMAC_SCAN_FLAG_ITER_COMPLETE: u32 = 0x8;
+const LMAC_SCAN_FLAG_PASSIVE: u32 = 0x2;
+const LMAC_SCAN_FLAG_PASS_ALL: u32 = 0x1;
+const LMAC_SCAN_FLAG_PRE_CONNECTION: u32 = 0x4;
+const LMPM_CHICK: u32 = 0xa01ff8;
+const LMPM_CHICK_EXTENDED_ADDR_SPACE: u32 = 0x1;
+const LOW_RETRY_LIMIT: u32 = 0x7;
+const LQ_CMD: u32 = 0x4e;
+const LQ_MAX_RETRY_NUM: u32 = 0x10;
+const LTR_CFG_FLAG_FEATURE_ENABLE: u32 = 0x1;
+const LTR_CONFIG: u32 = 0xee;
+const MAC_CONTEXT_CMD: u32 = 0x28;
+const MAC_FILTER_ACCEPT_GRP: u32 = 0x4;
+const MAC_FILTER_IN_BEACON: u32 = 0x40;
+const MAC_FLG_SHORT_PREAMBLE: u32 = 0x20;
+const MAC_FLG_SHORT_SLOT: u32 = 0x10;
+const MAC_INDEX_AUX: u32 = 0x4;
+const MAC_PM_POWER_TABLE: u32 = 0xa9;
+const MAX_BINDINGS: u32 = 0x4;
+const MAX_CMD_PAYLOAD_SIZE: u32 = 0xff8;
+const MAX_QUOTA: u32 = 0x80;
+const MAX_TID_COUNT: u32 = 0x8;
+const MCAST_FILTER_CMD: u32 = 0xd0;
+const MGMT_DFAULT_RETRY_LIMIT: u32 = 0x3;
+const NUM_PHY_CTX: u32 = 0x3;
+const NVM_ACCESS_CMD: u32 = 0x88;
+const NVM_CHANNEL_VALID: u32 = 0x1;
+const NVM_SECTION_TYPE_HW: u32 = 0x0;
+const NVM_SECTION_TYPE_SW: u32 = 0x1;
+const NVM_SKU_CAP_BAND_52GHZ: u32 = 0x2;
+const NVM_VERSION: u32 = 0x0;
+const OSC_CLK: u32 = 0xa04068;
+const OSC_CLK_FORCE_CONTROL: u32 = 0x8;
+const O_AC_QOS_AIFSN: usize = 4;
+const O_AC_QOS_CW_MAX: usize = 2;
+const O_AC_QOS_CW_MIN: usize = 0;
+const O_AC_QOS_EDCA_TXOP: usize = 6;
+const O_AC_QOS_FIFOS_MASK: usize = 5;
+const O_ADD_STA_ADDR: usize = 8;
+const O_ADD_STA_ADD_MODIFY: usize = 0;
+const O_ADD_STA_MAC_ID_N_COLOR: usize = 4;
+const O_ADD_STA_MODIFY_MASK: usize = 17;
+const O_ADD_STA_STATION_FLAGS: usize = 20;
+const O_ADD_STA_STATION_FLAGS_MSK: usize = 24;
+const O_ADD_STA_STA_ID: usize = 16;
+const O_ADD_STA_TFD_QUEUE_MSK: usize = 40;
+const O_ADD_STA_TID_DISABLE_TX: usize = 2;
+const O_ALIVE_V1_SCD_BASE_PTR: usize = 40;
+const O_ALIVE_V2_SCD_BASE_PTR: usize = 40;
+const O_ALIVE_V3_SCD_BASE_PTR: usize = 40;
+const O_BINDING_ACTION: usize = 4;
+const O_BINDING_ID_AND_COLOR: usize = 0;
+const O_BINDING_MACS: usize = 8;
+const O_BINDING_PHY: usize = 20;
+const O_BT_COEX_ENABLED_MODULES: usize = 4;
+const O_BT_COEX_MODE: usize = 0;
+const O_FLUSH_FLUSH_CTL: usize = 4;
+const O_FLUSH_QUEUES_CTL: usize = 0;
+const O_LQ_AGG_DISABLE_START_TH: usize = 14;
+const O_LQ_AGG_FRAME_CNT_LIMIT: usize = 15;
+const O_LQ_AGG_TIME_LIMIT: usize = 12;
+const O_LQ_DUAL_STREAM_ANT_MSK: usize = 7;
+const O_LQ_FLAGS: usize = 4;
+const O_LQ_RS_TABLE: usize = 20;
+const O_LQ_SINGLE_STREAM_ANT_MSK: usize = 6;
+const O_LQ_STA_ID: usize = 0;
+const O_MAC_CTX_AC: usize = 60;
+const O_MAC_CTX_ACTION: usize = 4;
+const O_MAC_CTX_BSSID_ADDR: usize = 24;
+const O_MAC_CTX_CCK_RATES: usize = 32;
+const O_MAC_CTX_CCK_SHORT_PREAMBLE: usize = 44;
+const O_MAC_CTX_FILTER_FLAGS: usize = 52;
+const O_MAC_CTX_ID_AND_COLOR: usize = 0;
+const O_MAC_CTX_MAC_TYPE: usize = 8;
+const O_MAC_CTX_NODE_ADDR: usize = 16;
+const O_MAC_CTX_OFDM_RATES: usize = 36;
+const O_MAC_CTX_PROTECTION_FLAGS: usize = 40;
+const O_MAC_CTX_QOS_FLAGS: usize = 56;
+const O_MAC_CTX_SHORT_SLOT: usize = 48;
+const O_MAC_CTX_STA: usize = 100;
+const O_MAC_CTX_TSF_ID: usize = 12;
+const O_MAC_POWER_FLAGS: usize = 4;
+const O_MAC_POWER_ID_AND_COLOR: usize = 0;
+const O_MAC_POWER_KEEP_ALIVE_SECONDS: usize = 6;
+const O_MAC_STA_ASSOC_BEACON_ARRIVE_TIME: usize = 40;
+const O_MAC_STA_ASSOC_ID: usize = 36;
+const O_MAC_STA_BI: usize = 16;
+const O_MAC_STA_BI_RECIPROCAL: usize = 20;
+const O_MAC_STA_DTIM_INTERVAL: usize = 24;
+const O_MAC_STA_DTIM_RECIPROCAL: usize = 28;
+const O_MAC_STA_DTIM_TIME: usize = 4;
+const O_MAC_STA_DTIM_TSF: usize = 8;
+const O_MAC_STA_IS_ASSOC: usize = 0;
+const O_MAC_STA_LISTEN_INTERVAL: usize = 32;
+const O_MCAST_BSSID: usize = 4;
+const O_MCAST_FILTER_OWN: usize = 0;
+const O_MCAST_PASS_ALL: usize = 3;
+const O_NVM_CMD_LENGTH: usize = 6;
+const O_NVM_CMD_OFFSET: usize = 4;
+const O_NVM_CMD_OP_CODE: usize = 0;
+const O_NVM_CMD_TYPE: usize = 2;
+const O_NVM_RESP_LENGTH: usize = 2;
+const O_NVM_RESP_OFFSET: usize = 0;
+const O_NVM_RESP_STATUS: usize = 6;
+const O_PHY_CFG_EVENT_TRIGGER: usize = 8;
+const O_PHY_CFG_FLOW_TRIGGER: usize = 4;
+const O_PHY_CFG_PHY_CFG: usize = 0;
+const O_PHY_CTXT_ACTION: usize = 4;
+const O_PHY_CTXT_APPLY_TIME: usize = 8;
+const O_PHY_CTXT_CI: usize = 16;
+const O_PHY_CTXT_ID_AND_COLOR: usize = 0;
+const O_PHY_CTXT_RXCHAIN_INFO: usize = 24;
+const O_PHY_CTXT_TXCHAIN_INFO: usize = 20;
+const O_PHY_INFO_CFG_PHY_CNT: usize = 1;
+const O_PHY_INFO_CHANNEL: usize = 22;
+const O_PHY_INFO_NON_CFG_PHY: usize = 24;
+const O_PHY_INFO_SYSTEM_TIMESTAMP: usize = 4;
+const O_PROBE_BAND_DATA: usize = 4;
+const O_PROBE_BUF: usize = 16;
+const O_PROBE_COMMON_DATA: usize = 12;
+const O_PROBE_MAC_HEADER: usize = 0;
+const O_QUOTA_ID_AND_COLOR: usize = 0;
+const O_QUOTA_MAX_DURATION: usize = 8;
+const O_QUOTA_QUOTA: usize = 4;
+const O_RM_STA_STA_ID: usize = 0;
+const O_SCAN_ACTIVE_DWELL: usize = 5;
+const O_SCAN_CHANNEL_OPT: usize = 756;
+const O_SCAN_CH_CHANNEL_NUM: usize = 4;
+const O_SCAN_CH_FLAGS: usize = 0;
+const O_SCAN_CH_ITER_COUNT: usize = 6;
+const O_SCAN_CH_ITER_INTERVAL: usize = 8;
+const O_SCAN_DATA: usize = 764;
+const O_SCAN_DELAY: usize = 744;
+const O_SCAN_DIRECT_SCAN: usize = 56;
+const O_SCAN_EXTENDED_DWELL: usize = 8;
+const O_SCAN_FILTER_FLAGS: usize = 28;
+const O_SCAN_FLAGS: usize = 24;
+const O_SCAN_FRAGMENTED_DWELL: usize = 7;
+const O_SCAN_ITER_NUM: usize = 740;
+const O_SCAN_MAX_OUT_TIME: usize = 16;
+const O_SCAN_N_CHANNELS: usize = 4;
+const O_SCAN_OPT_NON_EBS_RATIO: usize = 2;
+const O_SCAN_PASSIVE_DWELL: usize = 6;
+const O_SCAN_RX_CHAIN_SELECT: usize = 10;
+const O_SCAN_SCAN_FLAGS: usize = 12;
+const O_SCAN_SCAN_PRIO: usize = 736;
+const O_SCAN_SCHEDULE: usize = 748;
+const O_SCAN_SCHED_FULL_SCAN_MUL: usize = 3;
+const O_SCAN_SCHED_ITERATIONS: usize = 2;
+const O_SCAN_SUSPEND_TIME: usize = 20;
+const O_SCAN_TX_CMD: usize = 32;
+const O_SCAN_TX_RATE_N_FLAGS: usize = 4;
+const O_SCAN_TX_STA_ID: usize = 8;
+const O_SCAN_TX_TX_FLAGS: usize = 0;
+const O_SF_FULL_ON_TIMEOUTS: usize = 52;
+const O_SF_LONG_DELAY_TIMEOUTS: usize = 12;
+const O_SF_STATE: usize = 0;
+const O_SF_WATERMARK: usize = 4;
+const O_TFD_NUM_TBS: usize = 3;
+const O_TFD_TB0_HI_N_LEN: usize = 8;
+const O_TFD_TB0_LO: usize = 4;
+const O_TIME_EVENT_ACTION: usize = 4;
+const O_TIME_EVENT_APPLY_TIME: usize = 12;
+const O_TIME_EVENT_DURATION: usize = 28;
+const O_TIME_EVENT_ID: usize = 8;
+const O_TIME_EVENT_ID_AND_COLOR: usize = 0;
+const O_TIME_EVENT_INTERVAL: usize = 24;
+const O_TIME_EVENT_MAX_DELAY: usize = 16;
+const O_TIME_EVENT_MAX_FRAGS: usize = 33;
+const O_TIME_EVENT_NOTIF_ACTION: usize = 16;
+const O_TIME_EVENT_NOTIF_UNIQUE_ID: usize = 8;
+const O_TIME_EVENT_POLICY: usize = 34;
+const O_TIME_EVENT_REPEAT: usize = 32;
+const O_TIME_EVENT_RESP_STATUS: usize = 0;
+const O_TIME_EVENT_RESP_UNIQUE_ID: usize = 8;
+const O_TXQ_CFG_AGGREGATE: usize = 5;
+const O_TXQ_CFG_ENABLE: usize = 4;
+const O_TXQ_CFG_SCD_QUEUE: usize = 3;
+const O_TXQ_CFG_SSN: usize = 8;
+const O_TXQ_CFG_STA_ID: usize = 1;
+const O_TXQ_CFG_TID: usize = 2;
+const O_TXQ_CFG_TX_FIFO: usize = 6;
+const O_TXQ_CFG_WINDOW: usize = 7;
+const O_TX_CMD_DATA_RETRY_LIMIT: usize = 50;
+const O_TX_CMD_DRAM_LSB_PTR: usize = 44;
+const O_TX_CMD_DRAM_MSB_PTR: usize = 48;
+const O_TX_CMD_INITIAL_RATE_INDEX: usize = 18;
+const O_TX_CMD_KEY: usize = 20;
+const O_TX_CMD_LEN: usize = 0;
+const O_TX_CMD_LIFE_TIME: usize = 40;
+const O_TX_CMD_OFFLOAD_ASSIST: usize = 2;
+const O_TX_CMD_PM_FRAME_TIMEOUT: usize = 52;
+const O_TX_CMD_RATE_N_FLAGS: usize = 12;
+const O_TX_CMD_RTS_RETRY_LIMIT: usize = 49;
+const O_TX_CMD_SCRATCH: usize = 8;
+const O_TX_CMD_SEC_CTL: usize = 17;
+const O_TX_CMD_STA_ID: usize = 16;
+const O_TX_CMD_TID_TSPEC: usize = 51;
+const O_TX_CMD_TX_FLAGS: usize = 4;
+const O_TX_RESP_FAILURE_FRAME: usize = 3;
+const O_TX_RESP_FRAME_COUNT: usize = 0;
+const O_TX_RESP_STATUS: usize = 36;
+const PAGING_SEPARATOR_SECTION: u32 = 0xaaaabbbb;
+const PHY_BAND_24: u32 = 0x1;
+const PHY_BAND_5: u32 = 0x0;
+const PHY_CONFIGURATION_CMD: u32 = 0x6a;
+const PHY_CONTEXT_CMD: u32 = 0x8;
+const PHY_DB_CALIB_CHG_PAPD: u32 = 0x4;
+const PHY_DB_CALIB_CHG_TXP: u32 = 0x5;
+const PHY_DB_CALIB_NCH: u32 = 0x2;
+const PHY_DB_CFG: u32 = 0x1;
+const PHY_DB_CMD: u32 = 0x6c;
+const PHY_RX_CHAIN_CNT_POS: u32 = 0xa;
+const PHY_RX_CHAIN_DRIVER_FORCE_POS: u32 = 0x0;
+const PHY_RX_CHAIN_FORCE_MIMO_SEL_POS: u32 = 0x7;
+const PHY_RX_CHAIN_FORCE_SEL_POS: u32 = 0x4;
+const PHY_RX_CHAIN_MIMO_CNT_POS: u32 = 0xc;
+const PHY_RX_CHAIN_VALID_POS: u32 = 0x1;
+const PHY_VHT_CHANNEL_MODE20: u32 = 0x0;
+const PHY_VHT_CTRL_POS_1_BELOW: u32 = 0x0;
+const POWER_FLAGS_POWER_SAVE_ENA_MSK: u32 = 0x1;
+const POWER_TABLE_CMD: u32 = 0x77;
+const RATE_6M_PLCP: u32 = 0xd;
+const RATE_MCS_ANT_A_MSK: u32 = 0x4000;
+const RATE_MCS_ANT_NUM: u32 = 0x3;
+const RATE_MCS_ANT_POS: u32 = 0xe;
+const RATE_MCS_CCK_MSK: u32 = 0x200;
+const REMOVE_STA: u32 = 0x19;
+const REPLY_BEACON_FILTERING_CMD: u32 = 0xd2;
+const REPLY_ERROR: u32 = 0x2;
+const REPLY_RX_MPDU_CMD: u32 = 0xc1;
+const REPLY_RX_PHY_CMD: u32 = 0xc0;
+const REPLY_SF_CFG_CMD: u32 = 0xd1;
+const REPLY_THERMAL_MNG_BACKOFF: u32 = 0x7e;
+const RTS_DFAULT_RETRY_LIMIT: u32 = 0x3;
+const RX_INFO_ENERGY_ANT_ABC_IDX: u32 = 0x1;
+const RX_INFO_ENERGY_ANT_A_MSK: u32 = 0xff;
+const RX_INFO_ENERGY_ANT_A_POS: u32 = 0x0;
+const RX_INFO_ENERGY_ANT_B_MSK: u32 = 0xff00;
+const RX_INFO_ENERGY_ANT_B_POS: u32 = 0x8;
+const RX_INFO_ENERGY_ANT_C_MSK: u32 = 0xff0000;
+const RX_INFO_ENERGY_ANT_C_POS: u32 = 0x10;
+const RX_MPDU_RES_STATUS_CRC_OK: u32 = 0x1;
+const RX_MPDU_RES_STATUS_OVERRUN_OK: u32 = 0x2;
+const RX_QUEUE_SIZE_LOG: u32 = 0x8;
+const RX_RB_TIMEOUT: u32 = 0x11;
+const SCAN_ITERATION_COMPLETE: u32 = 0xe7;
+const SCAN_OFFLOAD_PROBE_REQ_SIZE: u32 = 0x200;
+const SCAN_OFFLOAD_REQUEST_CMD: u32 = 0x51;
+const SCAN_PRIORITY_HIGH: u32 = 0x2;
+const SCD_AGGR_SEL: u32 = 0xa02e48;
+const SCD_CHAINEXT_EN: u32 = 0xa02e44;
+const SCD_CONTEXT_MEM_LOWER_BOUND: u32 = 0x600;
+const SCD_DRAM_BASE_ADDR: u32 = 0xa02c08;
+const SCD_EN_CTRL: u32 = 0xa02e54;
+const SCD_GP_CTRL: u32 = 0xa02da8;
+const SCD_GP_CTRL_AUTO_ACTIVE_MODE: u32 = 0x40000;
+const SCD_GP_CTRL_ENABLE_31_QUEUES: u32 = 0x1;
+const SCD_QUEUE_CFG: u32 = 0x1d;
+const SCD_QUEUE_CTX_REG2_FRAME_LIMIT_MSK: u32 = 0x7f0000;
+const SCD_QUEUE_CTX_REG2_FRAME_LIMIT_POS: u32 = 0x10;
+const SCD_QUEUE_CTX_REG2_WIN_SIZE_MSK: u32 = 0x7f;
+const SCD_QUEUE_CTX_REG2_WIN_SIZE_POS: u32 = 0x0;
+const SCD_QUEUE_STTS_REG_MSK: u32 = 0x17f0000;
+const SCD_QUEUE_STTS_REG_POS_ACTIVE: u32 = 0x3;
+const SCD_QUEUE_STTS_REG_POS_SCD_ACT_EN: u32 = 0x13;
+const SCD_QUEUE_STTS_REG_POS_TXF: u32 = 0x0;
+const SCD_QUEUE_STTS_REG_POS_WSL: u32 = 0x4;
+const SCD_SRAM_BASE_ADDR: u32 = 0xa02c00;
+const SCD_TRANS_TBL_MEM_UPPER_BOUND: u32 = 0x808;
+const SCD_TXFACT: u32 = 0xa02c10;
+const SF_FULL_ON: u32 = 0x1;
+const SF_INIT_OFF: u32 = 0x3;
+const SF_LONG_DELAY_AGING_TIMER: u32 = 0xf4240;
+const SF_LONG_DELAY_ON: u32 = 0x0;
+const SF_NUM_SCENARIO: u32 = 0x5;
+const SF_NUM_TIMEOUT_TYPES: u32 = 0x2;
+const SF_W_MARK_LEGACY: u32 = 0x1000;
+const SF_W_MARK_MIMO2: u32 = 0x2000;
+const SF_W_MARK_SCAN: u32 = 0x1000;
+const SKU: u32 = 0x2;
+const STATION_ID: u32 = 0x0;
+const STA_FLG_DRAIN_FLOW: u32 = 0x1000;
+const STA_FLG_FAT_EN_MSK: u32 = 0xc000000;
+const STA_FLG_MIMO_EN_MSK: u32 = 0x30000000;
+const STA_MODE_MODIFY: u32 = 0x1;
+const STA_MODIFY_QUEUES: u32 = 0x80;
+const STA_MODIFY_TID_DISABLE_TX: u32 = 0x2;
+const SZ_AC_QOS: usize = 8;
+const SZ_ADD_STA_CMD_V7: usize = 44;
+const SZ_ALIVE_RESP_V1: usize = 44;
+const SZ_ALIVE_RESP_V2: usize = 64;
+const SZ_ALIVE_RESP_V3: usize = 68;
+const SZ_BC_TBL: usize = 640;
+const SZ_BEACON_FILTER_CMD: usize = 44;
+const SZ_BINDING_CMD_V1: usize = 24;
+const SZ_BT_COEX_CMD: usize = 8;
+const SZ_CMD_HEADER: usize = 4;
+const SZ_CMD_HEADER_WIDE: usize = 8;
+const SZ_DEVICE_POWER_CMD: usize = 4;
+const SZ_DQA_ENABLE_CMD: usize = 4;
+const SZ_ERROR_RESP: usize = 20;
+const SZ_LQ_CMD: usize = 88;
+const SZ_LTR_CONFIG_CMD: usize = 32;
+const SZ_MAC_CTX_CMD: usize = 148;
+const SZ_MAC_POWER_CMD: usize = 40;
+const SZ_MCAST_FILTER_CMD: usize = 12;
+const SZ_NVM_ACCESS_CMD: usize = 8;
+const SZ_NVM_ACCESS_RESP: usize = 8;
+const SZ_PHY_CFG_CMD: usize = 12;
+const SZ_PHY_CONTEXT_CMD: usize = 36;
+const SZ_RB_STATUS: usize = 12;
+const SZ_RM_STA_CMD: usize = 4;
+const SZ_RX_MPDU_RES_START: usize = 4;
+const SZ_RX_PACKET: usize = 8;
+const SZ_RX_PHY_INFO: usize = 68;
+const SZ_SCAN_CHANNEL_CFG_LMAC: usize = 12;
+const SZ_SCAN_CHANNEL_OPT: usize = 4;
+const SZ_SCAN_PROBE_REQ_V1: usize = 528;
+const SZ_SCAN_PROBE_SEGMENT: usize = 4;
+const SZ_SCAN_REQ_LMAC: usize = 764;
+const SZ_SCAN_REQ_TX_CMD: usize = 12;
+const SZ_SCD_TXQ_CFG_CMD: usize = 12;
+const SZ_SF_CFG_CMD: usize = 92;
+const SZ_TFD: usize = 128;
+const SZ_TFD_TB: usize = 6;
+const SZ_TIME_EVENT_CMD: usize = 36;
+const SZ_TIME_EVENT_NOTIF: usize = 24;
+const SZ_TIME_EVENT_RESP: usize = 16;
+const SZ_TIME_QUOTA_CMD_V1: usize = 48;
+const SZ_TIME_QUOTA_DATA_V1: usize = 12;
+const SZ_TX_ANT_CFG_CMD: usize = 4;
+const SZ_TX_CMD: usize = 56;
+const SZ_TX_PATH_FLUSH_CMD_V1: usize = 8;
+const SZ_TX_RESP: usize = 40;
+const T2_V2_START_IMMEDIATELY: u32 = 0x800;
+const TE_BSS_STA_AGGRESSIVE_ASSOC: u32 = 0x0;
+const TE_V2_FRAG_NONE: u32 = 0x0;
+const TE_V2_NOTIF_HOST_EVENT_END: u32 = 0x2;
+const TE_V2_NOTIF_HOST_EVENT_START: u32 = 0x1;
+const TFD_QUEUE_SIZE_BC_DUP: u32 = 0x40;
+const TFD_QUEUE_SIZE_MAX: u32 = 0x100;
+const TID_NON_QOS: u32 = 0x0;
+const TIME_EVENT_CMD: u32 = 0x29;
+const TIME_EVENT_NOTIFICATION: u32 = 0x2a;
+const TIME_QUOTA_CMD: u32 = 0x2c;
+const TLV_UCODE_MAGIC: u32 = 0xa4c5749;
+const TSF_ID_A: u32 = 0x0;
+const TXPATH_FLUSH: u32 = 0x1e;
+const TX_ANT_CONFIGURATION_CMD: u32 = 0x98;
+const TX_CMD: u32 = 0x1c;
+const TX_CMD_FLG_ACK: u32 = 0x8;
+const TX_CMD_FLG_BT_DIS: u32 = 0x1000;
+const TX_CMD_FLG_MH_PAD: u32 = 0x100000;
+const TX_CMD_FLG_SEQ_CTL: u32 = 0x2000;
+const TX_CMD_FLG_STA_RATE: u32 = 0x10;
+const TX_CMD_LIFE_TIME_INFINITE: u32 = 0xffffffff;
+const TX_CMD_OFFLD_PAD: u32 = 0x2000;
+const TX_CRC_SIZE: u32 = 0x4;
+const TX_DELIMITER_SIZE: u32 = 0x4;
+const TX_FIFO_BE: u32 = 0x1;
+const TX_FIFO_BK: u32 = 0x0;
+const TX_FIFO_CMD: u32 = 0x7;
+const TX_FIFO_MCAST: u32 = 0x5;
+const TX_FIFO_VI: u32 = 0x2;
+const TX_FIFO_VO: u32 = 0x3;
+const TX_STATUS_DIRECT_DONE: u32 = 0x2;
+const TX_STATUS_MSK: u32 = 0xff;
+const TX_STATUS_SUCCESS: u32 = 0x1;
+const UCODE_TLV_API_CHANGES_SET: u32 = 0x1d;
+const UCODE_TLV_API_QUOTA_LOW_LATENCY: u32 = 0x26;
+const UCODE_TLV_API_STA_TYPE: u32 = 0x1e;
+const UCODE_TLV_API_WIDE_CMD_HDR: u32 = 0xe;
+const UCODE_TLV_CAPA_BINDING_CDB_SUPPORT: u32 = 0x27;
+const UCODE_TLV_CAPA_CDB_SUPPORT: u32 = 0x28;
+const UCODE_TLV_CAPA_CT_KILL_BY_FW: u32 = 0x4a;
+const UCODE_TLV_CAPA_DQA_SUPPORT: u32 = 0xc;
+const UCODE_TLV_CAPA_DS_PARAM_SET_IE_SUPPORT: u32 = 0x9;
+const UCODE_TLV_CAPA_DYNAMIC_QUOTA: u32 = 0x2c;
+const UCODE_TLV_CAPA_LAR_SUPPORT: u32 = 0x1;
+const UCODE_TLV_CAPA_SOC_LATENCY_SUPPORT: u32 = 0x25;
+const UCODE_TLV_CAPA_ULTRA_HB_CHANNELS: u32 = 0x30;
+const UCODE_TLV_CAPA_UMAC_SCAN: u32 = 0x2;
+const UCODE_TLV_CAPA_WFA_TPC_REP_IE_SUPPORT: u32 = 0xa;
+const UCODE_TLV_DEF_CALIB: u32 = 0x16;
+const UCODE_TLV_ENABLED_CAPABILITIES: u32 = 0x1e;
+const UCODE_TLV_FLAGS: u32 = 0x12;
+const UCODE_TLV_FLAGS_DW_BC_TABLE: u32 = 0x10;
+const UCODE_TLV_NUM_OF_CPU: u32 = 0x1b;
+const UCODE_TLV_N_SCAN_CHANNELS: u32 = 0x1f;
+const UCODE_TLV_PAGING: u32 = 0x20;
+const UCODE_TLV_PHY_SKU: u32 = 0x17;
+const UCODE_TLV_PROBE_MAX_LEN: u32 = 0x6;
+const UCODE_TLV_SEC_INIT: u32 = 0x14;
+const UCODE_TLV_SEC_RT: u32 = 0x13;
+const UCODE_TYPE_INIT: u32 = 0x1;
+const UCODE_TYPE_REGULAR: u32 = 0x0;
+const UNIFIED_SCAN_CHANNEL_PARTIAL: u32 = 0x10000000;
+
+/// if_iwmreg.h's IWM_HOST_INT_TIMEOUT_DEF, a byte.
+const HOST_INT_TIMEOUT_DEF: u8 = 0x40;
+/// sizeof(struct iwm_tlv_ucode_header): what a firmware file begins with.
+const TLV_HEADER: usize = 88;
+/// if_iwmvar.h's IWM_FWDMASEGSZ: a section of firmware is at most this.
+const FWDMASEGSZ: u32 = 196608;
+/// if_iwm.c's IWM_MAX_SCAN_CHANNELS.
+const MAX_SCAN_CHANNELS: u32 = 52;
+/// IWM_NVM_CHANNELS: where the channels' flags begin in the "software" section, in 16-bit words.
+const NVM_CHANNELS_AT: u32 = 32;
+/// if_iwm.c's iwm_sf_full_timeout_def: aging and idle timeouts for each of the five scenarios.
+static SF_FULL_TIMEOUT_DEF: [u32; 10] = [0x190, 0xa0, 0x190, 0xa0, 0x190, 0xa0, 0x190, 0xa0, 0x190, 0xa0];
+/// if_iwm.c's iwm_sf_full_timeout: the same for a station that is associated.
+static SF_FULL_TIMEOUT: [u32; 10] = [2016, 320, 2016, 320, 10016, 2016, 2016, 320, 2016, 320];
+/// if_iwm.c's IWM_FLUSH_WAIT_MS and IWM_POWER_KEEP_ALIVE_PERIOD_SEC; if_iwmvar.h's IWM_TX_RING_HIMARK.
+const FLUSH_WAIT_MS: u32 = 2000;
+const POWER_KEEP_ALIVE_PERIOD_SEC: u32 = 25;
+const TX_RING_HIMARK: u32 = 224;
+/// PCIe's link control and device control 2 registers, from the capability's start, and their bits (pcireg.h).
+const PCIE_LCSR: u16 = 0x10;
+const PCIE_LCSR_ASPM_L1: u16 = 0x0002;
+const PCIE_DCSR2: u16 = 0x28;
+const PCIE_DCSR2_LTREN: u16 = 0x0400;
+
+// if_iwmreg.h's registers that are a function of a channel or a queue.
+
+/// IWM_FH_TCSR_CHNL_TX_CONFIG_REG and IWM_FH_TCSR_CHNL_TX_BUF_STS_REG.
+fn fhTcsrConfig(chnl: u32) -> usize => 0x1d00 + 0x20 * (chnl as usize);
+
+fn fhTcsrBufSts(chnl: u32) -> usize => 0x1d00 + 0x20 * (chnl as usize) + 0x8;
+
+/// IWM_FH_TSSR_TX_STATUS_REG_MSK_CHNL_IDLE.
+fn fhTssrIdle(chnl: u32) -> u32 => (1u32 << chnl) << 16;
+
+/// IWM_FH_MEM_CBBC_QUEUE: where a queue's ring is told.
+fn fhCbbcQueue(qid: u32) -> usize {
+    if (qid < 16) {
+        return 0x19d0 + 4 * (qid as usize);
+    }
+    if (qid < 20) {
+        return 0x1bf0 + 4 * ((qid - 16) as usize);
+    }
+    return 0x1b20 + 4 * ((qid - 20) as usize);
+}
+
+/// IWM_FH_SRVC_CHNL_SRAM_ADDR_REG, IWM_FH_TFDIB_CTRL0_REG, IWM_FH_TFDIB_CTRL1_REG.
+fn fhSrvcSramAddr(chnl: u32) -> usize => 0x19c8 + ((chnl - 9) as usize) * 4;
+
+fn fhTfdibCtrl0(chnl: u32) -> usize => 0x1900 + 0x8 * (chnl as usize);
+
+fn fhTfdibCtrl1(chnl: u32) -> usize => 0x1900 + 0x8 * (chnl as usize) + 0x4;
+
+/// IWM_SCD_QUEUE_STATUS_BITS, IWM_SCD_QUEUE_RDPTR, IWM_SCD_CONTEXT_QUEUE_OFFSET (IWM_SCD_BASE is 0xa02c00).
+fn scdQueueStatus(qid: u32) -> u32 => if (qid < 20) 0xa02c00 + 0x10c + qid * 4 else 0xa02c00 + 0x334 + qid * 4;
+
+fn scdQueueRdptr(qid: u32) -> u32 => if (qid < 20) 0xa02c00 + 0x68 + qid * 4 else 0xa02c00 + 0x2b4 + qid * 4;
+
+fn scdContextQueue(qid: u32) -> u32 => SCD_CONTEXT_MEM_LOWER_BOUND + qid * 8;
+
+
+// ---- This driver's own sizes ----
+
+/// iwm(4)'s IWM_RX_RING_COUNT, IWM_RBUF_SIZE, IWM_TX_RING_COUNT, IWM_MAX_QUEUES, IWM_ICT_SIZE.
+const RX_RING_COUNT: u32 = 256;
+const RBUF_SIZE: usize = 4096;
+const TX_RING_COUNT: u32 = 256;
+const MAX_QUEUES: usize = 31;
+const ICT_SIZE: usize = 4096;
+const ICT_COUNT: u32 = 1024;
+const ICT_PADDR_SHIFT: u32 = 12;
+/// The receive buffers come sixteen to a dma_alloc.
+const RX_PER_CHUNK: u32 = 16;
+const RX_CHUNK: usize = 65536;
+const RX_CHUNKS: usize = 16;
+/// One ring of transmit descriptors (256 of SZ_TFD bytes).
+const TFD_RING: usize = 32768;
+/// The firmware goes to the chip in pieces of at most this (IWM_FH_MEM_TB_MAX_LENGTH), through this much memory.
+const FW_PIECE: usize = 0x20000;
+/// The calibration results kept between the two programs (iwm(4) keeps each in memory of its own).
+const PHY_DB_SIZE: usize = 65536;
+const PHY_DB_ENTRIES: usize = 20;
+/// A command with its header, and an answer, fit in a receive buffer's size.
+const CMD_MAX: usize = 4096;
+const SCHED_SIZE: usize = 20480; // 31 tables of SZ_BC_TBL bytes, a page multiple
+
+/// How long each wait may take, in milliseconds (iwm(4) sleeps a second for a piece of firmware, for the firmware's
+/// first word and for a command's answer, and two for the calibration).
+const WAIT_PIECE_MS: u32 = 1000;
+const WAIT_ALIVE_MS: u32 = 1000;
+const WAIT_CMD_MS: u32 = 2000;
+const WAIT_CALIB_MS: u32 = 5000;
+const MS: u64 = 1000000;
+
+/// The firmware's name under /lib/firmware (iwm_attach's sc_fwname).
+const FW_NAME: StringView = "iwm-3160-17\0";
+
+/// What stopped the chip (Shared.dead).
+const DEAD_FW: u32 = 1;
+const DEAD_HW: u32 = 2;
+const DEAD_RFKILL: u32 = 3;
+
+/// The calibration notifications a start waits for (iwm(4)'s IWM_INIT_COMPLETE and IWM_CALIB_COMPLETE).
+const INIT_COMPLETE: u32 = 1;
+const CALIB_COMPLETE: u32 = 2;
+
+// ---- State ----
+
+/// A piece of DMA memory.
+struct Dma {
+    va: *mut u8;
+    pa: u64;
+    size: usize;
+}
+
+@constant
+fn noDma() -> Dma => Dma { va: 0 as *mut u8, pa: 0, size: 0 };
+
+/// One of the firmware file's programs: where each of its sections is in the file and where it goes in the chip.
+struct Image {
+    count: u32;
+    addr: [u32; 16];
+    at: [u32; 16];
+    len: [u32; 16];
+}
+
+@constant
+fn noImage() -> Image => Image { count: 0, addr: [0; 16], at: [0; 16], len: [0; 16] };
+
+/// What the firmware file says of itself (iwm_read_firmware).
+struct FwInfo {
+    init: Image;
+    regular: Image;
+    major: u32;
+    flags: u32;    // IWM_UCODE_TLV_FLAGS, the first word
+    api: u32;      // IWM_UCODE_TLV_API_CHANGES_SET, word 0
+    api1: u32;     // ... and word 1
+    capa: [u32; 4]; // IWM_UCODE_TLV_ENABLED_CAPABILITIES, words 0 to 3
+    phyConfig: u32; // IWM_UCODE_TLV_PHY_SKU
+    scanChannels: u32;
+    probeMax: u32;
+    cpus: u32;
+    paging: bool;
+    /// IWM_UCODE_TLV_DEF_CALIB for the init and the regular program: flow and event triggers, as in the file.
+    calibFlow: [u32; 2];
+    calibEvent: [u32; 2];
+}
+
+@constant
+fn noFwInfo() -> FwInfo => FwInfo {
+    init: noImage(), regular: noImage(), major: 0, flags: 0, api: 0, api1: 0, capa: [0; 4], phyConfig: 0, scanChannels: 40,
+    probeMax: 0, cpus: 1, paging: false, calibFlow: [0; 2], calibEvent: [0; 2],
+};
+
+/// What the chip's own memory says (iwm_parse_nvm_data): its address, and the channels it may use.
+struct Nvm {
+    read: bool;
+    mac: [u8; 6];
+    version: u16;
+    band5: bool;
+    /// The channels of iwm(4)'s iwm_nvm_channels that are valid, in its order, and how many.
+    channels: [u8; 39];
+    count: u32;
+}
+
+@constant
+fn noNvm() -> Nvm => Nvm { read: false, mac: [0; 6], version: 0, band5: false, channels: [0; 39], count: 0 };
+
+/// What only the thread that starts and commands the chip touches, under the device's mutex.
+struct Ctl {
+    /// The chip runs the regular program and takes commands.
+    started: bool;
+    /// The chip was reset and powered since it was last stopped (iwm_start_hw): stopping it has something to stop.
+    powered: bool;
+    /// Its DMA was set up since then (iwm_nic_init): whether it stopped decides whether its memory may be freed.
+    dma: bool;
+    /// iwm(4)'s sc_nic_locks: how many holders asked the chip to stay awake.
+    nicLocks: u32;
+    /// The command ring's next place.
+    cmdCur: u32;
+    /// Which program runs: 0 the init one, 1 the regular one (the index of FwInfo's calibration triggers).
+    program: u32;
+    fw: FwInfo;
+    nvm: Nvm;
+    /// PCIe LTR is on for the device (iwm_apm_config).
+    ltr: bool;
+    /// The antenna the last scan asked with (iwm(4)'s sc_scan_last_antenna).
+    scanAntenna: u32;
+    registered: bool;
+    /// The network the chip is tuned to, and how far the firmware was told of it.
+    bss: Bss;
+    /// The layer has the adapter's address (wlan_address answered 0). Until it has, each start tells it again: a
+    /// refusal for want of memory is not for ever.
+    addressed: bool;
+    /// A stop that could not see every DMA channel idle, and none since that did: the chip may still write the
+    /// driver's memory, whatever the later stops find to do. Remove keeps the memory then.
+    unstopped: bool;
+}
+
+/// One calibration result: where it is in the phy db's memory.
+struct PhyEntry {
+    at: u32;
+    len: u32;
+}
+
+/// What the interrupt shares with that thread, under the device's spin lock.
+struct Shared {
+    /// The interrupt may touch the device: from probe's end to remove's start.
+    live: bool;
+    /// The receive ring is programmed: what the chip reports may be read.
+    rxOn: bool;
+    /// iwm(4)'s sc_intmask, IWM_FLAG_USE_ICT and ict_cur.
+    intMask: u32;
+    useIct: bool;
+    ictCur: u32;
+    rxCur: u32;
+    /// A piece of firmware arrived in the chip (sc_fw_chunk_done).
+    pieceDone: bool;
+    /// The firmware's first word (sc_uc): it came, whether it says all is well, and where its scheduler's memory is.
+    alive: bool;
+    aliveOk: bool;
+    aliveLen: u32;
+    schedBase: u32;
+    /// INIT_COMPLETE | CALIB_COMPLETE as they come (sc_init_complete).
+    initDone: u32;
+    /// The command that waits for its answer: its place in the ring, or TX_RING_COUNT for none.
+    cmdIdx: u32;
+    cmdDone: bool;
+    cmdFailed: bool;
+    /// The answer's length in the answer's memory, the packet's first word included.
+    respLen: u32;
+    /// The calibration results: their memory's fill, and each one's place (cfg, nch, then nine and nine by group).
+    phyFill: u32;
+    phy: [PhyEntry; 20];
+    phyLost: bool;
+    /// The last frame's radio report (sc_last_phy_info): its channel and its strength in dBm, and whether it is one.
+    phyChannel: u8;
+    phyRssi: i32;
+    phyOk: bool;
+    /// The scan that runs: the layer's index for this adapter, and the scan's id.
+    scanning: bool;
+    scanId: u32;
+    wlan: u32;
+    wlanOk: bool;
+    /// The regular program runs: the radio switch going off stops the chip.
+    regular: bool;
+    /// Why the chip stopped (DEAD_*), 0 while it runs.
+    dead: u32;
+    /// Counters, for the log.
+    frames: u64;
+    unknown: u32;
+    /// The data queue (TXQ): the firmware has a station to send to; the next place, the oldest place not yet
+    /// reported, and how many lie between (iwm(4)'s ring->cur, ring->tail, ring->queued).
+    txOn: bool;
+    txCur: u32;
+    txTail: u32;
+    txQueued: u32;
+    /// The rate of a frame that names its own, and whether the scheduler counts in words (the firmware's flag).
+    txRate: u32;
+    bcDw: bool;
+    txSent: u64;
+    txFailed: u64;
+    txRefused: u64;
+    /// The network whose beacons are watched, and its last: see noteBeacon.
+    track: bool;
+    bssid: [u8; 6];
+    bcnSeen: bool;
+    bcnTsf: u64;
+    bcnStamp: u32;
+    bcnRssi: i32;
+    dtimCount: u8;
+    dtimPeriod: u8;
+    /// The chip's clock at the last radio report (iwm_rx_phy_info's system_timestamp).
+    phyStamp: u32;
+    /// The time asked for to join in (iwm(4)'s IWM_FLAG_TE_ACTIVE and sc_time_event_uid).
+    teActive: bool;
+    teUid: u32;
+}
+
+/// One device. Everything but the locks' contents is set by probe before the interrupt or a scan can run, and only
+/// read after.
+struct Iwm {
+    pdev: *mut pci_device;
+    bar: usize;
+    hwRev: u32;
+    vector: i32;
+    /// PCIe capability's offset in configuration space.
+    pcie: u8;
+    fwBuf: Dma;   // a piece of firmware on its way
+    kw: Dma;      // the chip's "keep warm" page
+    ict: Dma;     // the interrupt cause table
+    sched: Dma;   // the scheduler's byte count tables
+    rxRing: Dma;  // 256 descriptors, then (a page on) the status
+    rxBuf: [Dma; 16];
+    txRing: [Dma; 31];
+    txBuf: [Dma; 2]; // the data queue's frames, TX_SLOT bytes a place
+    cmd: Dma;     // the command on its way
+    resp: Dma;    // its answer
+    phyDb: Dma;   // the calibration results
+    ctl: Box<Mutex<Ctl>, KernelHeap>;
+    shared: Box<IrqSpinLock<Shared>, KernelHeap>;
+}
+
+// ---- Registers ----
+
+/// A 32-bit register.
+/// Safety: `a.bar` is BAR0, mapped by probe before any caller can run and unmapped only after the interrupt and the
+/// adapter are gone; `off` is a register of if_iwmreg.h, inside the BAR.
+@context(irq)
+fn rd32(a: borrow Iwm, off: usize) -> u32 => unsafe { ((a.bar + off) as *u32).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn wr32(a: borrow Iwm, off: usize, v: u32) {
+    unsafe { ((a.bar + off) as *mut u32).writeVolatile(v); }
+}
+
+/// An 8-bit register (iwm(4)'s IWM_WRITE_1).
+/// Safety: as rd32.
+@context(irq)
+fn wr8(a: borrow Iwm, off: usize, v: u8) {
+    unsafe { ((a.bar + off) as *mut u8).writeVolatile(v); }
+}
+
+@context(irq)
+fn setBits(a: borrow Iwm, off: usize, bits: u32) {
+    wr32(a, off, rd32(a, off) | bits);
+}
+
+@context(irq)
+fn clearBits(a: borrow Iwm, off: usize, bits: u32) {
+    wr32(a, off, rd32(a, off) & ~bits);
+}
+
+/// Spins `us` microseconds.
+/// Safety: udelay touches no memory and is usable in any context (timer.h).
+@context(irq)
+fn delay(us: u64) {
+    unsafe { udelay(us); }
+}
+
+/// Sleeps a millisecond.
+/// Safety: thread context, no spin lock held: every caller is the thread that starts or commands the chip.
+fn sleepMs() {
+    unsafe { thread_sleep_ns(MS); }
+}
+
+/// iwm_poll_bit: waits up to `us` microseconds, ten at a time, for `reg` to read `bits` under `mask`.
+fn pollBit(a: borrow Iwm, reg: usize, bits: u32, mask: u32, us: u32) -> bool {
+    var left = us;
+    while (true) {
+        if ((rd32(a, reg) & mask) == (bits & mask)) {
+            return true;
+        }
+        if (left < 10) {
+            return false;
+        }
+        left -= 10;
+        delay(10);
+    }
+    return false;
+}
+
+/// The device's name, for the log.
+/// Safety: `a.pdev` is the live device; its name is terminated (device.h).
+fn nameOf(a: borrow Iwm) -> *CChar => unsafe { Pci.nameOf(a.pdev) };
+
+// ---- Bytes: everything the chip and its firmware read and write is little-endian ----
+
+@context(irq)
+fn le16(b: Slice<u8>, at: usize) -> u16 => (b[at] as u16) | ((b[at + 1] as u16) << 8);
+
+@context(irq)
+fn le32(b: Slice<u8>, at: usize) -> u32 =>
+    (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24);
+
+@context(irq)
+fn put16(b: SliceMut<u8>, at: usize, v: u16) {
+    b[at] = truncate<u8>(v);
+    b[at + 1] = truncate<u8>(v >> 8);
+}
+
+@context(irq)
+fn put32(b: SliceMut<u8>, at: usize, v: u32) {
+    b[at] = truncate<u8>(v);
+    b[at + 1] = truncate<u8>(v >> 8);
+    b[at + 2] = truncate<u8>(v >> 16);
+    b[at + 3] = truncate<u8>(v >> 24);
+}
+
+/// A piece of DMA memory as bytes.
+/// Safety: `va` and `size` are a Dma's, which was filled by allocDma and stays until freeDma, which runs when neither the interrupt nor a scan
+/// can. Who reads and who writes which piece when is the driver's order: the thread that commands the chip writes
+/// the command and reads the answer once the interrupt, which wrote it under the lock, has said it is whole.
+@context(irq)
+fn mem(va: *mut u8, size: usize) -> SliceMut<static, u8> => unsafe { SliceMut.fromRaw(va, size) };
+
+/// `size` bytes of such memory from byte `at` on.
+///
+/// Safety: the caller's `at + size` is within what was allocated at `va`, which lives until the driver is removed.
+@context(irq)
+fn memAt(va: *mut u8, at: usize, size: usize) -> SliceMut<static, u8> =>
+    unsafe { SliceMut.fromRaw((va as usize + at) as *mut u8, size) };
+
+fn hi32(v: u64) -> u32 => truncate<u32>(v >> 32);
+
+fn lo32(v: u64) -> u32 => truncate<u32>(v);
+
+// ---- The chip's inner registers and memory (iwm_nic_lock, iwm_read_prph, iwm_write_prph, iwm_write_mem) ----
+
+/// iwm_nic_lock: asks the chip to stay awake so that its inner registers answer; holders nest. False when it does
+/// not wake.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn nicLock(a: borrow Iwm, c: borrow mut Ctl) -> bool {
+    if (c.nicLocks > 0) {
+        c.nicLocks += 1;
+        return true;
+    }
+    setBits(a, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+    if (pollBit(
+        a, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_VAL_MAC_ACCESS_EN,
+        CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY | CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP, 150000,
+    )) {
+        c.nicLocks = 1;
+        return true;
+    }
+    unsafe { klog(KLOG_ERROR, "iwm: %s: the chip does not wake\0".ptr as *CChar, nameOf(a)); }
+    return false;
+}
+
+/// iwm_nic_unlock.
+fn nicUnlock(a: borrow Iwm, c: borrow mut Ctl) {
+    if (c.nicLocks > 0) {
+        c.nicLocks -= 1;
+        if (c.nicLocks == 0) {
+            clearBits(a, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+        }
+    }
+}
+
+/// iwm_read_prph: the caller holds the chip awake.
+fn prphRead(a: borrow Iwm, addr: u32) -> u32 {
+    wr32(a, HBUS_TARG_PRPH_RADDR, (addr & 0x000fffff) | (3 << 24));
+    return rd32(a, HBUS_TARG_PRPH_RDAT);
+}
+
+/// iwm_write_prph: the caller holds the chip awake.
+fn prphWrite(a: borrow Iwm, addr: u32, v: u32) {
+    wr32(a, HBUS_TARG_PRPH_WADDR, (addr & 0x000fffff) | (3 << 24));
+    wr32(a, HBUS_TARG_PRPH_WDAT, v);
+}
+
+/// iwm_set_bits_mask_prph: keeps `mask` of the register and sets `bits`. False when the chip does not wake.
+fn prphSetMask(a: borrow Iwm, c: borrow mut Ctl, reg: u32, bits: u32, mask: u32) -> bool {
+    if (!nicLock(a, mut c)) {
+        return false;
+    }
+    prphWrite(a, reg, (prphRead(a, reg) & mask) | bits);
+    nicUnlock(a, mut c);
+    return true;
+}
+
+fn prphSet(a: borrow Iwm, c: borrow mut Ctl, reg: u32, bits: u32) -> bool => prphSetMask(a, mut c, reg, bits, 0xffffffff);
+
+fn prphClear(a: borrow Iwm, c: borrow mut Ctl, reg: u32, bits: u32) -> bool => prphSetMask(a, mut c, reg, 0, ~bits);
+
+/// iwm_write_mem with no data: `words` zero words into the chip's memory from `addr`. False when it does not wake.
+fn memZero(a: borrow Iwm, c: borrow mut Ctl, addr: u32, words: u32) -> bool {
+    if (!nicLock(a, mut c)) {
+        return false;
+    }
+    wr32(a, HBUS_TARG_MEM_WADDR, addr); // the address counts up by itself
+    for (i in 0..words) {
+        wr32(a, HBUS_TARG_MEM_WDAT, 0);
+    }
+    nicUnlock(a, mut c);
+    return true;
+}
+
+/// iwm_write_mem32.
+fn memWrite(a: borrow Iwm, c: borrow mut Ctl, addr: u32, v: u32) -> bool {
+    if (!nicLock(a, mut c)) {
+        return false;
+    }
+    wr32(a, HBUS_TARG_MEM_WADDR, addr);
+    wr32(a, HBUS_TARG_MEM_WDAT, v);
+    nicUnlock(a, mut c);
+    return true;
+}
+
+// ---- Interrupts (iwm_enable_interrupts, iwm_disable_interrupts, iwm_ict_reset) ----
+
+/// Sets what may interrupt, for the handler to restore when it is through.
+fn intMask(a: borrow Iwm, mask: u32) {
+    var guard = a.shared.lock();
+    let s = guard.data();
+    s.intMask = mask;
+    wr32(a, CSR_INT_MASK, mask);
+}
+
+/// iwm_disable_interrupts: nothing may interrupt, and what was pending is acknowledged.
+fn intOff(a: borrow Iwm) {
+    var guard = a.shared.lock();
+    let s = guard.data();
+    s.intMask = 0;
+    wr32(a, CSR_INT_MASK, 0);
+    wr32(a, CSR_INT, 0xffffffff);
+    wr32(a, CSR_FH_INT_STATUS, 0xffffffff);
+}
+
+/// iwm_ict_reset: the chip writes its interrupts' causes into a table in memory from now on, and the handler reads
+/// them there; then everything may interrupt.
+fn ictReset(a: borrow Iwm) {
+    var guard = a.shared.lock();
+    let s = guard.data();
+    s.intMask = 0;
+    wr32(a, CSR_INT_MASK, 0);
+    wr32(a, CSR_INT, 0xffffffff);
+    wr32(a, CSR_FH_INT_STATUS, 0xffffffff);
+    mem(a.ict.va, a.ict.size).fill(0);
+    s.ictCur = 0;
+    wr32(
+        a, CSR_DRAM_INT_TBL_REG,
+        CSR_DRAM_INT_TBL_ENABLE | CSR_DRAM_INIT_TBL_WRAP_CHECK | CSR_DRAM_INIT_TBL_WRITE_POINTER |
+            truncate<u32>(a.ict.pa >> ICT_PADDR_SHIFT),
+    );
+    s.useIct = true;
+    wr32(a, CSR_INT, 0xffffffff);
+    s.intMask = CSR_INI_SET_MASK;
+    wr32(a, CSR_INT_MASK, CSR_INI_SET_MASK);
+}
+
+/// iwm_check_rfkill: whether the machine's radio switch is off.
+fn rfkill(a: borrow Iwm) -> bool => (rd32(a, CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW) == 0;
+
+// ---- Power (iwm_set_hw_ready, iwm_prepare_card_hw, iwm_apm_config, iwm_apm_init, iwm_apm_stop) ----
+
+/// iwm_set_hw_ready.
+fn setHwReady(a: borrow Iwm) -> bool {
+    setBits(a, CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY);
+    let ready = pollBit(
+        a, CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY, 50,
+    );
+    if (ready) {
+        setBits(a, CSR_MBOX_SET_REG, CSR_MBOX_SET_REG_OS_ALIVE);
+    }
+    return ready;
+}
+
+/// iwm_prepare_card_hw: takes the chip from whatever else in the machine holds it. False after its 1.75 seconds.
+fn prepareCardHw(a: borrow Iwm) -> bool {
+    if (setHwReady(a)) {
+        return true;
+    }
+    setBits(a, CSR_DBG_LINK_PWR_MGMT_REG, CSR_RESET_LINK_PWR_MGMT_DISABLED);
+    delay(1000);
+    var t: u32 = 0;
+    for (tries in 0..10u32) {
+        setBits(a, CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_PREPARE);
+        while (true) {
+            if (setHwReady(a)) {
+                return true;
+            }
+            delay(200);
+            t += 200;
+            if (t >= 150000) {
+                break;
+            }
+        }
+        // 25 ms, asleep: this is a thread.
+        for (i in 0..25u32) {
+            sleepMs();
+        }
+    }
+    return false;
+}
+
+/// iwm_apm_config: the PCIe link's power states, as the firmware set the link up.
+/// Safety: `a.pdev` is the live device; configuration space reads take the bus's lock and do not sleep.
+fn apmConfig(a: borrow Iwm, c: borrow mut Ctl) {
+    let lctl = unsafe { pci_cfg_read16(a.pdev as *pci_device, a.pcie as u16 + PCIE_LCSR) };
+    if ((lctl & PCIE_LCSR_ASPM_L1) != 0) {
+        setBits(a, CSR_GIO_REG, CSR_GIO_REG_VAL_L0S_ENABLED);
+    } else {
+        clearBits(a, CSR_GIO_REG, CSR_GIO_REG_VAL_L0S_ENABLED);
+    }
+    let dcsr2 = unsafe { pci_cfg_read16(a.pdev as *pci_device, a.pcie as u16 + PCIE_DCSR2) };
+    c.ltr = (dcsr2 & PCIE_DCSR2_LTREN) != 0;
+}
+
+/// iwm_apm_init, for the 7000 family with the 3160's host_interrupt_operation_mode. False when the chip's clock does
+/// not settle or it does not wake.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn apmInit(a: borrow Iwm, c: borrow mut Ctl) -> bool {
+    setBits(a, CSR_GIO_CHICKEN_BITS, CSR_GIO_CHICKEN_BITS_REG_BIT_DIS_L0S_EXIT_TIMER);
+    setBits(a, CSR_GIO_CHICKEN_BITS, CSR_GIO_CHICKEN_BITS_REG_BIT_L1A_NO_L0S_RX);
+    setBits(a, CSR_DBG_HPET_MEM_REG, CSR_DBG_HPET_MEM_REG_VAL);
+    setBits(a, CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_HAP_WAKE_L1A);
+    apmConfig(a, mut c);
+    // "Initialization complete": the chip goes from D0U* to D0A*; then its clock settles.
+    setBits(a, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+    if (!pollBit(
+        a, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000,
+    )) {
+        unsafe { klog(KLOG_ERROR, "iwm: %s: the chip's clock does not settle\0".ptr as *CChar, nameOf(a)); }
+        return false;
+    }
+    // The 3160 and 7260: the oscillator counts the wake-up time for L1 exit. Read twice, set, read twice, as the
+    // hardware likes it (iwm_apm_init's comment).
+    if (nicLock(a, mut c)) {
+        let _ = prphRead(a, OSC_CLK);
+        let _ = prphRead(a, OSC_CLK);
+        nicUnlock(a, mut c);
+    }
+    if (!prphSet(a, mut c, OSC_CLK, OSC_CLK_FORCE_CONTROL)) {
+        return false;
+    }
+    if (nicLock(a, mut c)) {
+        let _ = prphRead(a, OSC_CLK);
+        let _ = prphRead(a, OSC_CLK);
+        nicUnlock(a, mut c);
+    }
+    // The DMA clock, then L1-Active off, then the radio switch's interrupt in the APMG is cleared.
+    if (nicLock(a, mut c)) {
+        prphWrite(a, APMG_CLK_EN_REG, APMG_CLK_VAL_DMA_CLK_RQT);
+        nicUnlock(a, mut c);
+    }
+    delay(20);
+    if (!prphSet(a, mut c, APMG_PCIDEV_STT_REG, APMG_PCIDEV_STT_VAL_L1_ACT_DIS)) {
+        return false;
+    }
+    if (nicLock(a, mut c)) {
+        prphWrite(a, APMG_RTC_INT_STT_REG, APMG_RTC_INT_STT_RFKILL);
+        nicUnlock(a, mut c);
+    }
+    return true;
+}
+
+/// iwm_apm_stop.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn apmStop(a: borrow Iwm) {
+    setBits(a, CSR_DBG_LINK_PWR_MGMT_REG, CSR_RESET_LINK_PWR_MGMT_DISABLED);
+    setBits(a, CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_PREPARE | CSR_HW_IF_CONFIG_REG_ENABLE_PME);
+    delay(1000);
+    clearBits(a, CSR_DBG_LINK_PWR_MGMT_REG, CSR_RESET_LINK_PWR_MGMT_DISABLED);
+    delay(5000);
+    // The chip's bus-master DMA stops; then it leaves D0A*.
+    setBits(a, CSR_RESET, CSR_RESET_REG_FLAG_STOP_MASTER);
+    if (!pollBit(a, CSR_RESET, CSR_RESET_REG_FLAG_MASTER_DISABLED, CSR_RESET_REG_FLAG_MASTER_DISABLED, 100)) {
+        unsafe { klog(KLOG_WARN, "iwm: %s: the chip's DMA did not stop in time\0".ptr as *CChar, nameOf(a)); }
+    }
+    clearBits(a, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+}
+
+/// iwm_start_hw: the chip is taken, reset and powered. 0, or an errno.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn startHw(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    if (!prepareCardHw(a)) {
+        unsafe { klog(KLOG_ERROR, "iwm: %s: the chip is not ready\0".ptr as *CChar, nameOf(a)); }
+        return -ETIMEDOUT;
+    }
+    wr32(a, CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
+    delay(5000);
+    c.powered = true;
+    if (!apmInit(a, mut c)) {
+        return -EIO;
+    }
+    // iwm_enable_rfkill_int: only the radio switch may interrupt until the firmware is loaded.
+    intMask(a, CSR_INT_BIT_RF_KILL);
+    return 0;
+}
+
+/// iwm_disable_rx_dma: the receive channel stops.
+fn rxDmaOff(a: borrow Iwm, c: borrow mut Ctl) {
+    if (nicLock(a, mut c)) {
+        wr32(a, FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
+        for (tries in 0..1000u32) {
+            if ((rd32(a, FH_MEM_RSSR_RX_STATUS_REG) & FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE) != 0) {
+                break;
+            }
+            delay(10);
+        }
+        nicUnlock(a, mut c);
+    }
+}
+
+/// The CPU's stores to a piece of DMA memory are ordered before the register write that follows and tells the chip
+/// to read it (dma.h: coherent memory needs no copy, and the write to the chip's register is no barrier by itself
+/// on every machine).
+///
+/// Safety: the device is live for as long as its state is, and the piece is the driver's own allocation.
+fn ordered(a: borrow Iwm, d: borrow Dma) {
+    unsafe { dma_sync_for_device(Pci.deviceOf(a.pdev), d.pa, d.size, DMA_BIDIRECTIONAL); }
+}
+
+/// iwm_stop_device: every DMA channel stopped, the rings as they were made, the chip in its low power state and
+/// reset. Whether its memory may be freed: every transmit channel was seen idle, by this stop or, with no DMA set up
+/// since, by the one before. A stop that did not see it is remembered (`unstopped`) by the stops that follow, which
+/// find the chip powered down and nothing to ask: memory the chip may still write must not be freed.
+fn stopDevice(a: borrow Iwm, c: borrow mut Ctl) -> bool {
+    var idle = true;
+    if (!c.powered) {
+        // Never started, or stopped already: there is nothing in the chip to stop.
+        intOff(a);
+        c.started = false;
+        c.bss = noBss();
+        return !c.unstopped;
+    }
+    {
+        var guard = a.shared.lock();
+        let s = guard.data();
+        s.intMask = 0;
+        wr32(a, CSR_INT_MASK, 0);
+        wr32(a, CSR_INT, 0xffffffff);
+        wr32(a, CSR_FH_INT_STATUS, 0xffffffff);
+        s.useIct = false;
+        s.regular = false;
+        s.rxOn = false;
+        s.rxCur = 0;
+        s.cmdIdx = TX_RING_COUNT;
+        // The data queue is empty again, and no frame is taken until a join.
+        s.txOn = false;
+        s.txCur = 0;
+        s.txTail = 0;
+        s.txQueued = 0;
+        s.teActive = false;
+        s.track = false;
+    }
+    c.bss = noBss(); // the firmware that knew the network is no more
+    if (nicLock(a, mut c)) {
+        prphWrite(a, SCD_TXFACT, 0); // the scheduler off
+        for (chnl in 0..FH_TCSR_CHNL_NUM) {
+            wr32(a, fhTcsrConfig(chnl), 0);
+            var stopped = false;
+            for (tries in 0..200u32) {
+                if ((rd32(a, FH_TSSR_TX_STATUS_REG) & fhTssrIdle(chnl)) != 0) {
+                    stopped = true;
+                    break;
+                }
+                delay(20);
+            }
+            idle = idle && stopped;
+        }
+        nicUnlock(a, mut c);
+    } else {
+        idle = false;
+    }
+    rxDmaOff(a, mut c);
+    // iwm_reset_rx_ring, iwm_reset_tx_ring: the status and the descriptors cleared, the rings at their start.
+    mem(a.rxRing.va, a.rxRing.size)[RBUF_SIZE..2 * RBUF_SIZE].fill(0);
+    for (q in 0..MAX_QUEUES) {
+        mem(a.txRing[q].va, a.txRing[q].size).fill(0);
+    }
+    c.cmdCur = 0;
+    if (nicLock(a, mut c)) {
+        prphWrite(a, APMG_CLK_DIS_REG, APMG_CLK_VAL_DMA_CLK_RQT); // the DMA clocks off
+        nicUnlock(a, mut c);
+    }
+    delay(5);
+    clearBits(a, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+    c.nicLocks = 0;
+    apmStop(a);
+    wr32(a, CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET); // the chip's processor
+    delay(5000);
+    intOff(a);
+    let _ = prepareCardHw(a);
+    c.started = false;
+    if (idle) {
+        c.unstopped = false; // every channel answered: whatever an earlier stop left running has stopped
+    } else if (c.dma) {
+        c.unstopped = true;
+    }
+    c.powered = false;
+    c.dma = false;
+    return !c.unstopped;
+}
+
+// ---- The rings as the chip is told of them (iwm_nic_config, iwm_nic_rx_legacy_init, iwm_nic_tx_init, iwm_nic_init) ----
+
+/// Where receive buffer `i` is, for the chip and for the driver.
+@context(irq)
+fn rxBufPa(a: borrow Iwm, i: u32) -> u64 =>
+    a.rxBuf[(i / RX_PER_CHUNK) as usize].pa + ((i % RX_PER_CHUNK) as u64) * (RBUF_SIZE as u64);
+
+@context(irq)
+fn rxBufAt(i: u32) -> usize => ((i % RX_PER_CHUNK) as usize) * RBUF_SIZE;
+
+/// iwm_nic_config: the radio's kind, from the firmware file, and the chip's step, into the interface register.
+fn nicConfig(a: borrow Iwm, c: borrow mut Ctl) {
+    let phy = c.fw.phyConfig;
+    let radioType = (phy & FW_PHY_CFG_RADIO_TYPE) >> FW_PHY_CFG_RADIO_TYPE_POS;
+    let radioStep = (phy & FW_PHY_CFG_RADIO_STEP) >> FW_PHY_CFG_RADIO_STEP_POS;
+    let radioDash = (phy & FW_PHY_CFG_RADIO_DASH) >> FW_PHY_CFG_RADIO_DASH_POS;
+    var v: u32 = ((a.hwRev & 0x000000c) >> 2) << CSR_HW_IF_CONFIG_REG_POS_MAC_STEP; // IWM_CSR_HW_REV_STEP
+    v |= (a.hwRev & 0x0000003) << CSR_HW_IF_CONFIG_REG_POS_MAC_DASH;                 // IWM_CSR_HW_REV_DASH
+    v |= radioType << CSR_HW_IF_CONFIG_REG_POS_PHY_TYPE;
+    v |= radioStep << CSR_HW_IF_CONFIG_REG_POS_PHY_STEP;
+    v |= radioDash << CSR_HW_IF_CONFIG_REG_POS_PHY_DASH;
+    let mask = CSR_HW_IF_CONFIG_REG_MSK_MAC_DASH | CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP |
+        CSR_HW_IF_CONFIG_REG_MSK_PHY_STEP | CSR_HW_IF_CONFIG_REG_MSK_PHY_DASH | CSR_HW_IF_CONFIG_REG_MSK_PHY_TYPE |
+        CSR_HW_IF_CONFIG_REG_BIT_RADIO_SI | CSR_HW_IF_CONFIG_REG_BIT_MAC_SI;
+    wr32(a, CSR_HW_IF_CONFIG_REG, (rd32(a, CSR_HW_IF_CONFIG_REG) & ~mask) | v);
+    // The chip is not reset by an early loss of PCIe power (iwm_nic_config's workaround).
+    let _ = prphSetMask(
+        a, mut c, APMG_PS_CTRL_REG, APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS, ~APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS,
+    );
+}
+
+/// iwm_nic_rx_legacy_init: every descriptor names its buffer, and the chip is told where the ring and its status
+/// are. False when the chip does not wake.
+fn nicRxInit(a: borrow Iwm, c: borrow mut Ctl) -> bool {
+    let ring = mem(a.rxRing.va, a.rxRing.size);
+    for (i in 0..RX_RING_COUNT) {
+        put32(ring, (i as usize) * 4, truncate<u32>(rxBufPa(a, i) >> 8)); // iwm_rx_addbuf
+    }
+    ring[RBUF_SIZE..2 * RBUF_SIZE].fill(0);
+    rxDmaOff(a, mut c);
+    if (!nicLock(a, mut c)) {
+        return false;
+    }
+    wr32(a, FH_MEM_RCSR_CHNL0_RBDCB_WPTR, 0);
+    wr32(a, FH_MEM_RCSR_CHNL0_FLUSH_RB_REQ, 0);
+    wr32(a, FH_RSCSR_CHNL0_RDPTR, 0);
+    wr32(a, FH_RSCSR_CHNL0_RBDCB_WPTR_REG, 0);
+    wr32(a, FH_RSCSR_CHNL0_RBDCB_BASE_REG, truncate<u32>(a.rxRing.pa >> 8));
+    wr32(a, FH_RSCSR_CHNL0_STTS_WPTR_REG, truncate<u32>((a.rxRing.pa + RBUF_SIZE as u64) >> 4));
+    wr32(
+        a, FH_MEM_RCSR_CHNL0_CONFIG_REG,
+        FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL | FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY |
+            FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL | (RX_RB_TIMEOUT << FH_RCSR_RX_CONFIG_REG_IRQ_RBTH_POS) |
+            FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K | (RX_QUEUE_SIZE_LOG << FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS),
+    );
+    wr8(a, CSR_INT_COALESCING, HOST_INT_TIMEOUT_DEF);
+    setBits(a, CSR_INT_COALESCING, HOST_INT_OPER_MODE); // the 3160's and 7260's interrupt coalescing bug
+    nicUnlock(a, mut c);
+    ordered(a, borrow a.rxRing); // the descriptors written above, before the chip is given the ring
+    wr32(a, FH_RSCSR_CHNL0_WPTR, 8);
+    {
+        var guard = a.shared.lock();
+        let s = guard.data();
+        s.rxCur = 0;
+        s.rxOn = true;
+    }
+    return true;
+}
+
+/// iwm_nic_tx_init: the scheduler off, the keep-warm page and every ring's place told. False when the chip does
+/// not wake.
+fn nicTxInit(a: borrow Iwm, c: borrow mut Ctl) -> bool {
+    if (!nicLock(a, mut c)) {
+        return false;
+    }
+    prphWrite(a, SCD_TXFACT, 0);
+    wr32(a, FH_KW_MEM_ADDR_REG, truncate<u32>(a.kw.pa >> 4));
+    for (q in 0..MAX_QUEUES) {
+        wr32(a, fhCbbcQueue(truncate<u32>(q)), truncate<u32>(a.txRing[q].pa >> 8));
+    }
+    let ok = prphSet(a, mut c, SCD_GP_CTRL, SCD_GP_CTRL_AUTO_ACTIVE_MODE | SCD_GP_CTRL_ENABLE_31_QUEUES);
+    nicUnlock(a, mut c);
+    return ok;
+}
+
+/// iwm_nic_init. 0, or an errno.
+fn nicInit(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    c.dma = true;
+    let _ = apmInit(a, mut c);
+    let _ = prphSetMask(a, mut c, APMG_PS_CTRL_REG, APMG_PS_CTRL_VAL_PWR_SRC_VMAIN, ~APMG_PS_CTRL_MSK_PWR_SRC);
+    nicConfig(a, mut c);
+    if (!nicRxInit(a, mut c) || !nicTxInit(a, mut c)) {
+        return -EBUSY;
+    }
+    setBits(a, CSR_MAC_SHADOW_REG_CTRL, 0x800fffff);
+    return 0;
+}
+
+// ---- The firmware file (iwm_read_firmware) ----
+
+/// Says why a firmware file is refused.
+/// Safety: klog copies its arguments: a static format with one "%s" for the device and one for `why`, static text.
+fn refuse(a: borrow Iwm, why: StringView) -> i32 {
+    unsafe {
+        klog(
+            KLOG_ERROR, "iwm: %s: /lib/firmware/iwm-3160-17 is not a firmware this driver can run: %s\0".ptr as *CChar,
+            nameOf(a), why.ptr as *CChar,
+        );
+    }
+    return -EINVAL;
+}
+
+/// Reads the file's list of typed pieces into `info`: the two programs' sections, and what the firmware says it
+/// expects of its driver. 0, or -EINVAL for a file that is none or is cut short.
+fn fwParse(a: borrow Iwm, file: Slice<u8>, info: borrow mut FwInfo) -> i32 {
+    *info = noFwInfo();
+    // Four zero bytes, the magic, 64 bytes of words for people, the version, a build number, and eight bytes.
+    if (file.length < TLV_HEADER || le32(file, 0) != 0 || le32(file, 4) != TLV_UCODE_MAGIC) {
+        return refuse(a, "it does not begin as one\0");
+    }
+    // Intel's older files pack the version into the word's top byte (IWM_UCODE_MAJOR); iwlwifi-3160-17.ucode holds
+    // it plainly. It is told in the log and decides nothing: what the file expects of its driver does.
+    let version = le32(file, 72);
+    info.major = if ((version >> 24) != 0) version >> 24 else version;
+    var at = TLV_HEADER;
+    while (file.length - at >= 8) {
+        let kind = le32(file, at);
+        let len = le32(file, at + 4) as usize;
+        at += 8;
+        if (file.length - at < len) {
+            return refuse(a, "it is cut short\0");
+        }
+        let data = file[at..at + len];
+        if (kind == UCODE_TLV_SEC_RT || kind == UCODE_TLV_SEC_INIT) {
+            // iwm_firmware_store_section: four bytes of where it goes in the chip, then what goes there.
+            let image = if (kind == UCODE_TLV_SEC_RT) borrow mut info.regular else borrow mut info.init;
+            if (len < 4 || image.count >= 16) {
+                return refuse(a, "a section of it is malformed\0");
+            }
+            let n = image.count as usize;
+            image.addr[n] = le32(data, 0);
+            image.at[n] = truncate<u32>(at + 4);
+            image.len[n] = truncate<u32>(len - 4);
+            image.count += 1;
+        } else if (kind == UCODE_TLV_FLAGS) {
+            if (len < 4) {
+                return refuse(a, "it is malformed\0");
+            }
+            info.flags = le32(data, 0);
+        } else if (kind == UCODE_TLV_API_CHANGES_SET) {
+            if (len != 8) {
+                return refuse(a, "it is malformed\0");
+            }
+            if (le32(data, 0) == 0) {
+                info.api = le32(data, 4);
+            } else if (le32(data, 0) == 1) {
+                info.api1 = le32(data, 4);
+            }
+        } else if (kind == UCODE_TLV_ENABLED_CAPABILITIES) {
+            if (len != 8) {
+                return refuse(a, "it is malformed\0");
+            }
+            let index = le32(data, 0);
+            if (index < 4) {
+                info.capa[index as usize] = le32(data, 4);
+            }
+        } else if (kind == UCODE_TLV_PHY_SKU) {
+            if (len != 4) {
+                return refuse(a, "it is malformed\0");
+            }
+            info.phyConfig = le32(data, 0);
+        } else if (kind == UCODE_TLV_N_SCAN_CHANNELS) {
+            if (len != 4) {
+                return refuse(a, "it is malformed\0");
+            }
+            info.scanChannels = le32(data, 0);
+        } else if (kind == UCODE_TLV_PROBE_MAX_LEN) {
+            if (len < 4) {
+                return refuse(a, "it is malformed\0");
+            }
+            info.probeMax = le32(data, 0);
+        } else if (kind == UCODE_TLV_NUM_OF_CPU) {
+            if (len != 4) {
+                return refuse(a, "it is malformed\0");
+            }
+            info.cpus = le32(data, 0);
+        } else if (kind == UCODE_TLV_PAGING) {
+            info.paging = true;
+        } else if (kind == UCODE_TLV_DEF_CALIB) {
+            // iwm_set_default_calib: which program, then its flow and event triggers.
+            if (len != 12) {
+                return refuse(a, "it is malformed\0");
+            }
+            let program = le32(data, 0);
+            if (program == UCODE_TYPE_INIT) {
+                info.calibFlow[0] = le32(data, 4);
+                info.calibEvent[0] = le32(data, 8);
+            } else if (program == UCODE_TYPE_REGULAR) {
+                info.calibFlow[1] = le32(data, 4);
+                info.calibEvent[1] = le32(data, 8);
+            }
+        }
+        // Each piece is padded to four bytes.
+        let padded = (len + 3) & ~3usize;
+        if (file.length - at < padded) {
+            at = file.length; // the last piece, without its padding
+            break;
+        }
+        at += padded;
+    }
+    if (at != file.length) {
+        // What is left is no piece's beginning: the file ends in the middle of one.
+        return refuse(a, "it is cut short\0");
+    }
+    return 0;
+}
+
+fn capa(info: borrow FwInfo, bit: u32) -> bool => (info.capa[(bit / 32) as usize] & (1u32 << (bit % 32))) != 0;
+
+fn api(info: borrow FwInfo, bit: u32) -> bool =>
+    (bit < 32 && (info.api & (1u32 << bit)) != 0) || (bit >= 32 && bit < 64 && (info.api1 & (1u32 << (bit - 32))) != 0);
+
+/// Whether a section's address is a mark between two programs, not memory (FreeBSD's iwm_pcie_load_cpu_sections).
+fn separator(addr: u32) -> bool => addr == CPU1_CPU2_SEPARATOR_SECTION || addr == PAGING_SEPARATOR_SECTION;
+
+/// One program's sections must be loadable: at most FW_PIECE... each inside the file, none empty but a mark.
+fn imageOk(file: Slice<u8>, image: borrow Image) -> bool {
+    if (image.count == 0 || separator(image.addr[0])) {
+        return false;
+    }
+    for (i in 0..image.count as usize) {
+        if ((image.at[i] as usize) + (image.len[i] as usize) > file.length) {
+            return false;
+        }
+        if (!separator(image.addr[i]) && (image.len[i] == 0 || image.len[i] > FWDMASEGSZ)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether the firmware is the one this driver knows how to talk to: the 3160's version 17 expects of its driver
+/// exactly what is written here, and a file that expects something else gets a line that says what, not a guess.
+fn fwCheck(a: borrow Iwm, file: Slice<u8>, info: borrow FwInfo) -> i32 {
+    if (!imageOk(file, borrow info.init) || !imageOk(file, borrow info.regular)) {
+        return refuse(a, "a program of it is missing or malformed\0");
+    }
+    if (info.cpus != 1 || info.paging) {
+        return refuse(a, "it has a second program for the chip, or paging\0");
+    }
+    if (!capa(info, UCODE_TLV_CAPA_DQA_SUPPORT)) {
+        return refuse(a, "it numbers its queues the older way\0");
+    }
+    if (capa(info, UCODE_TLV_CAPA_UMAC_SCAN)) {
+        return refuse(a, "it scans through the newer interface\0");
+    }
+    if (capa(info, UCODE_TLV_CAPA_LAR_SUPPORT) || capa(info, UCODE_TLV_CAPA_SOC_LATENCY_SUPPORT) ||
+        capa(info, UCODE_TLV_CAPA_CT_KILL_BY_FW) || capa(info, UCODE_TLV_CAPA_ULTRA_HB_CHANNELS)) {
+        return refuse(a, "it expects set-up commands this driver does not send\0");
+    }
+    if (!api(info, UCODE_TLV_API_WIDE_CMD_HDR) || api(info, UCODE_TLV_API_STA_TYPE)) {
+        return refuse(a, "its commands have another layout\0");
+    }
+    // iwm_binding_cmd, iwm_update_quotas and iwm_run look at these: a firmware that has them takes a longer binding,
+    // another layout of the radio's time among networks, or shares that time out by itself.
+    if (capa(info, UCODE_TLV_CAPA_BINDING_CDB_SUPPORT) || capa(info, UCODE_TLV_CAPA_CDB_SUPPORT) ||
+        capa(info, UCODE_TLV_CAPA_DYNAMIC_QUOTA) || api(info, UCODE_TLV_API_QUOTA_LOW_LATENCY)) {
+        return refuse(a, "it expects of a join what this driver does not send\0");
+    }
+    if (info.scanChannels == 0 || info.scanChannels > MAX_SCAN_CHANNELS || info.probeMax > SCAN_OFFLOAD_PROBE_REQ_SIZE) {
+        return refuse(a, "its scan request has another size\0");
+    }
+    if (info.phyConfig == 0) {
+        return refuse(a, "it does not say which radio it is for\0");
+    }
+    return 0;
+}
+
+// ---- Loading a program (iwm_firmware_load_chunk, iwm_load_firmware_7000, iwm_start_fw) ----
+
+/// What the thread that commands the chip waits for.
+const FOR_PIECE: u32 = 0; // a piece of firmware is in the chip
+const FOR_ALIVE: u32 = 1; // the firmware said its first word
+const FOR_CALIB: u32 = 2; // the calibration's results and the init program's last word came
+const FOR_CMD: u32 = 3;   // the command was answered
+
+/// Waits up to `ms` milliseconds for `what` (FOR_*) to become true of the shared state; false when it did not, or
+/// when the chip died meanwhile.
+fn waitFor(a: borrow Iwm, ms: u32, what: u32) -> bool {
+    var left = ms;
+    while (true) {
+        {
+            var guard = a.shared.lock();
+            let s = guard.data();
+            if (s.dead != 0) {
+                return false;
+            }
+            let came = match (what) {
+                FOR_PIECE => s.pieceDone,
+                FOR_ALIVE => s.alive,
+                FOR_CALIB => (s.initDone & (INIT_COMPLETE | CALIB_COMPLETE)) == (INIT_COMPLETE | CALIB_COMPLETE),
+                _ => s.cmdDone,
+            };
+            if (came) {
+                return true;
+            }
+        }
+        if (left == 0) {
+            return false;
+        }
+        left -= 1;
+        sleepMs();
+    }
+    return false;
+}
+
+/// iwm_firmware_load_chunk: `piece` goes to the chip's memory at `addr` through the service channel. 0, or an errno.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn loadPiece(a: borrow Iwm, c: borrow mut Ctl, addr: u32, piece: Slice<u8>) -> i32 {
+    mem(a.fwBuf.va, a.fwBuf.size)[0..piece.length].copyFrom(piece);
+    ordered(a, borrow a.fwBuf); // before the channel is enabled below
+    let extended = addr >= FW_MEM_EXTENDED_START && addr <= FW_MEM_EXTENDED_END;
+    if (extended && !prphSet(a, mut c, LMPM_CHICK, LMPM_CHICK_EXTENDED_ADDR_SPACE)) {
+        return -EBUSY;
+    }
+    {
+        var guard = a.shared.lock();
+        guard.data().pieceDone = false;
+    }
+    if (!nicLock(a, mut c)) {
+        return -EBUSY;
+    }
+    wr32(a, fhTcsrConfig(FH_SRVC_CHNL), FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_PAUSE);
+    wr32(a, fhSrvcSramAddr(FH_SRVC_CHNL), addr);
+    wr32(a, fhTfdibCtrl0(FH_SRVC_CHNL), lo32(a.fwBuf.pa) & FH_MEM_TFDIB_DRAM_ADDR_LSB_MSK);
+    wr32(
+        a, fhTfdibCtrl1(FH_SRVC_CHNL),
+        ((hi32(a.fwBuf.pa) & 0xf) << FH_MEM_TFDIB_REG1_ADDR_BITSHIFT) | truncate<u32>(piece.length),
+    );
+    wr32(
+        a, fhTcsrBufSts(FH_SRVC_CHNL),
+        (1u32 << FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM) | (1u32 << FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_IDX) |
+            FH_TCSR_CHNL_TX_BUF_STS_REG_VAL_TFDB_VALID,
+    );
+    wr32(
+        a, fhTcsrConfig(FH_SRVC_CHNL),
+        FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE | FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_DISABLE |
+            FH_TCSR_TX_CONFIG_REG_VAL_CIRQ_HOST_ENDTFD,
+    );
+    nicUnlock(a, mut c);
+    var rc: i32 = 0;
+    if (!waitFor(a, WAIT_PIECE_MS, FOR_PIECE)) {
+        unsafe {
+            klog(
+                KLOG_ERROR, "iwm: %s: a piece of firmware for 0x%08x, %u bytes, did not load\0".ptr as *CChar,
+                nameOf(a), addr, truncate<u32>(piece.length),
+            );
+        }
+        rc = -ETIMEDOUT;
+    }
+    if (extended && !prphClear(a, mut c, LMPM_CHICK, LMPM_CHICK_EXTENDED_ADDR_SPACE) && rc == 0) {
+        rc = -EBUSY;
+    }
+    return rc;
+}
+
+/// iwm_load_firmware_7000 and iwm_load_firmware: a program's sections into the chip, up to the mark that ends the
+/// first processor's (FreeBSD's iwm_pcie_load_cpu_sections; the 3160 has one), then the chip's processor runs and
+/// says its first word. 0, or an errno.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn loadProgram(a: borrow Iwm, c: borrow mut Ctl, file: Slice<u8>, program: u32) -> i32 {
+    {
+        var guard = a.shared.lock();
+        let s = guard.data();
+        s.alive = false;
+        s.aliveOk = false;
+    }
+    let count = if (program == 0) c.fw.init.count else c.fw.regular.count;
+    for (i in 0..count as usize) {
+        let addr = if (program == 0) c.fw.init.addr[i] else c.fw.regular.addr[i];
+        let at = (if (program == 0) c.fw.init.at[i] else c.fw.regular.at[i]) as usize;
+        let len = (if (program == 0) c.fw.init.len[i] else c.fw.regular.len[i]) as usize;
+        if (separator(addr)) {
+            break;
+        }
+        // iwm_firmware_load_sect: at most FW_PIECE at a time.
+        var done = 0usize;
+        while (done < len) {
+            let n = if (len - done > FW_PIECE) FW_PIECE else len - done;
+            let rc = loadPiece(a, mut c, addr + truncate<u32>(done), file[at + done..at + done + n]);
+            if (rc != 0) {
+                return rc;
+            }
+            done += n;
+        }
+    }
+    intMask(a, CSR_INI_SET_MASK);
+    wr32(a, CSR_RESET, 0); // the chip's processor leaves reset
+    if (!waitFor(a, WAIT_ALIVE_MS, FOR_ALIVE)) {
+        unsafe { klog(KLOG_ERROR, "iwm: %s: the firmware did not start\0".ptr as *CChar, nameOf(a)); }
+        return -ETIMEDOUT;
+    }
+    var ok = false;
+    {
+        var guard = a.shared.lock();
+        ok = guard.data().aliveOk;
+    }
+    if (!ok) {
+        unsafe { klog(KLOG_ERROR, "iwm: %s: the firmware started and says it is not well\0".ptr as *CChar, nameOf(a)); }
+        return -EIO;
+    }
+    return 0;
+}
+
+/// iwm_start_fw. 0, or an errno.
+fn startFw(a: borrow Iwm, c: borrow mut Ctl, file: Slice<u8>, program: u32) -> i32 {
+    wr32(a, CSR_INT, 0xffffffff);
+    let rc = nicInit(a, mut c);
+    if (rc != 0) {
+        return rc;
+    }
+    // The radio switch's handshake bits cleared, then only the firmware's loading may interrupt.
+    wr32(a, CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
+    wr32(a, CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_DRV_GP1_BIT_CMD_BLOCKED);
+    wr32(a, CSR_INT, 0xffffffff);
+    intMask(a, CSR_INT_BIT_FH_TX);
+    wr32(a, CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
+    wr32(a, CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
+    return loadProgram(a, mut c, file, program);
+}
+
+/// iwm_enable_ac_txq, for the command queue: the caller holds the chip awake. False when it does not wake.
+fn enableCmdQueue(a: borrow Iwm, c: borrow mut Ctl, schedBase: u32) -> bool {
+    let qid = DQA_CMD_QUEUE;
+    wr32(a, HBUS_TARG_WRPTR, qid << 8);
+    prphWrite(a, scdQueueStatus(qid), (0u32 << SCD_QUEUE_STTS_REG_POS_ACTIVE) | (1u32 << SCD_QUEUE_STTS_REG_POS_SCD_ACT_EN));
+    if (!prphClear(a, mut c, SCD_AGGR_SEL, 1u32 << qid)) {
+        return false;
+    }
+    prphWrite(a, scdQueueRdptr(qid), 0);
+    if (!memWrite(a, mut c, schedBase + scdContextQueue(qid), 0)) {
+        return false;
+    }
+    // The scheduler's window and frame limit.
+    if (!memWrite(
+        a, mut c, schedBase + scdContextQueue(qid) + 4,
+        ((FRAME_LIMIT << SCD_QUEUE_CTX_REG2_WIN_SIZE_POS) & SCD_QUEUE_CTX_REG2_WIN_SIZE_MSK) |
+            ((FRAME_LIMIT << SCD_QUEUE_CTX_REG2_FRAME_LIMIT_POS) & SCD_QUEUE_CTX_REG2_FRAME_LIMIT_MSK),
+    )) {
+        return false;
+    }
+    prphWrite(
+        a, scdQueueStatus(qid),
+        (1u32 << SCD_QUEUE_STTS_REG_POS_ACTIVE) | (TX_FIFO_CMD << SCD_QUEUE_STTS_REG_POS_TXF) |
+            (1u32 << SCD_QUEUE_STTS_REG_POS_WSL) | SCD_QUEUE_STTS_REG_MSK,
+    );
+    prphWrite(a, SCD_EN_CTRL, prphRead(a, SCD_EN_CTRL) | (1u32 << qid));
+    return true;
+}
+
+/// iwm_post_alive: the firmware runs; the interrupt table, the scheduler's memory and the command queue are set
+/// up, and the DMA channels enabled. 0, or an errno.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn postAlive(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    var schedBase: u32 = 0;
+    {
+        var guard = a.shared.lock();
+        schedBase = guard.data().schedBase;
+    }
+    if (!nicLock(a, mut c)) {
+        return -EBUSY;
+    }
+    let base = prphRead(a, SCD_SRAM_BASE_ADDR);
+    if (schedBase == 0) {
+        var aliveLen: u32 = 0;
+        {
+            var guard = a.shared.lock();
+            aliveLen = guard.data().aliveLen;
+        }
+        unsafe {
+            klog(
+                KLOG_WARN,
+                "iwm: %s: the firmware's first word has %u bytes, a layout not known here; the scheduler's memory is taken from the chip, 0x%08x\0".ptr as *CChar,
+                nameOf(a), aliveLen, base,
+            );
+        }
+        schedBase = base;
+    } else if (base != schedBase) {
+        unsafe {
+            klog(
+                KLOG_WARN, "iwm: %s: the scheduler's memory is at 0x%08x, the firmware said 0x%08x\0".ptr as *CChar,
+                nameOf(a), base, schedBase,
+            );
+        }
+    }
+    ictReset(a);
+    nicUnlock(a, mut c);
+    // The scheduler's state in the chip's memory cleared.
+    let words = (SCD_TRANS_TBL_MEM_UPPER_BOUND - SCD_CONTEXT_MEM_LOWER_BOUND) / 4;
+    if (!memZero(a, mut c, schedBase + SCD_CONTEXT_MEM_LOWER_BOUND, words)) {
+        return -EBUSY;
+    }
+    if (!nicLock(a, mut c)) {
+        return -EBUSY;
+    }
+    prphWrite(a, SCD_DRAM_BASE_ADDR, truncate<u32>(a.sched.pa >> 10));
+    prphWrite(a, SCD_CHAINEXT_EN, 0);
+    if (!enableCmdQueue(a, mut c, schedBase)) {
+        nicUnlock(a, mut c);
+        return -EBUSY;
+    }
+    prphWrite(a, SCD_TXFACT, 0xff); // the scheduler on
+    for (chnl in 0..FH_TCSR_CHNL_NUM) {
+        wr32(
+            a, fhTcsrConfig(chnl),
+            FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE | FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_ENABLE,
+        );
+    }
+    setBits(a, FH_TX_CHICKEN_BITS_REG, FH_TX_CHICKEN_BITS_SCD_AUTO_RETRY_EN);
+    nicUnlock(a, mut c);
+    // L1-Active on.
+    if (!prphClear(a, mut c, APMG_PCIDEV_STT_REG, APMG_PCIDEV_STT_VAL_L1_ACT_DIS)) {
+        return -EBUSY;
+    }
+    return 0;
+}
+
+/// iwm_load_ucode_wait_alive: a program loaded, running and ready for commands. 0, or an errno.
+fn runProgram(a: borrow Iwm, c: borrow mut Ctl, file: Slice<u8>, program: u32) -> i32 {
+    c.program = program;
+    c.cmdCur = 0;
+    let rc = startFw(a, mut c, file, program);
+    if (rc != 0) {
+        return rc;
+    }
+    return postAlive(a, mut c);
+}
+
+// ---- Commands (iwm_send_cmd, iwm_cmd_done, iwm_update_sched) ----
+
+/// iwm_update_sched: the scheduler's byte count for the command queue's place `idx`.
+fn updateSched(a: borrow Iwm, c: borrow Ctl, qid: u32, idx: u32) {
+    var len: u32 = TX_CRC_SIZE + TX_DELIMITER_SIZE;
+    if ((c.fw.flags & UCODE_TLV_FLAGS_DW_BC_TABLE) != 0) {
+        len = (len + 3) / 4;
+    }
+    let table = mem(a.sched.va, a.sched.size);
+    let base = (qid as usize) * SZ_BC_TBL;
+    put16(table, base + (idx as usize) * 2, truncate<u16>(len));
+    if (idx < TFD_QUEUE_SIZE_BC_DUP) {
+        put16(table, base + ((TFD_QUEUE_SIZE_MAX + idx) as usize) * 2, truncate<u16>(len));
+    }
+}
+
+/// Whether a command's number names a group as well (IWM_WIDE_ID): its header is the wide one.
+fn wide(id: u32) -> bool => ((id >> 8) & 0xff) != 0;
+
+/// Where a command's payload begins in the command's memory: after the header, short or wide.
+fn cmdAt(id: u32) -> usize => if (wide(id)) SZ_CMD_HEADER_WIDE else SZ_CMD_HEADER;
+
+/// The payload of the command about to be sent, all zeros, to fill in.
+/// Safety: `cmd` is the command's memory, CMD_MAX bytes (allocDma), which only the thread that commands the chip
+/// writes.
+fn cmdBegin(cmd: *mut u8, id: u32) -> SliceMut<static, u8> {
+    let b = unsafe { SliceMut.fromRaw(cmd, CMD_MAX) };
+    b.fill(0);
+    let at = cmdAt(id);
+    return unsafe { SliceMut.fromRaw((cmd as usize + at) as *mut u8, CMD_MAX - at) };
+}
+
+/// iwm_send_cmd, for a command that is waited for: the command in the command's memory, `len` bytes of payload,
+/// goes to the firmware through the command queue's next place, and its answer is waited for. 0, -EIO when the
+/// firmware says the command failed, -ETIMEDOUT without an answer, -EBUSY when the chip does not wake.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn cmdRun(a: borrow Iwm, c: borrow mut Ctl, id: u32, len: usize) -> i32 {
+    let head = cmdAt(id);
+    if (head + len > MAX_CMD_PAYLOAD_SIZE as usize) {
+        return -EINVAL;
+    }
+    let qid = DQA_CMD_QUEUE;
+    let idx = c.cmdCur;
+    let b = mem(a.cmd.va, a.cmd.size);
+    if (wide(id)) {
+        b[0] = truncate<u8>(id);        // opcode
+        b[1] = truncate<u8>(id >> 8);   // group
+        b[2] = truncate<u8>(idx);
+        b[3] = truncate<u8>(qid);
+        put16(b, 4, truncate<u16>(len));
+        b[6] = 0;
+        b[7] = truncate<u8>(id >> 16);  // version
+    } else {
+        b[0] = truncate<u8>(id);
+        b[1] = 0;
+        b[2] = truncate<u8>(idx);
+        b[3] = truncate<u8>(qid);
+    }
+    // The descriptor: one buffer, the command's.
+    let ring = mem(a.txRing[qid as usize].va, a.txRing[qid as usize].size);
+    let t = (idx as usize) * SZ_TFD;
+    ring[t..t + SZ_TFD].fill(0);
+    put32(ring, t + O_TFD_TB0_LO, lo32(a.cmd.pa));
+    put16(ring, t + O_TFD_TB0_HI_N_LEN, truncate<u16>((hi32(a.cmd.pa) & 0xf) | (truncate<u32>(head + len) << 4)));
+    ring[t + O_TFD_NUM_TBS] = 1;
+    {
+        var guard = a.shared.lock();
+        let s = guard.data();
+        s.cmdIdx = idx;
+        s.cmdDone = false;
+        s.cmdFailed = false;
+        s.respLen = 0;
+    }
+    // The 7000 family is held awake while a command is on its way.
+    if (!nicLock(a, mut c)) {
+        var guard = a.shared.lock();
+        guard.data().cmdIdx = TX_RING_COUNT;
+        return -EBUSY;
+    }
+    updateSched(a, c, qid, idx);
+    c.cmdCur = (idx + 1) % TX_RING_COUNT;
+    // The command, its descriptor and its count are in memory before the chip is told of them.
+    ordered(a, borrow a.cmd);
+    ordered(a, borrow a.txRing[qid as usize]);
+    ordered(a, borrow a.sched);
+    wr32(a, HBUS_TARG_WRPTR, (qid << 8) | c.cmdCur);
+    let answered = waitFor(a, WAIT_CMD_MS, FOR_CMD);
+    nicUnlock(a, mut c);
+    var failed = false;
+    {
+        var guard = a.shared.lock();
+        let s = guard.data();
+        s.cmdIdx = TX_RING_COUNT;
+        failed = s.cmdFailed;
+    }
+    if (!answered) {
+        unsafe { klog(KLOG_ERROR, "iwm: %s: command 0x%x was not answered\0".ptr as *CChar, nameOf(a), id); }
+        return -ETIMEDOUT;
+    }
+    if (failed) {
+        if (id == NVM_ACCESS_CMD || id == ADD_STA || id == SCAN_OFFLOAD_REQUEST_CMD || id == BINDING_CONTEXT_CMD ||
+            id == TIME_EVENT_CMD) {
+            unsafe { klog(KLOG_ERROR, "iwm: %s: the firmware refused command 0x%x\0".ptr as *CChar, nameOf(a), id); }
+            return -EIO;
+        }
+        // iwm(4) looks at this mark only on the answers it reads (iwm_send_cmd_status, iwm_nvm_read_chunk,
+        // iwm_send_time_event_cmd); for any other command it goes on, and so does this driver, with a line for
+        // whoever reads the log.
+        unsafe {
+            klog(KLOG_WARN, "iwm: %s: the firmware marked command 0x%x as failed; going on\0".ptr as *CChar, nameOf(a), id);
+        }
+    }
+    return 0;
+}
+
+/// The last answer's payload: what follows the packet's first word and its header.
+fn answer(a: borrow Iwm) -> Slice<u8> {
+    var len: u32 = 0;
+    {
+        var guard = a.shared.lock();
+        len = guard.data().respLen;
+    }
+    let b = mem(a.resp.va, a.resp.size);
+    if ((len as usize) < SZ_RX_PACKET) {
+        return b[0..0];
+    }
+    return b[SZ_RX_PACKET..len as usize];
+}
+
+/// iwm_send_cmd_status: a command whose answer is one word, the status. 0 and the word, or an errno.
+fn cmdStatus(a: borrow Iwm, c: borrow mut Ctl, id: u32, len: usize, status: borrow mut u32) -> i32 {
+    let rc = cmdRun(a, mut c, id, len);
+    if (rc != 0) {
+        return rc;
+    }
+    let got = answer(a);
+    if (got.length != 4) {
+        return -EIO;
+    }
+    *status = le32(got, 0);
+    return 0;
+}
+
+// ---- What the firmware is told once it runs ----
+
+/// iwm_fw_valid_tx_ant, iwm_fw_valid_rx_ant: the antennas the firmware file names (the 3160 has one).
+fn txAnt(c: borrow Ctl) -> u32 => (c.fw.phyConfig & FW_PHY_CFG_TX_CHAIN) >> FW_PHY_CFG_TX_CHAIN_POS;
+
+fn rxAnt(c: borrow Ctl) -> u32 => (c.fw.phyConfig & FW_PHY_CFG_RX_CHAIN) >> FW_PHY_CFG_RX_CHAIN_POS;
+
+/// iwm_send_bt_init_conf.
+fn sendBtConf(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    let p = cmdBegin(a.cmd.va, BT_CONFIG);
+    put32(p, O_BT_COEX_MODE, BT_COEX_WIFI);
+    put32(p, O_BT_COEX_ENABLED_MODULES, BT_COEX_HIGH_BAND_RET);
+    return cmdRun(a, mut c, BT_CONFIG, SZ_BT_COEX_CMD);
+}
+
+/// iwm_sf_config(IWM_SF_INIT_OFF): the "smart FIFO" off, with the timeouts of a station that is not associated
+/// (iwm_fill_sf_command with no node, iwm_sf_full_timeout_def).
+fn sendSfConfig(a: borrow Iwm, c: borrow mut Ctl, state: u32) -> i32 {
+    let p = cmdBegin(a.cmd.va, REPLY_SF_CFG_CMD);
+    let on = state == SF_FULL_ON;
+    put32(p, O_SF_STATE, state);
+    put32(p, O_SF_WATERMARK + 4 * (SF_LONG_DELAY_ON as usize), SF_W_MARK_SCAN);
+    // iwm_fill_sf_command: with a station that is no HT station, the legacy mark; with none, the widest.
+    put32(p, O_SF_WATERMARK + 4 * (SF_FULL_ON as usize), if (on) SF_W_MARK_LEGACY else SF_W_MARK_MIMO2);
+    for (i in 0..SF_NUM_SCENARIO as usize) {
+        for (j in 0..SF_NUM_TIMEOUT_TYPES as usize) {
+            put32(p, O_SF_LONG_DELAY_TIMEOUTS + 4 * (i * (SF_NUM_TIMEOUT_TYPES as usize) + j), SF_LONG_DELAY_AGING_TIMER);
+            put32(
+                p, O_SF_FULL_ON_TIMEOUTS + 4 * (i * (SF_NUM_TIMEOUT_TYPES as usize) + j),
+                if (on) SF_FULL_TIMEOUT[i * 2 + j] else SF_FULL_TIMEOUT_DEF[i * 2 + j],
+            );
+        }
+    }
+    return cmdRun(a, mut c, REPLY_SF_CFG_CMD, SZ_SF_CFG_CMD);
+}
+
+/// iwm_send_tx_ant_cfg.
+fn sendTxAnt(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    let p = cmdBegin(a.cmd.va, TX_ANT_CONFIGURATION_CMD);
+    put32(p, 0, txAnt(c));
+    return cmdRun(a, mut c, TX_ANT_CONFIGURATION_CMD, SZ_TX_ANT_CFG_CMD);
+}
+
+/// iwm_send_phy_cfg_cmd: the radio's configuration and the calibrations the running program should make, as the
+/// firmware file lists them for it.
+fn sendPhyCfg(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    let p = cmdBegin(a.cmd.va, PHY_CONFIGURATION_CMD);
+    put32(p, O_PHY_CFG_PHY_CFG, c.fw.phyConfig);
+    put32(p, O_PHY_CFG_FLOW_TRIGGER, c.fw.calibFlow[c.program as usize]);
+    put32(p, O_PHY_CFG_EVENT_TRIGGER, c.fw.calibEvent[c.program as usize]);
+    return cmdRun(a, mut c, PHY_CONFIGURATION_CMD, SZ_PHY_CFG_CMD);
+}
+
+/// iwm_send_dqa_cmd: the queues are numbered the newer way, the command queue first.
+fn sendDqa(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    let id = DQA_ENABLE_CMD | (DATA_PATH_GROUP << 8);
+    let p = cmdBegin(a.cmd.va, id);
+    put32(p, 0, DQA_CMD_QUEUE);
+    return cmdRun(a, mut c, id, SZ_DQA_ENABLE_CMD);
+}
+
+/// iwm_enable_txq: queue `qid` for station `sta` on FIFO `fifo`. The caller holds the chip awake.
+fn enableTxq(a: borrow Iwm, c: borrow mut Ctl, sta: u32, qid: u32, fifo: u32, tid: u32) -> i32 {
+    wr32(a, HBUS_TARG_WRPTR, qid << 8); // the queue's place: its start
+    let p = cmdBegin(a.cmd.va, SCD_QUEUE_CFG);
+    p[O_TXQ_CFG_TID] = truncate<u8>(tid);
+    p[O_TXQ_CFG_SCD_QUEUE] = truncate<u8>(qid);
+    p[O_TXQ_CFG_ENABLE] = 1;
+    p[O_TXQ_CFG_STA_ID] = truncate<u8>(sta);
+    p[O_TXQ_CFG_TX_FIFO] = truncate<u8>(fifo);
+    p[O_TXQ_CFG_AGGREGATE] = 0;
+    put16(p, O_TXQ_CFG_SSN, 0);
+    p[O_TXQ_CFG_WINDOW] = truncate<u8>(FRAME_LIMIT);
+    return cmdRun(a, mut c, SCD_QUEUE_CFG, SZ_SCD_TXQ_CFG_CMD);
+}
+
+/// iwm_add_aux_sta: the station the firmware scans as, on its own queue.
+fn addAuxSta(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    let rc = enableTxq(a, mut c, AUX_STA_ID, DQA_AUX_QUEUE, TX_FIFO_MCAST, MAX_TID_COUNT);
+    if (rc != 0) {
+        return rc;
+    }
+    let p = cmdBegin(a.cmd.va, ADD_STA);
+    p[O_ADD_STA_STA_ID] = truncate<u8>(AUX_STA_ID);
+    put32(p, O_ADD_STA_MAC_ID_N_COLOR, MAC_INDEX_AUX); // IWM_FW_CMD_ID_AND_COLOR(IWM_MAC_INDEX_AUX, 0)
+    put32(p, O_ADD_STA_TFD_QUEUE_MSK, 1u32 << DQA_AUX_QUEUE);
+    put16(p, O_ADD_STA_TID_DISABLE_TX, 0xffff);
+    var status: u32 = ADD_STA_SUCCESS;
+    let sent = cmdStatus(a, mut c, ADD_STA, SZ_ADD_STA_CMD_V7, mut status);
+    if (sent != 0) {
+        return sent;
+    }
+    return if ((status & ADD_STA_STATUS_MASK) == ADD_STA_SUCCESS) 0 else -EIO;
+}
+
+/// iwm_tt_tx_backoff(0): no transmit backoff for heat.
+fn sendBackoff(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    let p = cmdBegin(a.cmd.va, REPLY_THERMAL_MNG_BACKOFF);
+    put32(p, 0, 0);
+    return cmdRun(a, mut c, REPLY_THERMAL_MNG_BACKOFF, 4);
+}
+
+/// iwm_config_ltr: when PCIe LTR is on for the device, the firmware uses it.
+fn sendLtr(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    if (!c.ltr) {
+        return 0;
+    }
+    let p = cmdBegin(a.cmd.va, LTR_CONFIG);
+    put32(p, 0, LTR_CFG_FLAG_FEATURE_ENABLE);
+    return cmdRun(a, mut c, LTR_CONFIG, SZ_LTR_CONFIG_CMD);
+}
+
+/// iwm_power_update_device: the device may save power.
+fn sendPower(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    let p = cmdBegin(a.cmd.va, POWER_TABLE_CMD);
+    put16(p, 0, truncate<u16>(DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK));
+    return cmdRun(a, mut c, POWER_TABLE_CMD, SZ_DEVICE_POWER_CMD);
+}
+
+/// iwm_disable_beacon_filter: every beacon comes up (the command, all zeros).
+fn sendNoBeaconFilter(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    let _ = cmdBegin(a.cmd.va, REPLY_BEACON_FILTERING_CMD);
+    return cmdRun(a, mut c, REPLY_BEACON_FILTERING_CMD, SZ_BEACON_FILTER_CMD);
+}
+
+// ---- The calibration results (iwm_phy_db_set_section, iwm_send_phy_db_data) ----
+
+/// Where a result of `kind` (and, for the two kinds that come by channel group, `group`) is kept, or null for a
+/// kind or group there is none of (iwm_phy_db_get_section).
+@context(irq)
+fn phySlot(kind: u32, group: u32) -> usize? {
+    if (kind == PHY_DB_CFG) {
+        return 0;
+    }
+    if (kind == PHY_DB_CALIB_NCH) {
+        return 1;
+    }
+    if (kind == PHY_DB_CALIB_CHG_PAPD && group < 9) {
+        return 2 + group as usize;
+    }
+    if (kind == PHY_DB_CALIB_CHG_TXP && group < 9) {
+        return 11 + group as usize;
+    }
+    return null;
+}
+
+/// iwm_send_phy_db_cmd: one kept result to the running program.
+fn sendPhyDb(a: borrow Iwm, c: borrow mut Ctl, kind: u32, slot: usize) -> i32 {
+    var entry = PhyEntry { at: 0, len: 0 };
+    {
+        var guard = a.shared.lock();
+        entry = guard.data().phy[slot];
+    }
+    if (entry.len == 0) {
+        // iwm(4) sends the first two even when empty, and skips an empty group.
+        if (slot >= 2) {
+            return 0;
+        }
+    }
+    let p = cmdBegin(a.cmd.va, PHY_DB_CMD);
+    put16(p, 0, truncate<u16>(kind));
+    put16(p, 2, truncate<u16>(entry.len));
+    let from = mem(a.phyDb.va, a.phyDb.size);
+    p[4..4 + entry.len as usize].copyFrom(from[entry.at as usize..(entry.at + entry.len) as usize]);
+    return cmdRun(a, mut c, PHY_DB_CMD, 4 + entry.len as usize);
+}
+
+/// iwm_send_phy_db_data: the configuration, the results that hold for every channel, then those by channel group.
+fn sendPhyDbAll(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    var rc = sendPhyDb(a, mut c, PHY_DB_CFG, 0);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = sendPhyDb(a, mut c, PHY_DB_CALIB_NCH, 1);
+    if (rc != 0) {
+        return rc;
+    }
+    for (g in 0..9usize) {
+        rc = sendPhyDb(a, mut c, PHY_DB_CALIB_CHG_PAPD, 2 + g);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    for (g in 0..9usize) {
+        rc = sendPhyDb(a, mut c, PHY_DB_CALIB_CHG_TXP, 11 + g);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    return 0;
+}
+
+// ---- The chip's own memory (iwm_nvm_read_chunk, iwm_parse_nvm_data, iwm_init_channel_map) ----
+
+/// The channel numbers the 7000 family's memory holds flags for, in its order (iwm(4)'s iwm_nvm_channels).
+static NVM_CHANNELS: [u8; 39] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165,
+];
+const NVM_CHANNEL_COUNT: usize = 39;
+const NVM_2GHZ_CHANNELS: usize = 14;
+/// iwm(4)'s IWM_NVM_DEFAULT_CHUNK_SIZE.
+const NVM_DEFAULT_CHUNK_SIZE: u32 = 2048;
+
+/// iwm_nvm_read_chunk: the first `NVM_DEFAULT_CHUNK_SIZE` bytes of section `section`, into the answer's memory. How
+/// many bytes came, or a negative errno. (iwm(4) reads every chunk from offset 0, so the first is all it ever has;
+/// everything read below is in it.)
+fn nvmRead(a: borrow Iwm, c: borrow mut Ctl, section: u32) -> i32 {
+    let p = cmdBegin(a.cmd.va, NVM_ACCESS_CMD);
+    p[O_NVM_CMD_OP_CODE] = 0; // read
+    put16(p, O_NVM_CMD_TYPE, truncate<u16>(section));
+    put16(p, O_NVM_CMD_OFFSET, 0);
+    put16(p, O_NVM_CMD_LENGTH, truncate<u16>(NVM_DEFAULT_CHUNK_SIZE));
+    let rc = cmdRun(a, mut c, NVM_ACCESS_CMD, SZ_NVM_ACCESS_CMD);
+    if (rc != 0) {
+        return rc;
+    }
+    let got = answer(a);
+    if (got.length < SZ_NVM_ACCESS_RESP) {
+        return -EIO;
+    }
+    let status = le16(got, O_NVM_RESP_STATUS);
+    let length = le16(got, O_NVM_RESP_LENGTH) as u32;
+    let offset = le16(got, O_NVM_RESP_OFFSET);
+    if (status != 0 || offset != 0 || length > NVM_DEFAULT_CHUNK_SIZE || SZ_NVM_ACCESS_RESP + length as usize > got.length) {
+        return -EINVAL;
+    }
+    return truncate<i32>(length);
+}
+
+/// iwm_nvm_init and iwm_parse_nvm_data, for the 7000 family: the "hardware" section has the address, the
+/// "software" section the version, what the radio can do and each channel's flags. 0, or an errno.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn nvmInit(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    var nvm = noNvm();
+    let hw = nvmRead(a, mut c, NVM_SECTION_TYPE_HW);
+    if (hw < 0) {
+        return hw;
+    }
+    if (truncate<usize>(hw) < 2 * (HW_ADDR as usize) + 6) {
+        return -EINVAL;
+    }
+    {
+        // The address, each pair of bytes swapped ("214365").
+        let d = answer(a)[SZ_NVM_ACCESS_RESP..];
+        let at = 2 * (HW_ADDR as usize);
+        nvm.mac[0] = d[at + 1];
+        nvm.mac[1] = d[at + 0];
+        nvm.mac[2] = d[at + 3];
+        nvm.mac[3] = d[at + 2];
+        nvm.mac[4] = d[at + 5];
+        nvm.mac[5] = d[at + 4];
+    }
+    let sw = nvmRead(a, mut c, NVM_SECTION_TYPE_SW);
+    if (sw < 0) {
+        return sw;
+    }
+    if (truncate<usize>(sw) < 2 * (NVM_CHANNELS_AT as usize) + 2 * NVM_CHANNEL_COUNT) {
+        return -EINVAL;
+    }
+    let d = answer(a)[SZ_NVM_ACCESS_RESP..];
+    nvm.version = le16(d, 2 * (NVM_VERSION as usize));
+    let sku = le16(d, 2 * (SKU as usize)) as u32;
+    nvm.band5 = (sku & NVM_SKU_CAP_BAND_52GHZ) != 0;
+    // iwm_init_channel_map: a channel is used when its flags say it is valid, and the high band only when the radio
+    // has it.
+    for (i in 0..NVM_CHANNEL_COUNT) {
+        let flags = le16(d, 2 * (NVM_CHANNELS_AT as usize) + 2 * i) as u32;
+        if ((flags & NVM_CHANNEL_VALID) == 0 || (i >= NVM_2GHZ_CHANNELS && !nvm.band5)) {
+            continue;
+        }
+        nvm.channels[nvm.count as usize] = NVM_CHANNELS[i];
+        nvm.count += 1;
+    }
+    var any = false;
+    for (i in 0..6usize) {
+        any = any || nvm.mac[i] != 0;
+    }
+    if (!any || (nvm.mac[0] & 1) != 0 || nvm.count == 0) {
+        unsafe { klog(KLOG_ERROR, "iwm: %s: the chip's memory holds no address or no channel\0".ptr as *CChar, nameOf(a)); }
+        return -EINVAL;
+    }
+    nvm.read = true;
+    c.nvm = nvm;
+    return 0;
+}
+
+// ---- Starting the chip (iwm_preinit, iwm_run_init_mvm_ucode, iwm_init_hw) ----
+
+/// Forgets the calibration results: a start collects them anew.
+fn phyDbReset(a: borrow Iwm) {
+    var guard = a.shared.lock();
+    let s = guard.data();
+    s.phyFill = 0;
+    s.phyLost = false;
+    s.initDone = 0;
+    for (i in 0..PHY_DB_ENTRIES) {
+        s.phy[i] = PhyEntry { at: 0, len: 0 };
+    }
+}
+
+/// iwm_run_init_mvm_ucode: the init program runs; with `justNvm` it only reads the chip's memory, otherwise it
+/// calibrates the radio and its results are kept. 0, or an errno.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn runInit(a: borrow Iwm, c: borrow mut Ctl, file: Slice<u8>, justNvm: bool) -> i32 {
+    phyDbReset(a);
+    var rc = runProgram(a, mut c, file, 0);
+    if (rc != 0) {
+        unsafe { klog(KLOG_ERROR, "iwm: %s: the init firmware did not load (%d)\0".ptr as *CChar, nameOf(a), rc); }
+        return rc;
+    }
+    rc = sendBtConf(a, mut c);
+    if (rc != 0) {
+        return rc;
+    }
+    if (justNvm) {
+        return nvmInit(a, mut c);
+    }
+    rc = sendSfConfig(a, mut c, SF_INIT_OFF);
+    if (rc == -ETIMEDOUT) {
+        // iwm_sf_config sends this one without waiting for its answer (IWM_CMD_ASYNC): no answer is no failure.
+        unsafe { klog(KLOG_WARN, "iwm: %s: going on without that answer, as iwm(4) does\0".ptr as *CChar, nameOf(a)); }
+        rc = 0;
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    rc = sendTxAnt(a, mut c);
+    if (rc != 0) {
+        return rc;
+    }
+    // The radio's configuration starts the init program's calibrations; their results and its last word follow.
+    rc = sendPhyCfg(a, mut c);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!waitFor(a, WAIT_CALIB_MS, FOR_CALIB)) {
+        unsafe { klog(KLOG_ERROR, "iwm: %s: the radio's calibration did not finish\0".ptr as *CChar, nameOf(a)); }
+        return -ETIMEDOUT;
+    }
+    var lost = false;
+    {
+        var guard = a.shared.lock();
+        lost = guard.data().phyLost;
+    }
+    if (lost) {
+        unsafe { klog(KLOG_ERROR, "iwm: %s: the radio's calibration is larger than its place\0".ptr as *CChar, nameOf(a)); }
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+/// iwm_init_hw from the regular program on: it is loaded and told everything it needs before it can scan. The chip
+/// is held awake throughout, as iwm(4) holds it. 0, or an errno.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn runRegular(a: borrow Iwm, c: borrow mut Ctl, file: Slice<u8>) -> i32 {
+    var rc = runProgram(a, mut c, file, 1);
+    if (rc != 0) {
+        unsafe { klog(KLOG_ERROR, "iwm: %s: the firmware did not load (%d)\0".ptr as *CChar, nameOf(a), rc); }
+        return rc;
+    }
+    if (!nicLock(a, mut c)) {
+        return -EBUSY;
+    }
+    rc = sendTxAnt(a, mut c);
+    if (rc == 0) {
+        rc = sendPhyDbAll(a, mut c);
+    }
+    if (rc == 0) {
+        rc = sendPhyCfg(a, mut c);
+    }
+    if (rc == 0) {
+        rc = sendBtConf(a, mut c);
+    }
+    if (rc == 0) {
+        rc = sendDqa(a, mut c);
+    }
+    if (rc == 0) {
+        rc = addAuxSta(a, mut c);
+    }
+    for (i in 0..NUM_PHY_CTX) {
+        if (rc == 0) {
+            // iwm_init_hw: each radio context on the low band's first channel; a join moves the first.
+            rc = sendPhyContext(a, mut c, i, FW_CTXT_ACTION_ADD, 1, false);
+        }
+    }
+    if (rc == 0) {
+        // iwm_tt_tx_backoff returns nothing: iwm(4) goes on whatever comes of it.
+        let backoff = sendBackoff(a, mut c);
+        if (backoff != 0) {
+            unsafe { klog(KLOG_WARN, "iwm: %s: the thermal backoff was not set (%d)\0".ptr as *CChar, nameOf(a), backoff); }
+        }
+    }
+    if (rc == 0) {
+        // iwm(4) goes on when this one fails.
+        let ltr = sendLtr(a, mut c);
+        if (ltr != 0) {
+            unsafe { klog(KLOG_WARN, "iwm: %s: PCIe LTR was not configured (%d)\0".ptr as *CChar, nameOf(a), ltr); }
+        }
+        rc = sendPower(a, mut c);
+    }
+    // A queue for each access category, for the station a join will add (iwm_ac_to_tx_fifo: BE, BK, VI, VO).
+    for (ac in 0..4u32) {
+        if (rc == 0) {
+            let fifo = match (ac) {
+                0 => TX_FIFO_BE,
+                1 => TX_FIFO_BK,
+                2 => TX_FIFO_VI,
+                _ => TX_FIFO_VO,
+            };
+            rc = enableTxq(a, mut c, STATION_ID, DQA_MIN_MGMT_QUEUE + ac, fifo, TID_NON_QOS);
+        }
+    }
+    if (rc == 0) {
+        rc = sendNoBeaconFilter(a, mut c);
+    }
+    nicUnlock(a, mut c);
+    return rc;
+}
+
+/// Starts the chip, as iwm_init does: the init program once for the chip's memory (the first time), again for the
+/// calibration, then the regular program. The firmware file is read for it and given back. 0, -ENOENT without the
+/// file, -EPERM with the radio switched off, or another errno; the chip is stopped again when it did not start.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn start(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    var fw: firmware;
+    let slot = borrow mut fw as *mut firmware;
+    // Safety: FW_NAME is terminated; `fw` is this function's, and is released below on every path once it was loaded.
+    let loaded = unsafe { firmware_load(FW_NAME.ptr as *CChar, slot) };
+    if (loaded != 0) {
+        unsafe {
+            klog(
+                KLOG_ERROR,
+                "iwm: %s: cannot read the firmware file /lib/firmware/iwm-3160-17 (%d): it is Intel's iwlwifi-3160-17.ucode under that name\0"
+                    .ptr as *CChar,
+                nameOf(a), loaded,
+            );
+        }
+        return loaded;
+    }
+    // Safety: firmware_load filled `fw` with `size` readable bytes that stay until firmware_release.
+    let file = unsafe { Slice.fromRaw(Ptr.toBorrow(slot as *firmware).data as *u8, Ptr.toBorrow(slot as *firmware).size as usize) };
+    var rc = fwParse(a, file, mut c.fw);
+    if (rc == 0) {
+        rc = fwCheck(a, file, borrow c.fw);
+    }
+    {
+        var guard = a.shared.lock();
+        guard.data().dead = 0;
+    }
+    if (rc == 0 && !c.nvm.read) {
+        // iwm_preinit.
+        rc = startHw(a, mut c);
+        if (rc == 0) {
+            rc = runInit(a, mut c, file, true);
+        }
+        let _ = stopDevice(a, mut c);
+        if (rc == 0) {
+            unsafe {
+                klog(
+                    KLOG_INFO,
+                    "iwm: %s: hw rev 0x%x, firmware %u, address %02x:%02x:%02x:%02x:%02x:%02x, %u channels\0".ptr as *CChar,
+                    nameOf(a), a.hwRev & CSR_HW_REV_TYPE_MSK, c.fw.major, c.nvm.mac[0] as u32, c.nvm.mac[1] as u32,
+                    c.nvm.mac[2] as u32, c.nvm.mac[3] as u32, c.nvm.mac[4] as u32, c.nvm.mac[5] as u32, c.nvm.count,
+                );
+            }
+        }
+    }
+    if (rc == 0) {
+        rc = startHw(a, mut c);
+    }
+    if (rc == 0 && rfkill(a)) {
+        unsafe { klog(KLOG_WARN, "iwm: %s: the radio is switched off (the machine's Wi-Fi switch or key)\0".ptr as *CChar, nameOf(a)); }
+        rc = -EPERM;
+    }
+    if (rc == 0) {
+        rc = runInit(a, mut c, file, false);
+    }
+    if (rc == 0) {
+        // "Should stop and start HW since INIT image just loaded."
+        let _ = stopDevice(a, mut c);
+        rc = startHw(a, mut c);
+    }
+    if (rc == 0) {
+        rc = runRegular(a, mut c, file);
+    }
+    // Safety: `fw` was loaded above; nothing keeps a pointer into it (`file` is not used again).
+    unsafe { firmware_release(slot); }
+    if (rc != 0) {
+        let _ = stopDevice(a, mut c);
+        return rc;
+    }
+    c.started = true;
+    {
+        var guard = a.shared.lock();
+        guard.data().regular = true;
+    }
+    return 0;
+}
+
+// ---- Rates (iwm_rates, iwm_ack_rates, iwm_set_rate_table) ----
+
+/// iwm_rates' places: each legacy rate in units of 500 kb/s and the code the firmware knows it by (IWM_RATE_*_PLCP);
+/// 0 where a place is HT's alone. Places 0 to 3 are 802.11b's (CCK), the rest OFDM.
+static RATE_500: [u8; 16] = [2, 4, 11, 22, 12, 18, 24, 0, 36, 48, 0, 72, 0, 96, 0, 108];
+static RATE_PLCP: [u8; 16] = [10, 20, 55, 110, 13, 15, 5, 0, 7, 9, 0, 11, 0, 1, 0, 3];
+const RATE_PLACES: usize = 16;
+const FIRST_OFDM_RATE: usize = 4;
+const RATE_12M_PLACE: i32 = 6;
+const RATE_24M_PLACE: i32 = 9;
+
+/// The place of `rate` (500 kb/s, with or without the mark "basic") in iwm_rates, if it is one of them.
+fn ratePlace(rate: u8) -> usize? {
+    let r = rate & 0x7f;
+    for (i in 0..RATE_PLACES) {
+        if (RATE_500[i] != 0 && RATE_500[i] == r) {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// A rate as the firmware is told it (rate_n_flags): its code, the first antenna, and the mark of an 802.11b rate
+/// (iwm_tx_fill_cmd, iwm_set_rate_table).
+fn rateWord(place: usize) -> u32 =>
+    (RATE_PLCP[place] as u32) | RATE_MCS_ANT_A_MSK | (if (place < FIRST_OFDM_RATE) RATE_MCS_CCK_MSK else 0u32);
+
+/// The network the chip is tuned to, from the layer's `join`, and how far the firmware has been told of it (iwm(4)'s
+/// IWM_FLAG_MAC_ACTIVE, IWM_FLAG_BINDING_ACTIVE and IWM_FLAG_STA_ACTIVE, and whether iwm_run ran).
+struct Bss {
+    bssid: [u8; 6];
+    channel: u8;
+    band5: bool;
+    interval: u16;
+    capability: u16;
+    /// Bit n: iwm_rates' place n is a rate of the access point's; and one it calls basic.
+    have: u32;
+    basic: u32;
+    /// The place of the lowest basic rate: the rate of every frame that names its own.
+    lowest: usize;
+    aid: u16;
+    macActive: bool;
+    bindingActive: bool;
+    staActive: bool;
+    running: bool;
+}
+
+@constant
+fn noBss() -> Bss => Bss {
+    bssid: [0; 6], channel: 0, band5: false, interval: 0, capability: 0, have: 0, basic: 0, lowest: 0, aid: 0,
+    macActive: false, bindingActive: false, staActive: false, running: false,
+};
+
+/// iwm_ack_rates: the rates acknowledgements may come at, as two sets of bits: the basic ones, and every mandatory
+/// rate below the lowest of them (IEEE 802.11-2007 9.6, as iwm(4) quotes it).
+fn ackRates(b: borrow Bss, cck: borrow mut u32, ofdm: borrow mut u32) {
+    var c: u32 = 0;
+    var o: u32 = 0;
+    var lowCck: i32 = -1;
+    var lowOfdm: i32 = -1;
+    if (!b.band5) {
+        for (i in 0..FIRST_OFDM_RATE) {
+            if ((b.basic & (1u32 << truncate<u32>(i))) != 0) {
+                c |= 1u32 << truncate<u32>(i);
+                if (lowCck == -1 || lowCck > truncate<i32>(i)) {
+                    lowCck = truncate<i32>(i);
+                }
+            }
+        }
+    }
+    for (i in FIRST_OFDM_RATE..RATE_PLACES) {
+        if ((b.basic & (1u32 << truncate<u32>(i))) != 0) {
+            o |= 1u32 << truncate<u32>(i - FIRST_OFDM_RATE);
+            if (lowOfdm == -1 || lowOfdm > truncate<i32>(i)) {
+                lowOfdm = truncate<i32>(i);
+            }
+        }
+    }
+    if (RATE_24M_PLACE < lowOfdm) {
+        o |= 1u32 << 5;
+    }
+    if (RATE_12M_PLACE < lowOfdm) {
+        o |= 1u32 << 2;
+    }
+    o |= 1; // 6 Mb/s: there, or needed
+    if (3 < lowCck) {
+        c |= 1u32 << 3;
+    }
+    if (2 < lowCck) {
+        c |= 1u32 << 2;
+    }
+    if (1 < lowCck) {
+        c |= 1u32 << 1;
+    }
+    c |= 1; // 1 Mb/s: there, or needed
+    *cck = c;
+    *ofdm = o & 0xff; // iwm(4) keeps these in a byte, which is what its firmware has been told for years
+}
+
+// ---- What the firmware is told of a network (iwm_phy_ctxt_cmd, iwm_mac_ctxt_cmd, iwm_binding_cmd, iwm_add_sta_cmd,
+// iwm_protect_session, iwm_sf_config, iwm_allow_mcast, iwm_power_mac_update_mode, iwm_update_quotas, iwm_setrates) ----
+
+/// iwm_phy_ctxt_cmd: radio context `id` added on, or moved to, `channel`: 20 MHz wide, one chain.
+fn sendPhyContext(a: borrow Iwm, c: borrow mut Ctl, id: u32, action: u32, channel: u8, band5: bool) -> i32 {
+    let p = cmdBegin(a.cmd.va, PHY_CONTEXT_CMD);
+    put32(p, O_PHY_CTXT_ID_AND_COLOR, id); // IWM_FW_CMD_ID_AND_COLOR(id, 0)
+    put32(p, O_PHY_CTXT_ACTION, action);
+    put32(p, O_PHY_CTXT_APPLY_TIME, 0);
+    p[O_PHY_CTXT_CI + 0] = truncate<u8>(if (band5) PHY_BAND_5 else PHY_BAND_24);
+    p[O_PHY_CTXT_CI + 1] = channel;
+    p[O_PHY_CTXT_CI + 2] = truncate<u8>(PHY_VHT_CHANNEL_MODE20);
+    p[O_PHY_CTXT_CI + 3] = truncate<u8>(PHY_VHT_CTRL_POS_1_BELOW);
+    put32(
+        p, O_PHY_CTXT_RXCHAIN_INFO,
+        (rxAnt(c) << PHY_RX_CHAIN_VALID_POS) | (1u32 << PHY_RX_CHAIN_CNT_POS) | (1u32 << PHY_RX_CHAIN_MIMO_CNT_POS),
+    );
+    put32(p, O_PHY_CTXT_TXCHAIN_INFO, txAnt(c));
+    return cmdRun(a, mut c, PHY_CONTEXT_CMD, SZ_PHY_CONTEXT_CMD);
+}
+
+/// The contention parameters of each of the firmware's four queues, in the order of its FIFOs (background, best
+/// effort, video, voice): 802.11's defaults for a station (IEEE 802.11-2020 Table 9-155), which are net80211's.
+static EDCA_CW_MIN: [u16; 4] = [15, 15, 7, 3];
+static EDCA_CW_MAX: [u16; 4] = [1023, 1023, 15, 7];
+static EDCA_AIFSN: [u8; 4] = [7, 3, 2, 2];
+static EDCA_TXOP: [u16; 4] = [0, 0, 3008, 1504];
+/// A time unit of 802.11, in microseconds (IEEE80211_DUR_TU).
+const TU: u32 = 1024;
+
+/// iwm_mac_ctxt_cmd: this station on the network, added, changed or removed. With `assoc`, and once the access
+/// point's beacon told when its DTIM is, the firmware is told that the station is associated; until then it is
+/// told to pass every beacon (iwm_mac_ctxt_cmd's own rule).
+fn sendMacContext(a: borrow Iwm, c: borrow mut Ctl, action: u32, assoc: bool) -> i32 {
+    let p = cmdBegin(a.cmd.va, MAC_CONTEXT_CMD);
+    put32(p, O_MAC_CTX_ID_AND_COLOR, 0);
+    put32(p, O_MAC_CTX_ACTION, action);
+    put32(p, O_MAC_CTX_MAC_TYPE, FW_MAC_TYPE_BSS_STA);
+    put32(p, O_MAC_CTX_TSF_ID, TSF_ID_A);
+    p[O_MAC_CTX_NODE_ADDR..O_MAC_CTX_NODE_ADDR + 6].copyFrom(c.nvm.mac[..]);
+    p[O_MAC_CTX_BSSID_ADDR..O_MAC_CTX_BSSID_ADDR + 6].copyFrom(c.bss.bssid[..]);
+    var cck: u32 = 0;
+    var ofdm: u32 = 0;
+    ackRates(borrow c.bss, mut cck, mut ofdm);
+    put32(p, O_MAC_CTX_CCK_RATES, cck);
+    put32(p, O_MAC_CTX_OFDM_RATES, ofdm);
+    put32(p, O_MAC_CTX_CCK_SHORT_PREAMBLE, if ((c.bss.capability & 0x0020) != 0) MAC_FLG_SHORT_PREAMBLE else 0u32);
+    put32(p, O_MAC_CTX_SHORT_SLOT, if (c.bss.band5 || (c.bss.capability & 0x0400) != 0) MAC_FLG_SHORT_SLOT else 0u32);
+    for (fifo in 0..4usize) {
+        let e = O_MAC_CTX_AC + fifo * SZ_AC_QOS;
+        put16(p, e + O_AC_QOS_CW_MIN, EDCA_CW_MIN[fifo]);
+        put16(p, e + O_AC_QOS_CW_MAX, EDCA_CW_MAX[fifo]);
+        p[e + O_AC_QOS_AIFSN] = EDCA_AIFSN[fifo];
+        p[e + O_AC_QOS_FIFOS_MASK] = 1u8 << truncate<u8>(fifo);
+        put16(p, e + O_AC_QOS_EDCA_TXOP, EDCA_TXOP[fifo]);
+    }
+    var seen = false;
+    var tsf: u64 = 0;
+    var stamp: u32 = 0;
+    var count: u32 = 0;
+    var period: u32 = 0;
+    {
+        var guard = a.shared.lock();
+        let s = guard.data();
+        seen = s.bcnSeen;
+        tsf = s.bcnTsf;
+        stamp = s.bcnStamp;
+        count = s.dtimCount as u32;
+        period = s.dtimPeriod as u32;
+    }
+    var filter = MAC_FILTER_ACCEPT_GRP;
+    let interval = c.bss.interval as u32;
+    if (assoc && c.bss.aid != 0 && seen && period != 0) {
+        // iwm_mac_ctxt_cmd_fill_sta. The count, the interval and the access point's clock are a beacon's, which
+        // anybody can send: the sums wrap, as iwm(4)'s do in C, and a beacon that says nonsense gets the firmware
+        // told nonsense about when to wake, not the kernel stopped by a checked overflow. (255 beacons of 65535
+        // time units are more microseconds than 32 bits hold.)
+        let off = count.wrappingMul(interval).wrappingMul(TU);
+        let dtimTsf = tsf.wrappingAdd(off as u64);
+        let st = O_MAC_CTX_STA;
+        put32(p, st + O_MAC_STA_IS_ASSOC, 1);
+        put32(p, st + O_MAC_STA_DTIM_TIME, stamp.wrappingAdd(off));
+        put32(p, st + O_MAC_STA_DTIM_TSF, lo32(dtimTsf));
+        put32(p, st + O_MAC_STA_DTIM_TSF + 4, hi32(dtimTsf));
+        put32(p, st + O_MAC_STA_BI, interval);
+        put32(p, st + O_MAC_STA_BI_RECIPROCAL, 0xffffffffu32 / interval);
+        put32(p, st + O_MAC_STA_DTIM_INTERVAL, interval * period);
+        put32(p, st + O_MAC_STA_DTIM_RECIPROCAL, 0xffffffffu32 / (interval * period));
+        put32(p, st + O_MAC_STA_LISTEN_INTERVAL, 10);
+        put32(p, st + O_MAC_STA_ASSOC_ID, c.bss.aid as u32);
+        put32(p, st + O_MAC_STA_ASSOC_BEACON_ARRIVE_TIME, stamp);
+    } else {
+        filter |= MAC_FILTER_IN_BEACON;
+    }
+    put32(p, O_MAC_CTX_FILTER_FLAGS, filter);
+    return cmdRun(a, mut c, MAC_CONTEXT_CMD, SZ_MAC_CTX_CMD);
+}
+
+/// iwm_binding_cmd: the station bound to radio context 0, or unbound. The firmware's answer is read.
+fn sendBinding(a: borrow Iwm, c: borrow mut Ctl, action: u32) -> i32 {
+    let p = cmdBegin(a.cmd.va, BINDING_CONTEXT_CMD);
+    put32(p, O_BINDING_ID_AND_COLOR, 0);
+    put32(p, O_BINDING_ACTION, action);
+    put32(p, O_BINDING_MACS, 0);
+    put32(p, O_BINDING_MACS + 4, FW_CTXT_INVALID);
+    put32(p, O_BINDING_MACS + 8, FW_CTXT_INVALID);
+    put32(p, O_BINDING_PHY, 0);
+    var status: u32 = 1;
+    let rc = cmdStatus(a, mut c, BINDING_CONTEXT_CMD, SZ_BINDING_CMD_V1, mut status);
+    if (rc != 0) {
+        return rc;
+    }
+    return if (status == 0) 0 else -EIO;
+}
+
+/// What iwm_add_sta_cmd and iwm_drain_sta send.
+const STA_ADD: u32 = 0;      // the access point, as the station the firmware sends to
+const STA_UPDATE: u32 = 1;   // the same again, once it took this station
+const STA_DRAIN: u32 = 2;    // what waits for it is to be thrown away
+const STA_NO_DRAIN: u32 = 3;
+
+/// iwm_add_sta_cmd, iwm_drain_sta: the firmware's station 0 is the access point. The firmware's answer is read.
+fn sendSta(a: borrow Iwm, c: borrow mut Ctl, what: u32) -> i32 {
+    let p = cmdBegin(a.cmd.va, ADD_STA);
+    p[O_ADD_STA_STA_ID] = truncate<u8>(STATION_ID);
+    if (what == STA_DRAIN || what == STA_NO_DRAIN) {
+        p[O_ADD_STA_ADD_MODIFY] = truncate<u8>(STA_MODE_MODIFY);
+        put32(p, O_ADD_STA_STATION_FLAGS, if (what == STA_DRAIN) STA_FLG_DRAIN_FLOW else 0u32);
+        put32(p, O_ADD_STA_STATION_FLAGS_MSK, STA_FLG_DRAIN_FLOW);
+    } else {
+        put32(p, O_ADD_STA_MAC_ID_N_COLOR, 0);
+        put16(p, O_ADD_STA_TID_DISABLE_TX, 0xffff);
+        // The four queues of iwm_ac_to_tx_fifo, which the start enabled.
+        put32(p, O_ADD_STA_TFD_QUEUE_MSK, 0xfu32 << DQA_MIN_MGMT_QUEUE);
+        put32(p, O_ADD_STA_STATION_FLAGS_MSK, STA_FLG_FAT_EN_MSK | STA_FLG_MIMO_EN_MSK);
+        if (what == STA_UPDATE) {
+            p[O_ADD_STA_ADD_MODIFY] = truncate<u8>(STA_MODE_MODIFY);
+            p[O_ADD_STA_MODIFY_MASK] = truncate<u8>(STA_MODIFY_QUEUES | STA_MODIFY_TID_DISABLE_TX);
+        } else {
+            p[O_ADD_STA_ADDR..O_ADD_STA_ADDR + 6].copyFrom(c.bss.bssid[..]);
+        }
+    }
+    var status: u32 = 0;
+    let rc = cmdStatus(a, mut c, ADD_STA, SZ_ADD_STA_CMD_V7, mut status);
+    if (rc != 0) {
+        return rc;
+    }
+    return if ((status & ADD_STA_STATUS_MASK) == ADD_STA_SUCCESS) 0 else -EIO;
+}
+
+/// iwm_protect_session: the firmware is asked to stay on the network's channel for two beacons' time, which is
+/// when the station authenticates and associates. Nothing depends on its answer but the memory of having asked
+/// (iwm(4) goes on without it too).
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn protectSession(a: borrow Iwm, c: borrow mut Ctl) {
+    let p = cmdBegin(a.cmd.va, TIME_EVENT_CMD);
+    let interval = c.bss.interval as u32;
+    put32(p, O_TIME_EVENT_ID_AND_COLOR, 0);
+    put32(p, O_TIME_EVENT_ACTION, FW_CTXT_ACTION_ADD);
+    put32(p, O_TIME_EVENT_ID, TE_BSS_STA_AGGRESSIVE_ASSOC);
+    put32(p, O_TIME_EVENT_APPLY_TIME, 0);
+    put32(p, O_TIME_EVENT_MAX_DELAY, interval / 2);
+    put32(p, O_TIME_EVENT_INTERVAL, 1);
+    put32(p, O_TIME_EVENT_DURATION, 2 * interval);
+    p[O_TIME_EVENT_REPEAT] = 1;
+    p[O_TIME_EVENT_MAX_FRAGS] = truncate<u8>(TE_V2_FRAG_NONE);
+    put16(
+        p, O_TIME_EVENT_POLICY,
+        truncate<u16>(TE_V2_NOTIF_HOST_EVENT_START | TE_V2_NOTIF_HOST_EVENT_END | T2_V2_START_IMMEDIATELY),
+    );
+    let rc = cmdRun(a, mut c, TIME_EVENT_CMD, SZ_TIME_EVENT_CMD);
+    let got = answer(a);
+    if (rc != 0 || got.length != SZ_TIME_EVENT_RESP || le32(got, O_TIME_EVENT_RESP_STATUS) != 0) {
+        unsafe { klog(KLOG_WARN, "iwm: %s: the firmware did not take the time to join in (%d); going on\0".ptr as *CChar, nameOf(a), rc); }
+        return;
+    }
+    var guard = a.shared.lock();
+    let s = guard.data();
+    s.teUid = le32(got, O_TIME_EVENT_RESP_UNIQUE_ID);
+    s.teActive = true;
+}
+
+/// iwm_unprotect_session: that time is given back, when it has not ended by itself.
+fn unprotectSession(a: borrow Iwm, c: borrow mut Ctl) {
+    var uid: u32 = 0;
+    {
+        var guard = a.shared.lock();
+        let s = guard.data();
+        if (!s.teActive) {
+            return;
+        }
+        uid = s.teUid;
+        s.teActive = false;
+    }
+    let p = cmdBegin(a.cmd.va, TIME_EVENT_CMD);
+    put32(p, O_TIME_EVENT_ID_AND_COLOR, 0);
+    put32(p, O_TIME_EVENT_ACTION, FW_CTXT_ACTION_REMOVE);
+    put32(p, O_TIME_EVENT_ID, uid);
+    let _ = cmdRun(a, mut c, TIME_EVENT_CMD, SZ_TIME_EVENT_CMD);
+    delay(100);
+}
+
+/// iwm_allow_mcast: every group's frames of this network are taken.
+fn sendMcast(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    let p = cmdBegin(a.cmd.va, MCAST_FILTER_CMD);
+    p[O_MCAST_FILTER_OWN] = 1;
+    p[O_MCAST_PASS_ALL] = 1;
+    p[O_MCAST_BSSID..O_MCAST_BSSID + 6].copyFrom(c.bss.bssid[..]);
+    return cmdRun(a, mut c, MCAST_FILTER_CMD, SZ_MCAST_FILTER_CMD);
+}
+
+/// iwm_power_mac_update_mode: the station does not sleep (no 802.11 power save), and the firmware keeps the
+/// association alive by itself every 25 seconds, or three DTIMs when that is longer.
+fn sendMacPower(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    var period: u32 = 0;
+    {
+        var guard = a.shared.lock();
+        period = guard.data().dtimPeriod as u32;
+    }
+    if (period == 0) {
+        period = 1;
+    }
+    var alive = 3 * period * (c.bss.interval as u32);
+    if (alive < 1000 * POWER_KEEP_ALIVE_PERIOD_SEC) {
+        alive = 1000 * POWER_KEEP_ALIVE_PERIOD_SEC;
+    }
+    let p = cmdBegin(a.cmd.va, MAC_PM_POWER_TABLE);
+    put32(p, O_MAC_POWER_ID_AND_COLOR, 0);
+    put16(p, O_MAC_POWER_FLAGS, truncate<u16>(POWER_FLAGS_POWER_SAVE_ENA_MSK));
+    put16(p, O_MAC_POWER_KEEP_ALIVE_SECONDS, truncate<u16>((alive + 999) / 1000));
+    return cmdRun(a, mut c, MAC_PM_POWER_TABLE, SZ_MAC_POWER_CMD);
+}
+
+/// iwm_update_quotas: all of the radio's time for this network (the only one), or none of it.
+fn sendQuota(a: borrow Iwm, c: borrow mut Ctl, running: bool) -> i32 {
+    let p = cmdBegin(a.cmd.va, TIME_QUOTA_CMD);
+    for (i in 0..MAX_BINDINGS as usize) {
+        put32(p, i * SZ_TIME_QUOTA_DATA_V1 + O_QUOTA_ID_AND_COLOR, FW_CTXT_INVALID);
+    }
+    put32(p, O_QUOTA_ID_AND_COLOR, 0);
+    put32(p, O_QUOTA_QUOTA, if (running) MAX_QUOTA else 0u32);
+    return cmdRun(a, mut c, TIME_QUOTA_CMD, SZ_TIME_QUOTA_CMD_V1);
+}
+
+/// iwm_setrates, iwm_set_rate_table: the rates the firmware tries a data frame at, one after the other: from the
+/// place `top` down through the access point's rates to the lowest basic one, which fills the rest of the table.
+/// Down by speed, not by place: iwm_rates has the four CCK rates before the OFDM ones, so a walk down its places
+/// (which is iwm(4)'s) goes from 6 Mb/s up to 11 on a network that has both, and spends tries of a weak link on
+/// a rate faster than the one that just failed.
+/// Safety: klog copies its arguments: a static format and the device's terminated name (device.h).
+fn sendLq(a: borrow Iwm, c: borrow mut Ctl, top: usize) -> i32 {
+    let p = cmdBegin(a.cmd.va, LQ_CMD);
+    p[O_LQ_STA_ID] = truncate<u8>(STATION_ID);
+    p[O_LQ_SINGLE_STREAM_ANT_MSK] = truncate<u8>(ANT_A);
+    p[O_LQ_DUAL_STREAM_ANT_MSK] = truncate<u8>(ANT_AB);
+    put16(p, O_LQ_AGG_TIME_LIMIT, 4000);
+    p[O_LQ_AGG_DISABLE_START_TH] = 3;
+    p[O_LQ_AGG_FRAME_CNT_LIMIT] = 0x3f;
+    var n: usize = 0;
+    var below = RATE_500[top] as u32 + 1; // the rates slower than this are still to come
+    let least = RATE_500[c.bss.lowest] as u32;
+    while (n < LQ_MAX_RETRY_NUM as usize) {
+        // The fastest of the access point's rates that is slower than the last one taken and no slower than the
+        // lowest basic one.
+        var next = RATE_PLACES;
+        for (place in 0..RATE_PLACES) {
+            let speed = RATE_500[place] as u32;
+            if ((c.bss.have & (1u32 << truncate<u32>(place))) != 0 && speed < below && speed >= least &&
+                (next == RATE_PLACES || speed > RATE_500[next] as u32)) {
+                next = place;
+            }
+        }
+        if (next == RATE_PLACES) {
+            break;
+        }
+        put32(p, O_LQ_RS_TABLE + 4 * n, rateWord(next));
+        n += 1;
+        below = RATE_500[next] as u32;
+    }
+    while (n < LQ_MAX_RETRY_NUM as usize) {
+        put32(p, O_LQ_RS_TABLE + 4 * n, rateWord(c.bss.lowest));
+        n += 1;
+    }
+    let rc = cmdRun(a, mut c, LQ_CMD, SZ_LQ_CMD);
+    if (rc == -ETIMEDOUT) {
+        // iwm_setrates does not wait for this answer either (IWM_CMD_ASYNC).
+        unsafe { klog(KLOG_WARN, "iwm: %s: going on without that answer, as iwm(4) does\0".ptr as *CChar, nameOf(a)); }
+        return 0;
+    }
+    return rc;
+}
+
+/// The place a data frame's rates begin at, by how strong the access point's last beacon was. iwm(4) begins at
+/// the lowest rate and lets its rate control (AMRR) climb; this version has no rate control, so it begins where
+/// the signal suggests and leaves the way down to the firmware, which goes to the next lower rate with every
+/// retry of a frame.
+fn topRate(b: borrow Bss, rssi: i32, seen: bool) -> usize {
+    let most: u8 = if (!seen || rssi < -84) 12 else if (rssi < -78) 24 else if (rssi < -70) 48 else if (rssi < -62) 72 else 108;
+    var top = b.lowest;
+    for (i in 0..RATE_PLACES) {
+        if ((b.have & (1u32 << truncate<u32>(i))) != 0 && RATE_500[i] <= most && RATE_500[i] > RATE_500[top]) {
+            top = i;
+        }
+    }
+    return top;
+}
+
+// ---- Joining and leaving (iwm_auth, iwm_run, iwm_run_stop, iwm_deauth) ----
+
+/// The chip started, or started again after it stopped itself (what a scan and a join both need first). 0, or
+/// why not.
+/// Safety: klog copies its arguments; wlan_address copies the address it is given.
+unsafe fn ensureStarted(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    var dead: u32 = 0;
+    var index: u32 = 0;
+    {
+        var sg = a.shared.lock();
+        let s = sg.data();
+        dead = s.dead;
+        index = s.wlan;
+    }
+    if (c.started && dead != 0) {
+        // The firmware or the hardware failed, or the radio was switched off: from the start again.
+        klog(KLOG_INFO, "iwm: %s: starting the chip again\0".ptr as *CChar, nameOf(a));
+        let _ = stopDevice(a, mut c);
+    }
+    if (c.started) {
+        return 0;
+    }
+    let rc = start(a, mut c);
+    if (c.nvm.read && !c.addressed) {
+        // Until the layer has it: what it could not do this time (no memory for the interface) it may the next.
+        let told = wlan_address(index, borrow c.nvm.mac as *[u8; 6] as *u8);
+        if (told == 0) {
+            c.addressed = true;
+        } else {
+            klog(KLOG_ERROR, "iwm: %s: no interface for the adapter (%d)\0".ptr as *CChar, nameOf(a), told);
+        }
+    }
+    return rc;
+}
+
+/// Waits up to `ms` milliseconds for every frame handed to the chip to have been sent or given up; whether none
+/// is left (iwm_wait_tx_queues_empty).
+fn waitTxEmpty(a: borrow Iwm, ms: u32) -> bool {
+    var left = ms;
+    while (true) {
+        {
+            var guard = a.shared.lock();
+            let s = guard.data();
+            if (s.txQueued == 0) {
+                return true;
+            }
+            if (s.dead != 0) {
+                return false;
+            }
+        }
+        if (left == 0) {
+            return false;
+        }
+        left -= 1;
+        sleepMs();
+    }
+    return false;
+}
+
+/// iwm_auth: the firmware is told of the network in `c.bss`: where it is, this station on it, and the access point
+/// as the station frames are sent to. From then on frames can be sent. 0, or an errno with whatever was told taken
+/// back.
+fn joinSteps(a: borrow Iwm, c: borrow mut Ctl) -> i32 {
+    var rc = sendPhyContext(a, mut c, 0, FW_CTXT_ACTION_MODIFY, c.bss.channel, c.bss.band5);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = sendMacContext(a, mut c, FW_CTXT_ACTION_ADD, false);
+    if (rc != 0) {
+        return rc;
+    }
+    c.bss.macActive = true;
+    rc = sendBinding(a, mut c, FW_CTXT_ACTION_ADD);
+    if (rc != 0) {
+        return rc;
+    }
+    c.bss.bindingActive = true;
+    rc = sendSta(a, mut c, STA_ADD);
+    if (rc != 0) {
+        return rc;
+    }
+    c.bss.staActive = true;
+    // iwm_setrates: the table of a data frame's rates, all the lowest until the access point took the station.
+    // iwm_auth sends it before the firmware knows the station; here it follows the station.
+    rc = sendLq(a, mut c, c.bss.lowest);
+    if (rc != 0) {
+        return rc;
+    }
+    {
+        var guard = a.shared.lock();
+        let s = guard.data();
+        s.txRate = rateWord(c.bss.lowest);
+        s.bcDw = (c.fw.flags & UCODE_TLV_FLAGS_DW_BC_TABLE) != 0;
+        s.txOn = true;
+    }
+    protectSession(a, mut c);
+    delay(100);
+    return 0;
+}
+
+/// iwm_run_stop and iwm_deauth: everything the firmware was told of the network is taken back, in the reverse
+/// order, after what the station still had to say (its farewell) went out. A firmware that does not follow is
+/// stopped, and the next scan or join starts the chip again (iwm(4) restarts it at once).
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+fn leaveSteps(a: borrow Iwm, c: borrow mut Ctl) {
+    var dead = false;
+    {
+        var guard = a.shared.lock();
+        let s = guard.data();
+        s.track = false;
+        dead = s.dead != 0;
+    }
+    if (!c.bss.macActive && !c.bss.bindingActive && !c.bss.staActive) {
+        c.bss = noBss();
+        return;
+    }
+    if (!c.started || dead) {
+        // The chip stopped by itself: the firmware that knew the network is gone.
+        var guard = a.shared.lock();
+        guard.data().txOn = false;
+        c.bss = noBss();
+        return;
+    }
+    let _ = waitTxEmpty(a, 300);
+    {
+        var guard = a.shared.lock();
+        guard.data().txOn = false;
+    }
+    var rc: i32 = 0;
+    if (c.bss.running) {
+        // iwm_run_stop.
+        let _ = sendSfConfig(a, mut c, SF_INIT_OFF);
+        let _ = sendNoBeaconFilter(a, mut c);
+        rc = sendQuota(a, mut c, false);
+        if (rc == 0) {
+            rc = sendMacContext(a, mut c, FW_CTXT_ACTION_MODIFY, false);
+        }
+        c.bss.running = false;
+    }
+    // iwm_deauth.
+    if (rc == 0) {
+        unprotectSession(a, mut c);
+    }
+    if (rc == 0 && c.bss.staActive) {
+        // iwm_flush_sta: what still waits for the access point is thrown away, and the chip says so frame by frame.
+        rc = sendSta(a, mut c, STA_DRAIN);
+        if (rc == 0) {
+            let p = cmdBegin(a.cmd.va, TXPATH_FLUSH);
+            // The layout of this command's first version, which is the one this firmware's own table of command
+            // versions names: the queues, and "flush" (FreeBSD's iwm_mvm_flush_tx_path sends it so).
+            put32(p, O_FLUSH_QUEUES_CTL, 0xfu32 << DQA_MIN_MGMT_QUEUE);
+            put16(p, O_FLUSH_FLUSH_CTL, truncate<u16>(DUMP_TX_FIFO_FLUSH));
+            rc = cmdRun(a, mut c, TXPATH_FLUSH, SZ_TX_PATH_FLUSH_CMD_V1);
+        }
+        if (rc == 0 && !waitTxEmpty(a, FLUSH_WAIT_MS)) {
+            rc = -ETIMEDOUT;
+        }
+        if (rc == 0) {
+            rc = sendSta(a, mut c, STA_NO_DRAIN);
+        }
+        if (rc == 0) {
+            let p = cmdBegin(a.cmd.va, REMOVE_STA);
+            p[O_RM_STA_STA_ID] = truncate<u8>(STATION_ID);
+            rc = cmdRun(a, mut c, REMOVE_STA, SZ_RM_STA_CMD);
+        }
+        if (rc == 0) {
+            c.bss.staActive = false;
+        }
+    }
+    if (rc == 0 && c.bss.bindingActive) {
+        rc = sendBinding(a, mut c, FW_CTXT_ACTION_REMOVE);
+        if (rc == 0) {
+            c.bss.bindingActive = false;
+        }
+    }
+    if (rc == 0 && c.bss.macActive) {
+        rc = sendMacContext(a, mut c, FW_CTXT_ACTION_REMOVE, false);
+        if (rc == 0) {
+            c.bss.macActive = false;
+        }
+    }
+    if (rc == 0) {
+        rc = sendPhyContext(a, mut c, 0, FW_CTXT_ACTION_MODIFY, 1, false);
+    }
+    if (rc != 0) {
+        unsafe {
+            klog(
+                KLOG_ERROR, "iwm: %s: the firmware did not let go of the network (%d); stopping the chip\0".ptr as *CChar,
+                nameOf(a), rc,
+            );
+        }
+        let _ = stopDevice(a, mut c);
+    }
+    c.bss = noBss();
+}
+
+/// The Wi-Fi layer's `join` (wlan.h; iwm_auth): the chip is started when it is not, tuned to the access point, and
+/// from the return on takes frames for it. 0, -EINVAL for a network without a rate this driver has or with
+/// beacons closer than the firmware survives, -EBUSY while a scan runs, or what the start or the firmware says.
+/// Safety: the layer calls it with the Iwm it was registered with, live until wlan_unregister returns, and a
+/// request that is valid for the call, in thread context.
+@callback
+unsafe fn iwmJoin(arg: *mut void, req: *wlan_join) -> i32 {
+    let a = Ptr.toBorrow(arg as *Iwm);
+    let r = Ptr.toBorrow(req);
+    var guard = a.ctl.lock();
+    let c = guard.data();
+    let started = ensureStarted(a, mut c);
+    if (started != 0) {
+        return started;
+    }
+    {
+        var sg = a.shared.lock();
+        if (sg.data().scanning) {
+            return -EBUSY;
+        }
+    }
+    leaveSteps(a, mut c); // a join over a join
+    if (!c.started) {
+        return -EIO; // letting go failed, and the chip was stopped: the layer tries again
+    }
+    // FreeBSD's iwm_mvm_mac_ctxt_changed: the firmware does not survive beacons closer than 16 time units.
+    if (r.interval < 16 || r.nrates > 16) {
+        return -EINVAL;
+    }
+    var b = noBss();
+    b.bssid = r.bssid;
+    b.channel = r.channel;
+    b.band5 = r.band != 0;
+    b.interval = r.interval;
+    b.capability = r.capability;
+    var lowAny: usize = RATE_PLACES;
+    var lowBasic: usize = RATE_PLACES;
+    for (i in 0..r.nrates as usize) {
+        let place = ratePlace(r.rates[i]) ?? { continue; };
+        if (b.band5 && place < FIRST_OFDM_RATE) {
+            continue; // no 802.11b on the high band
+        }
+        b.have |= 1u32 << truncate<u32>(place);
+        if (lowAny == RATE_PLACES || RATE_500[place] < RATE_500[lowAny]) {
+            lowAny = place;
+        }
+        if ((r.rates[i] & 0x80) != 0) {
+            b.basic |= 1u32 << truncate<u32>(place);
+            if (lowBasic == RATE_PLACES || RATE_500[place] < RATE_500[lowBasic]) {
+                lowBasic = place;
+            }
+        }
+    }
+    if (lowAny == RATE_PLACES) {
+        return -EINVAL;
+    }
+    b.lowest = if (lowBasic != RATE_PLACES) lowBasic else lowAny;
+    c.bss = b;
+    {
+        var sg = a.shared.lock();
+        let s = sg.data();
+        s.bssid = r.bssid;
+        s.bcnSeen = false;
+        s.dtimPeriod = 0;
+        s.dtimCount = 0;
+        s.track = true;
+    }
+    let rc = joinSteps(a, mut c);
+    if (rc != 0) {
+        klog(KLOG_ERROR, "iwm: %s: the firmware did not take the network (%d)\0".ptr as *CChar, nameOf(a), rc);
+        leaveSteps(a, mut c);
+    }
+    return rc;
+}
+
+/// The Wi-Fi layer's `assoc` (wlan.h; iwm_run): the access point took the station. The firmware is told so once a
+/// beacon said when the access point's DTIM is, which it wants to know; then how the station listens, that all
+/// the radio's time is this network's, and the rates. 0, -ENOTCONN without a join, -ETIMEDOUT when no beacon
+/// comes, or what the firmware says.
+/// Safety: as iwmJoin.
+@callback
+unsafe fn iwmAssoc(arg: *mut void, req: *wlan_assoc) -> i32 {
+    let a = Ptr.toBorrow(arg as *Iwm);
+    var guard = a.ctl.lock();
+    let c = guard.data();
+    if (!c.started || !c.bss.staActive) {
+        return -ENOTCONN;
+    }
+    c.bss.aid = Ptr.toBorrow(req).aid;
+    // Up to five beacons' time and a little for one beacon with its DTIM.
+    var left = 5 * (c.bss.interval as u32) + 100;
+    var rssi: i32 = 0;
+    var seen = false;
+    while (true) {
+        {
+            var sg = a.shared.lock();
+            let s = sg.data();
+            if (s.dead != 0) {
+                return -EIO;
+            }
+            seen = s.bcnSeen && s.dtimPeriod != 0;
+            rssi = s.bcnRssi;
+        }
+        if (seen || left == 0) {
+            break;
+        }
+        left -= 1;
+        sleepMs();
+    }
+    if (!seen) {
+        klog(KLOG_WARN, "iwm: %s: no beacon of the access point's came after it took the station\0".ptr as *CChar, nameOf(a));
+        return -ETIMEDOUT;
+    }
+    var rc = sendSta(a, mut c, STA_UPDATE);
+    if (rc == 0) {
+        rc = sendMacContext(a, mut c, FW_CTXT_ACTION_MODIFY, true);
+    }
+    if (rc == 0) {
+        rc = sendSfConfig(a, mut c, SF_FULL_ON);
+        if (rc == -ETIMEDOUT) {
+            // As at the start: iwm_sf_config does not wait for this answer.
+            klog(KLOG_WARN, "iwm: %s: going on without that answer, as iwm(4) does\0".ptr as *CChar, nameOf(a));
+            rc = 0;
+        }
+    }
+    if (rc == 0) {
+        rc = sendMcast(a, mut c);
+    }
+    if (rc == 0) {
+        rc = sendPower(a, mut c);
+    }
+    if (rc == 0) {
+        rc = sendMacPower(a, mut c);
+    }
+    if (rc == 0) {
+        rc = sendQuota(a, mut c, true);
+    }
+    if (rc == 0) {
+        rc = sendLq(a, mut c, topRate(borrow c.bss, rssi, true));
+    }
+    if (rc == 0) {
+        c.bss.running = true;
+    } else {
+        klog(KLOG_ERROR, "iwm: %s: the firmware did not take the association (%d)\0".ptr as *CChar, nameOf(a), rc);
+    }
+    return rc;
+}
+
+/// The Wi-Fi layer's `leave` (wlan.h; iwm_run_stop, iwm_deauth).
+/// Safety: as iwmJoin.
+@callback
+unsafe fn iwmLeave(arg: *mut void) {
+    let a = Ptr.toBorrow(arg as *Iwm);
+    var guard = a.ctl.lock();
+    let c = guard.data();
+    leaveSteps(a, mut c);
+}
+
+// ---- Frames out (iwm_tx, iwm_update_sched) ----
+
+/// iwm(4) sends every frame, the station's own and the stack's, through the first of the four queues (best
+/// effort): IWM_DQA_MIN_MGMT_QUEUE + EDCA_AC_BE.
+const TXQ: u32 = 5;
+/// Each place of that queue has this much memory of its own: the command's header, the transmit command, the
+/// frame's header and what pads it, and the frame's body, one after the other.
+const TX_SLOT: usize = 2048;
+/// In two pieces of DMA memory, not more: each piece is three words of the device's state, which is made on the
+/// kernel's stack (iwmProbe) before it is boxed.
+const TX_PER_CHUNK: u32 = 128;
+const TX_CHUNK: usize = 262144;
+const TX_CHUNKS: usize = 2;
+/// The longest frame taken (the Wi-Fi layer's own longest).
+const TX_FRAME_MAX: usize = 1600;
+/// iwm_tx's TB0_SIZE: the descriptor's first buffer is the first 16 bytes of the place's memory.
+const TB0_SIZE: usize = 16;
+
+/// The Wi-Fi layer's `tx` (wlan.h; iwm_tx): a whole 802.11 frame, already encrypted when it is to be, is copied
+/// into the queue's next place and the chip is told. The firmware is not given a key and adds nothing but the
+/// sequence number of a frame that has no QoS field. 0, -ENOTCONN without a network, -ENOBUFS when too many frames
+/// wait in the chip, -EMSGSIZE or -EINVAL for what is no frame this driver sends.
+/// Safety: `frame` points to `len` readable bytes (wlan.h). Any context: everything is under the device's spin
+/// lock, and nothing sleeps.
+@callback
+unsafe fn iwmTx(arg: *mut void, frame: *u8, len: u32) -> i32 {
+    let a = Ptr.toBorrow(arg as *Iwm);
+    let f = Slice.fromRaw(frame, len as usize);
+    if (f.length < 24 || f.length > TX_FRAME_MAX) {
+        return -EMSGSIZE;
+    }
+    let kind = f[0] & 0x0c;
+    let data = kind == 0x08;
+    if (kind != 0x00 && !data) {
+        return -EINVAL;
+    }
+    let qos = data && (f[0] & 0x80) != 0;
+    var hdrlen: usize = 24;
+    if (data && (f[1] & 0x03) == 0x03) {
+        hdrlen += 6;
+    }
+    if (qos) {
+        hdrlen += 2;
+    }
+    if (f.length < hdrlen) {
+        return -EINVAL;
+    }
+    let pad: usize = if ((hdrlen & 3) != 0) 4 - (hdrlen & 3) else 0;
+    let group = (f[4] & 1) != 0;
+    var guard = a.shared.lock();
+    let s = guard.data();
+    if (!s.txOn || s.dead != 0) {
+        return -ENOTCONN;
+    }
+    if (s.txQueued >= TX_RING_HIMARK) {
+        s.txRefused += 1;
+        return -ENOBUFS;
+    }
+    let idx = s.txCur;
+    let chunk = (idx / TX_PER_CHUNK) as usize;
+    let at = ((idx % TX_PER_CHUNK) as usize) * TX_SLOT;
+    let pa = a.txBuf[chunk].pa + at as u64;
+    let b = memAt(a.txBuf[chunk].va, at, TX_SLOT);
+    b[0..SZ_CMD_HEADER + SZ_TX_CMD].fill(0);
+    b[0] = truncate<u8>(TX_CMD);
+    b[2] = truncate<u8>(idx);
+    b[3] = truncate<u8>(TXQ);
+    let t = memAt(a.txBuf[chunk].va, at + SZ_CMD_HEADER, SZ_TX_CMD);
+    var flags = TX_CMD_FLG_BT_DIS;
+    if (!group) {
+        flags |= TX_CMD_FLG_ACK;
+    }
+    if (!qos) {
+        flags |= TX_CMD_FLG_SEQ_CTL; // the firmware numbers the frame
+    }
+    if (pad != 0) {
+        flags |= TX_CMD_FLG_MH_PAD;
+        put16(t, O_TX_CMD_OFFLOAD_ASSIST, truncate<u16>(TX_CMD_OFFLD_PAD));
+    }
+    t[O_TX_CMD_RTS_RETRY_LIMIT] = truncate<u8>(RTS_DFAULT_RETRY_LIMIT);
+    if (data && !group) {
+        // The rates of the table the firmware was given (iwm_setrates), from its first.
+        flags |= TX_CMD_FLG_STA_RATE;
+        t[O_TX_CMD_DATA_RETRY_LIMIT] = truncate<u8>(LOW_RETRY_LIMIT);
+    } else {
+        put32(t, O_TX_CMD_RATE_N_FLAGS, s.txRate);
+        t[O_TX_CMD_DATA_RETRY_LIMIT] = truncate<u8>(MGMT_DFAULT_RETRY_LIMIT);
+    }
+    if (data) {
+        t[O_TX_CMD_TID_TSPEC] = truncate<u8>(TID_NON_QOS);
+    } else {
+        t[O_TX_CMD_TID_TSPEC] = truncate<u8>(MAX_TID_COUNT);
+        let subtype = f[0] & 0xf0;
+        put16(t, O_TX_CMD_PM_FRAME_TIMEOUT, if (subtype == 0x00 || subtype == 0x20) 3u16 else 2u16);
+    }
+    put16(t, O_TX_CMD_LEN, truncate<u16>(f.length));
+    put32(t, O_TX_CMD_TX_FLAGS, flags);
+    t[O_TX_CMD_STA_ID] = truncate<u8>(STATION_ID);
+    put32(t, O_TX_CMD_LIFE_TIME, TX_CMD_LIFE_TIME_INFINITE);
+    // The firmware's scratch area is the command's own (iwm_alloc_tx_ring's scratch_paddr).
+    let scratch = pa + (SZ_CMD_HEADER + O_TX_CMD_SCRATCH) as u64;
+    put32(t, O_TX_CMD_DRAM_LSB_PTR, lo32(scratch));
+    t[O_TX_CMD_DRAM_MSB_PTR] = truncate<u8>(hi32(scratch) & 0xf);
+    let head = SZ_CMD_HEADER + SZ_TX_CMD;
+    b[head..head + hdrlen].copyFrom(f[0..hdrlen]);
+    b[head + hdrlen..head + hdrlen + pad].fill(0);
+    let body = f.length - hdrlen;
+    b[head + hdrlen + pad..head + hdrlen + pad + body].copyFrom(f[hdrlen..]);
+    // The descriptor: the first sixteen bytes, the rest of the command with the frame's header, and the body.
+    let ring = mem(a.txRing[TXQ as usize].va, a.txRing[TXQ as usize].size);
+    let d = (idx as usize) * SZ_TFD;
+    ring[d..d + SZ_TFD].fill(0);
+    put32(ring, d + O_TFD_TB0_LO, lo32(pa));
+    put16(ring, d + O_TFD_TB0_HI_N_LEN, truncate<u16>((hi32(pa) & 0xf) | (truncate<u32>(TB0_SIZE) << 4)));
+    let second = pa + TB0_SIZE as u64;
+    put32(ring, d + O_TFD_TB0_LO + SZ_TFD_TB, lo32(second));
+    put16(
+        ring, d + O_TFD_TB0_HI_N_LEN + SZ_TFD_TB,
+        truncate<u16>((hi32(second) & 0xf) | (truncate<u32>(head + hdrlen + pad - TB0_SIZE) << 4)),
+    );
+    ring[d + O_TFD_NUM_TBS] = 2;
+    if (body != 0) {
+        let third = pa + (head + hdrlen + pad) as u64;
+        put32(ring, d + O_TFD_TB0_LO + 2 * SZ_TFD_TB, lo32(third));
+        put16(ring, d + O_TFD_TB0_HI_N_LEN + 2 * SZ_TFD_TB, truncate<u16>((hi32(third) & 0xf) | (truncate<u32>(body) << 4)));
+        ring[d + O_TFD_NUM_TBS] = 3;
+    }
+    // iwm_update_sched: the scheduler's byte count for the place.
+    var count = truncate<u32>(f.length) + TX_CRC_SIZE + TX_DELIMITER_SIZE;
+    if (s.bcDw) {
+        count = (count + 3) / 4;
+    }
+    let table = mem(a.sched.va, a.sched.size);
+    let base = (TXQ as usize) * SZ_BC_TBL;
+    let entry = truncate<u16>((STATION_ID << 12) | count);
+    put16(table, base + (idx as usize) * 2, entry);
+    if (idx < TFD_QUEUE_SIZE_BC_DUP) {
+        put16(table, base + ((TFD_QUEUE_SIZE_MAX + idx) as usize) * 2, entry);
+    }
+    s.txCur = (idx + 1) % TX_RING_COUNT;
+    s.txQueued += 1;
+    // The frame, its descriptor and its count are in memory before the chip is told of them.
+    ordered(a, borrow a.txBuf[chunk]);
+    ordered(a, borrow a.txRing[TXQ as usize]);
+    ordered(a, borrow a.sched);
+    wr32(a, HBUS_TARG_WRPTR, (TXQ << 8) | s.txCur);
+    return 0;
+}
+
+/// iwm_rx_tx_cmd, iwm_txq_advance: the firmware is through with a frame, sent or given up. Its report names how
+/// far the queue has come, and every place before that is free again (iwm_reset_sched marks each in the
+/// scheduler's table).
+@context(irq)
+fn txDone(a: borrow Iwm, s: borrow mut Shared, p: Slice<u8>) {
+    if (p.length < SZ_TX_RESP + 4 || p[O_TX_RESP_FRAME_COUNT] != 1) {
+        return;
+    }
+    let status = (le16(p, O_TX_RESP_STATUS) as u32) & TX_STATUS_MSK;
+    if (status != TX_STATUS_SUCCESS && status != TX_STATUS_DIRECT_DONE) {
+        s.txFailed += 1;
+    }
+    let upTo = le32(p, SZ_TX_RESP) & (TX_RING_COUNT - 1);
+    let table = mem(a.sched.va, a.sched.size);
+    let base = (TXQ as usize) * SZ_BC_TBL;
+    while (s.txTail != upTo && s.txQueued != 0) {
+        let entry = truncate<u16>((STATION_ID << 12) | 1);
+        put16(table, base + (s.txTail as usize) * 2, entry);
+        if (s.txTail < TFD_QUEUE_SIZE_BC_DUP) {
+            put16(table, base + ((TFD_QUEUE_SIZE_MAX + s.txTail) as usize) * 2, entry);
+        }
+        s.txTail = (s.txTail + 1) % TX_RING_COUNT;
+        s.txQueued -= 1;
+        s.txSent += 1;
+    }
+}
+
+/// A beacon of the network the chip is tuned to: when it came by the chip's clock, the access point's clock in
+/// it, how strong it was, and its DTIM's count and period (IEEE 802.11-2020 9.4.2.5), which the firmware is told
+/// when the station is associated (iwm_mac_ctxt_cmd_fill_sta's ni_rstamp, ni_tstamp, ni_dtimcount, ni_dtimperiod).
+@context(irq)
+fn noteBeacon(s: borrow mut Shared, f: Slice<u8>) {
+    var tsf: u64 = 0;
+    for (i in 0..8usize) {
+        tsf |= (f[24 + i] as u64) << (8 * truncate<u32>(i));
+    }
+    s.bcnTsf = tsf;
+    s.bcnStamp = s.phyStamp;
+    s.bcnRssi = s.phyRssi;
+    s.bcnSeen = true;
+    var at: usize = 36;
+    while (at + 2 <= f.length) {
+        let n = f[at + 1] as usize;
+        if (at + 2 + n > f.length) {
+            break;
+        }
+        if (f[at] == 5 && n >= 2) {
+            s.dtimCount = f[at + 2];
+            s.dtimPeriod = f[at + 3];
+            break;
+        }
+        at += 2 + n;
+    }
+}
+
+// ---- A scan (iwm_lmac_scan, iwm_fill_probe_req, iwm_lmac_scan_fill_channels) ----
+
+/// iwm_scan_rate_n_flags: the rate a probe request is sent at, on the next of the antennas the chip has: 6 Mbit/s
+/// (iwm(4) never asks for 1 Mbit/s CCK here: its `no_cck` is always set).
+fn scanRate(c: borrow mut Ctl) -> u32 {
+    let valid = txAnt(c);
+    var ind = c.scanAntenna;
+    for (i in 0..RATE_MCS_ANT_NUM) {
+        ind = (ind + 1) % RATE_MCS_ANT_NUM;
+        if ((valid & (1u32 << ind)) != 0) {
+            c.scanAntenna = ind;
+            break;
+        }
+    }
+    return RATE_6M_PLCP | ((1u32 << c.scanAntenna) << RATE_MCS_ANT_POS);
+}
+
+/// iwm_lmac_scan: asks the firmware to listen on every channel the chip may use, once. With a name in `req` it
+/// also asks for that network on each (iwm(4)'s "active directed scan"); without one it only listens, as iwm(4)
+/// does. 0 once the firmware has taken the request, or an errno.
+fn lmacScan(a: borrow Iwm, c: borrow mut Ctl, req: borrow wlan_scan) -> i32 {
+    let slots = c.fw.scanChannels as usize;
+    let total = SZ_SCAN_REQ_LMAC + SZ_SCAN_CHANNEL_CFG_LMAC * slots + SZ_SCAN_PROBE_REQ_V1;
+    let p = cmdBegin(a.cmd.va, SCAN_OFFLOAD_REQUEST_CMD);
+    let named = req.ssid_len != 0 && req.ssid_len <= 32;
+    // The timings of iwlwifi's scan of a station that is not associated.
+    p[O_SCAN_ACTIVE_DWELL] = 10;
+    p[O_SCAN_PASSIVE_DWELL] = 110;
+    p[O_SCAN_FRAGMENTED_DWELL] = 44;
+    p[O_SCAN_EXTENDED_DWELL] = 90;
+    // iwm_lmac_scan's "bgscan": with a network joined the chip leaves it for no longer than this at a time, and
+    // does not ask on the channels it visits.
+    let joined = c.bss.staActive;
+    put32(p, O_SCAN_MAX_OUT_TIME, if (joined) 120u32 else 0u32);
+    put32(p, O_SCAN_SUSPEND_TIME, if (joined) 120u32 else 0u32);
+    put32(p, O_SCAN_SCAN_PRIO, SCAN_PRIORITY_HIGH);
+    // iwm_scan_rx_chain.
+    let rx = rxAnt(c);
+    put16(
+        p, O_SCAN_RX_CHAIN_SELECT,
+        truncate<u16>(
+            (rx << PHY_RX_CHAIN_VALID_POS) | (rx << PHY_RX_CHAIN_FORCE_MIMO_SEL_POS) | (rx << PHY_RX_CHAIN_FORCE_SEL_POS) |
+                (1u32 << PHY_RX_CHAIN_DRIVER_FORCE_POS),
+        ),
+    );
+    put32(p, O_SCAN_ITER_NUM, 1);
+    put32(p, O_SCAN_DELAY, 0);
+    var flags = LMAC_SCAN_FLAG_PASS_ALL | LMAC_SCAN_FLAG_ITER_COMPLETE | LMAC_SCAN_FLAG_EXTENDED_DWELL;
+    flags |= if (named) LMAC_SCAN_FLAG_PRE_CONNECTION else LMAC_SCAN_FLAG_PASSIVE;
+    let dsParam = capa(borrow c.fw, UCODE_TLV_CAPA_DS_PARAM_SET_IE_SUPPORT);
+    if (dsParam && capa(borrow c.fw, UCODE_TLV_CAPA_WFA_TPC_REP_IE_SUPPORT)) {
+        flags |= LMAC_SCAN_FLAGS_RRM_ENABLED;
+    }
+    put32(p, O_SCAN_SCAN_FLAGS, flags);
+    put32(p, O_SCAN_FLAGS, PHY_BAND_24 | (if (c.nvm.band5) PHY_BAND_5 else 0));
+    put32(p, O_SCAN_FILTER_FLAGS, MAC_FILTER_ACCEPT_GRP | MAC_FILTER_IN_BEACON);
+    // How a probe request is sent on each band.
+    for (band in 0..2usize) {
+        let t = O_SCAN_TX_CMD + band * SZ_SCAN_REQ_TX_CMD;
+        put32(p, t + O_SCAN_TX_TX_FLAGS, TX_CMD_FLG_SEQ_CTL | TX_CMD_FLG_BT_DIS);
+        put32(p, t + O_SCAN_TX_RATE_N_FLAGS, scanRate(mut c));
+        p[t + O_SCAN_TX_STA_ID] = truncate<u8>(AUX_STA_ID);
+    }
+    if (named) {
+        p[O_SCAN_DIRECT_SCAN] = 0; // the name's element
+        p[O_SCAN_DIRECT_SCAN + 1] = req.ssid_len;
+        p[O_SCAN_DIRECT_SCAN + 2..O_SCAN_DIRECT_SCAN + 2 + req.ssid_len as usize].copyFrom(req.ssid[0..req.ssid_len as usize]);
+    }
+    // iwm_lmac_scan_fill_channels.
+    var n: usize = 0;
+    for (i in 0..c.nvm.count as usize) {
+        if (n >= slots) {
+            break;
+        }
+        let ch = O_SCAN_DATA + n * SZ_SCAN_CHANNEL_CFG_LMAC;
+        put16(p, ch + O_SCAN_CH_CHANNEL_NUM, c.nvm.channels[i] as u16);
+        put16(p, ch + O_SCAN_CH_ITER_COUNT, 1);
+        put32(p, ch + O_SCAN_CH_ITER_INTERVAL, 0);
+        put32(p, ch + O_SCAN_CH_FLAGS, UNIFIED_SCAN_CHANNEL_PARTIAL | (if (named && !joined) 1u32 << 1 else 0)); // bit 1: name 0
+        n += 1;
+    }
+    p[O_SCAN_N_CHANNELS] = truncate<u8>(n);
+    // iwm_fill_probe_req: the frame the chip sends when it asks: its header and the name's element (which the chip
+    // fills), then each band's rates (the layer's), with a "DS parameter set" on the low band when the firmware
+    // fills the channel in.
+    let q = O_SCAN_DATA + slots * SZ_SCAN_CHANNEL_CFG_LMAC;
+    let f = q + O_PROBE_BUF;
+    p[f] = 0x40; // a management frame: a probe request
+    for (i in 0..6usize) {
+        p[f + 4 + i] = 0xff;            // to every station
+        p[f + 10 + i] = c.nvm.mac[i];
+        p[f + 16 + i] = 0xff;           // of any network
+    }
+    var at: usize = 24;
+    p[f + at] = 0; // the name's element, of no bytes
+    p[f + at + 1] = 0;
+    at += 2;
+    put16(p, q + O_PROBE_MAC_HEADER, 0);
+    put16(p, q + O_PROBE_MAC_HEADER + 2, truncate<u16>(at));
+    let low = if (req.low_len <= 24) req.low_len as usize else 0;
+    put16(p, q + O_PROBE_BAND_DATA, truncate<u16>(at));
+    p[f + at..f + at + low].copyFrom(req.low[0..low]);
+    var lowLen = low;
+    if (dsParam) {
+        p[f + at + low] = 3; // DS parameter set
+        p[f + at + low + 1] = 1;
+        p[f + at + low + 2] = 0;
+        lowLen += 3;
+    }
+    put16(p, q + O_PROBE_BAND_DATA + 2, truncate<u16>(lowLen));
+    at += lowLen;
+    if (c.nvm.band5) {
+        let high = if (req.high_len <= 24) req.high_len as usize else 0;
+        put16(p, q + O_PROBE_BAND_DATA + SZ_SCAN_PROBE_SEGMENT, truncate<u16>(at));
+        p[f + at..f + at + high].copyFrom(req.high[0..high]);
+        put16(p, q + O_PROBE_BAND_DATA + SZ_SCAN_PROBE_SEGMENT + 2, truncate<u16>(high));
+        at += high;
+    }
+    put16(p, q + O_PROBE_COMMON_DATA, truncate<u16>(at));
+    put16(p, q + O_PROBE_COMMON_DATA + 2, 0);
+    // One plan: one pass.
+    p[O_SCAN_SCHEDULE + O_SCAN_SCHED_ITERATIONS] = 1;
+    p[O_SCAN_SCHEDULE + O_SCAN_SCHED_FULL_SCAN_MUL] = 1;
+    put16(p, O_SCAN_CHANNEL_OPT + O_SCAN_OPT_NON_EBS_RATIO, 1);
+    put16(p, O_SCAN_CHANNEL_OPT + SZ_SCAN_CHANNEL_OPT + O_SCAN_OPT_NON_EBS_RATIO, 1);
+    return cmdRun(a, mut c, SCAN_OFFLOAD_REQUEST_CMD, total);
+}
+
+/// The Wi-Fi layer's `scan` (wlan.h): starts the chip when it does not run, the first time telling the layer its
+/// address, then has it scan. The layer calls this in thread context, one call at a time.
+/// Safety: `arg` is this driver's Iwm, which lives until wlan_unregister has returned; `req` is the layer's for
+/// the call.
+@callback
+unsafe fn iwmScan(arg: *mut void, req: *wlan_scan) -> i32 {
+    let a = Ptr.toBorrow(arg as *Iwm);
+    let r = Ptr.toBorrow(req);
+    var guard = a.ctl.lock();
+    let c = guard.data();
+    let started = ensureStarted(a, mut c);
+    if (started != 0) {
+        return started;
+    }
+    {
+        var sg = a.shared.lock();
+        let s = sg.data();
+        s.scanning = true;
+        s.scanId = r.id;
+    }
+    let rc = lmacScan(a, mut c, r);
+    if (rc != 0) {
+        var sg = a.shared.lock();
+        sg.data().scanning = false;
+        klog(KLOG_ERROR, "iwm: %s: the scan did not begin (%d)\0".ptr as *CChar, nameOf(a), rc);
+    }
+    return rc;
+}
+
+// ---- What the chip reports (iwm_rx_pkt, iwm_notif_intr) ----
+
+/// The chip stopped: nothing more may interrupt, and a scan that ran is over.
+/// Safety: klog copies its arguments; wlan_scan_done may be called in any context (wlan.h).
+@context(irq)
+fn die(a: borrow Iwm, s: borrow mut Shared, why: u32) {
+    if (s.dead == 0) {
+        s.dead = why;
+        let text = match (why) {
+            DEAD_FW => "the firmware reports an error\0",
+            DEAD_HW => "the chip reports a hardware error\0",
+            _ => "the radio was switched off\0",
+        };
+        unsafe { klog(KLOG_ERROR, "iwm: %s: %s; the next scan or join starts the chip again\0".ptr as *CChar, nameOf(a), text.ptr as *CChar); }
+    }
+    s.intMask = 0;
+    wr32(a, CSR_INT_MASK, 0);
+    s.txOn = false;
+    if (s.scanning) {
+        s.scanning = false;
+        if (s.wlanOk) {
+            unsafe { wlan_scan_done(s.wlan, s.scanId, -EIO); }
+        }
+    }
+}
+
+/// iwm_get_signal_strength: the strongest antenna's energy, in dBm.
+@context(irq)
+fn strength(v: u32) -> i32 {
+    var best: i32 = -256;
+    let ea = truncate<i32>((v & RX_INFO_ENERGY_ANT_A_MSK) >> RX_INFO_ENERGY_ANT_A_POS);
+    let eb = truncate<i32>((v & RX_INFO_ENERGY_ANT_B_MSK) >> RX_INFO_ENERGY_ANT_B_POS);
+    let ec = truncate<i32>((v & RX_INFO_ENERGY_ANT_C_MSK) >> RX_INFO_ENERGY_ANT_C_POS);
+    if (ea != 0 && -ea > best) {
+        best = -ea;
+    }
+    if (eb != 0 && -eb > best) {
+        best = -eb;
+    }
+    if (ec != 0 && -ec > best) {
+        best = -ec;
+    }
+    return best;
+}
+
+/// iwm_rx_mpdu: a frame the radio received, after its radio report: its length, the frame, then a status word. A
+/// management or data frame with a good checksum goes to the Wi-Fi layer, as it came: the firmware has no key, so an
+/// encrypted frame is still encrypted, and what the status word says of keys is nothing to this driver.
+/// Safety: wlan_rx reads `len` bytes at the pointer, which are inside `p`, and may be called in any context.
+@context(irq)
+fn rxFrame(s: borrow mut Shared, p: Slice<u8>) {
+    // `p` runs to the end of the receive buffer, which is how iwm_rx_mpdu bounds a frame: by the room, not by the
+    // length the packet's first word states (whether that counts the status word after the frame is the firmware's).
+    if (p.length < SZ_RX_MPDU_RES_START + 4) {
+        return;
+    }
+    let len = le16(p, 0) as usize;
+    if (len < 24 || SZ_RX_MPDU_RES_START + len + 4 > p.length || !s.phyOk) {
+        return;
+    }
+    let status = le32(p, SZ_RX_MPDU_RES_START + len);
+    if ((status & RX_MPDU_RES_STATUS_CRC_OK) == 0 || (status & RX_MPDU_RES_STATUS_OVERRUN_OK) == 0) {
+        return;
+    }
+    s.frames += 1;
+    let frame = p[SZ_RX_MPDU_RES_START..SZ_RX_MPDU_RES_START + len];
+    let kind = frame[0] & 0x0c;
+    if ((kind != 0x00 && kind != 0x08) || !s.wlanOk) {
+        return; // neither a management frame nor data
+    }
+    if (s.track && frame[0] == 0x80 && len >= 36 && frame[16..22] == s.bssid[..]) {
+        noteBeacon(mut s, frame);
+    }
+    unsafe { wlan_rx(s.wlan, frame.ptr, truncate<u32>(len), s.phyChannel, s.phyRssi); }
+}
+
+/// IWM_CALIB_RES_NOTIF_PHY_DB (iwm_phy_db_set_section): a calibration result, kept for the regular program.
+@context(irq)
+fn rxPhyDb(a: borrow Iwm, s: borrow mut Shared, p: Slice<u8>) {
+    s.initDone |= CALIB_COMPLETE;
+    if (p.length < 4) {
+        return;
+    }
+    let kind = le16(p, 0) as u32;
+    let size = le16(p, 2) as usize;
+    if (4 + size > p.length) {
+        s.phyLost = true;
+        return;
+    }
+    var group: u32 = 0;
+    if (kind == PHY_DB_CALIB_CHG_PAPD || kind == PHY_DB_CALIB_CHG_TXP) {
+        if (size < 2) {
+            return;
+        }
+        group = le16(p, 4) as u32;
+    }
+    match (phySlot(kind, group)) {
+        Some(slot) => {
+            let at = s.phyFill as usize;
+            if (at + size > PHY_DB_SIZE || size > (MAX_CMD_PAYLOAD_SIZE as usize) - 16) {
+                s.phyLost = true;
+                return;
+            }
+            mem(a.phyDb.va, a.phyDb.size)[at..at + size].copyFrom(p[4..4 + size]);
+            s.phy[slot] = PhyEntry { at: truncate<u32>(at), len: truncate<u32>(size) };
+            s.phyFill = truncate<u32>((at + size + 3) & ~3usize);
+        }
+        null => {}
+    }
+}
+
+/// One packet of a receive buffer: `pkt` is whole, its first word, its header and its payload; `rest` is the buffer
+/// from the packet's beginning to its own end.
+/// Safety: klog copies its arguments: a static format, the device's terminated name (device.h) and values.
+@context(irq)
+fn rxPacket(a: borrow Iwm, s: borrow mut Shared, pkt: Slice<u8>, rest: Slice<u8>) {
+    let code = (pkt[5] as u32) << 8 | (pkt[4] as u32); // IWM_WIDE_ID(flags, code)
+    let idx = pkt[6] as u32;
+    let qid = pkt[7] as u32;
+    let p = pkt[SZ_RX_PACKET..];
+    if (code == REPLY_RX_PHY_CMD) {
+        // iwm_rx_rx_phy_cmd: the radio's report for the frame that follows.
+        s.phyOk = false;
+        if (p.length >= SZ_RX_PHY_INFO && p[O_PHY_INFO_CFG_PHY_CNT] <= 20) {
+            s.phyChannel = truncate<u8>(le16(p, O_PHY_INFO_CHANNEL));
+            s.phyRssi = strength(le32(p, O_PHY_INFO_NON_CFG_PHY + 4 * (RX_INFO_ENERGY_ANT_ABC_IDX as usize)));
+            s.phyStamp = le32(p, O_PHY_INFO_SYSTEM_TIMESTAMP);
+            s.phyOk = true;
+        }
+    } else if (code == REPLY_RX_MPDU_CMD) {
+        rxFrame(mut s, rest[SZ_RX_PACKET..]);
+    } else if (code == ALIVE) {
+        // The firmware's first word, in one of three layouts told apart by their size.
+        var base: usize = 0;
+        if (p.length == SZ_ALIVE_RESP_V1) {
+            base = O_ALIVE_V1_SCD_BASE_PTR;
+        } else if (p.length == SZ_ALIVE_RESP_V2) {
+            base = O_ALIVE_V2_SCD_BASE_PTR;
+        } else if (p.length == SZ_ALIVE_RESP_V3) {
+            base = O_ALIVE_V3_SCD_BASE_PTR;
+        }
+        if (base != 0) {
+            s.schedBase = le32(p, base);
+            s.aliveOk = le16(p, 0) as u32 == ALIVE_STATUS_OK;
+        } else {
+            // A layout this driver does not know. The status is the first field of every one; where the
+            // scheduler's memory is, the chip says too (postAlive).
+            s.schedBase = 0;
+            s.aliveOk = p.length >= 2 && le16(p, 0) as u32 == ALIVE_STATUS_OK;
+        }
+        s.aliveLen = truncate<u32>(p.length);
+        s.alive = true;
+    } else if (code == CALIB_RES_NOTIF_PHY_DB) {
+        rxPhyDb(a, mut s, p);
+    } else if (code == INIT_COMPLETE_NOTIF) {
+        s.initDone |= INIT_COMPLETE;
+    } else if (code == SCAN_ITERATION_COMPLETE) {
+        // iwm_endscan.
+        if (s.scanning) {
+            s.scanning = false;
+            if (s.wlanOk) {
+                unsafe { wlan_scan_done(s.wlan, s.scanId, 0); }
+            }
+        }
+    } else if (code == TX_CMD && qid == TXQ) {
+        txDone(a, mut s, p);
+    } else if (code == TIME_EVENT_NOTIFICATION) {
+        // iwm_rx_pkt: the time asked for to join in is over.
+        if (p.length >= SZ_TIME_EVENT_NOTIF && s.teActive && le32(p, O_TIME_EVENT_NOTIF_UNIQUE_ID) == s.teUid &&
+            (le32(p, O_TIME_EVENT_NOTIF_ACTION) & TE_V2_NOTIF_HOST_EVENT_END) != 0) {
+            s.teActive = false;
+        }
+    } else if (code == REPLY_ERROR) {
+        if (p.length >= SZ_ERROR_RESP) {
+            unsafe {
+                klog(
+                    KLOG_ERROR, "iwm: %s: firmware error 0x%x, command 0x%x\0".ptr as *CChar, nameOf(a),
+                    le32(p, 0), p[4] as u32,
+                );
+            }
+        }
+    } else if ((qid & 0x80) != 0) {
+        s.unknown = s.unknown.wrappingAdd(1); // a notification this version has no use for
+    }
+    // iwm_cmd_done: the firmware sets bit 7 of the queue on what it says of itself; anything else answers the
+    // command at its place in the command queue.
+    if ((qid & 0x80) == 0 && qid == DQA_CMD_QUEUE && idx == s.cmdIdx && !s.cmdDone) {
+        let n = if (pkt.length > CMD_MAX) CMD_MAX else pkt.length;
+        mem(a.resp.va, a.resp.size)[0..n].copyFrom(pkt[0..n]);
+        s.respLen = truncate<u32>(n);
+        s.cmdFailed = (pkt[5] & truncate<u8>(CMD_FAILED_MSK)) != 0;
+        s.cmdDone = true;
+    }
+}
+
+/// iwm_rx_pkt: the packets of receive buffer `i`, one after the other, each aligned.
+@context(irq)
+fn rxBuffer(a: borrow Iwm, s: borrow mut Shared, i: u32) {
+    let at = rxBufAt(i);
+    let buf: Slice<u8> = mem(a.rxBuf[(i / RX_PER_CHUNK) as usize].va, a.rxBuf[(i / RX_PER_CHUNK) as usize].size)[at..at + RBUF_SIZE];
+    var off: usize = 0;
+    while (off + SZ_RX_PACKET < RBUF_SIZE) {
+        let word = le32(buf, off);
+        let code = (buf[off + 5] as u32) << 8 | (buf[off + 4] as u32);
+        // iwm_rx_pkt_valid.
+        if (((buf[off + 7] & 0x7f) == 0 && buf[off + 6] == 0 && code == 0) || word == FH_RSCSR_FRAME_INVALID) {
+            break;
+        }
+        let len = 4 + (word & FH_RSCSR_FRAME_SIZE_MSK) as usize;
+        if (len < SZ_RX_PACKET || len > RBUF_SIZE - off) {
+            break;
+        }
+        rxPacket(a, mut s, buf[off..off + len], buf[off..RBUF_SIZE]);
+        off += (len + (FH_RSCSR_FRAME_ALIGN as usize) - 1) & ~((FH_RSCSR_FRAME_ALIGN as usize) - 1);
+    }
+}
+
+/// iwm_notif_intr: every buffer the chip closed since the last look; then the chip is told how far the driver is.
+/// The buffers stay where they are: what they held was copied out.
+@context(irq)
+fn rxPoll(a: borrow Iwm, s: borrow mut Shared) {
+    let status: Slice<u8> = mem(a.rxRing.va, a.rxRing.size)[RBUF_SIZE..RBUF_SIZE + SZ_RB_STATUS];
+    var hw = (le16(status, 0) as u32) & 0xfff;
+    hw &= RX_RING_COUNT - 1;
+    while (s.rxCur != hw) {
+        rxBuffer(a, mut s, s.rxCur);
+        s.rxCur = (s.rxCur + 1) % RX_RING_COUNT;
+    }
+    hw = if (hw == 0) RX_RING_COUNT - 1 else hw - 1;
+    ordered(a, borrow a.rxRing);
+    wr32(a, FH_RSCSR_CHNL0_WPTR, hw & ~7u32);
+}
+
+/// The MSI handler (iwm_intr): the causes, from the table the chip writes them to once the firmware runs, else
+/// from the registers; then each is seen to, and what may interrupt is restored. The whole of it under the
+/// device's lock.
+/// Safety: registered by probe with the device's Iwm, which outlives the vector (remove disables MSI and waits for
+/// the handler before the state can go).
+@callback
+@context(irq)
+fn iwmIrq(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Iwm) };
+    var guard = a.shared.lock();
+    let s = guard.data();
+    if (!s.live) {
+        return;
+    }
+    wr32(a, CSR_INT_MASK, 0);
+    var r1: u32 = 0;
+    var r2: u32 = 0;
+    if (s.useIct) {
+        let ict = mem(a.ict.va, a.ict.size);
+        var tmp = le32(ict, (s.ictCur as usize) * 4);
+        if (tmp == 0) {
+            wr32(a, CSR_INT_MASK, s.intMask);
+            return;
+        }
+        var rounds: u32 = 0;
+        while (tmp != 0 && rounds < ICT_COUNT) {
+            r1 |= tmp;
+            put32(ict, (s.ictCur as usize) * 4, 0);
+            s.ictCur = (s.ictCur + 1) % ICT_COUNT;
+            tmp = le32(ict, (s.ictCur as usize) * 4);
+            rounds += 1;
+        }
+        if (r1 == 0xffffffff) {
+            r1 = 0;
+        }
+        // Bit 15 goes missing with interrupt coalescing when bits 18 and 19 are set (iwm_intr's workaround).
+        if ((r1 & 0xc0000) != 0) {
+            r1 |= 0x8000;
+        }
+        r1 = (0xff & r1) | ((0xff00 & r1) << 16);
+    } else {
+        r1 = rd32(a, CSR_INT);
+        r2 = rd32(a, CSR_FH_INT_STATUS);
+    }
+    if (r1 == 0 && r2 == 0) {
+        wr32(a, CSR_INT_MASK, s.intMask);
+        return;
+    }
+    if (r1 == 0xffffffff || (r1 & 0xfffffff0) == 0xa5a5a5a0) {
+        return; // the chip is gone from the bus
+    }
+    wr32(a, CSR_INT, r1 | ~s.intMask);
+    if ((r1 & CSR_INT_BIT_RF_KILL) != 0 && s.regular && rfkill(a)) {
+        die(a, mut s, DEAD_RFKILL);
+        return;
+    }
+    if ((r1 & CSR_INT_BIT_SW_ERR) != 0) {
+        die(a, mut s, DEAD_FW);
+        return;
+    }
+    if ((r1 & CSR_INT_BIT_HW_ERR) != 0) {
+        die(a, mut s, DEAD_HW);
+        return;
+    }
+    if ((r1 & CSR_INT_BIT_FH_TX) != 0) {
+        // A piece of firmware is in the chip.
+        wr32(a, CSR_FH_INT_STATUS, CSR_FH_INT_TX_MASK);
+        s.pieceDone = true;
+    }
+    if ((r1 & (CSR_INT_BIT_FH_RX | CSR_INT_BIT_SW_RX | CSR_INT_BIT_RX_PERIODIC)) != 0) {
+        if ((r1 & (CSR_INT_BIT_FH_RX | CSR_INT_BIT_SW_RX)) != 0) {
+            wr32(a, CSR_FH_INT_STATUS, CSR_FH_INT_RX_MASK);
+        }
+        if ((r1 & CSR_INT_BIT_RX_PERIODIC) != 0) {
+            wr32(a, CSR_INT, CSR_INT_BIT_RX_PERIODIC);
+        }
+        // The periodic interrupt is a one-shot: on again only after a real receive interrupt, to catch one that
+        // dangles.
+        wr8(a, CSR_INT_PERIODIC_REG, truncate<u8>(CSR_INT_PERIODIC_DIS));
+        if ((r1 & (CSR_INT_BIT_FH_RX | CSR_INT_BIT_SW_RX)) != 0) {
+            wr8(a, CSR_INT_PERIODIC_REG, truncate<u8>(CSR_INT_PERIODIC_ENA));
+        }
+        if (s.rxOn) {
+            rxPoll(a, mut s);
+        }
+    }
+    wr32(a, CSR_INT_MASK, s.intMask);
+}
+
+// ---- Probe and remove ----
+
+static OPS: wlan_ops = wlan_ops { scan: iwmScan, join: iwmJoin, assoc: iwmAssoc, leave: iwmLeave, tx: iwmTx };
+
+@constant
+fn noShared() -> Shared => Shared {
+    live: false, rxOn: false, intMask: 0, useIct: false, ictCur: 0, rxCur: 0, pieceDone: false, alive: false,
+    aliveOk: false, aliveLen: 0, schedBase: 0, initDone: 0, cmdIdx: 256, cmdDone: false, cmdFailed: false, respLen: 0, phyFill: 0,
+    phy: [PhyEntry { at: 0, len: 0 }; 20], phyLost: false, phyChannel: 0, phyRssi: 0, phyOk: false, scanning: false,
+    scanId: 0, wlan: 0, wlanOk: false, regular: false, dead: 0, frames: 0, unknown: 0, txOn: false, txCur: 0, txTail: 0,
+    txQueued: 0, txRate: 0, bcDw: false, txSent: 0, txFailed: 0, txRefused: 0, track: false, bssid: [0; 6], bcnSeen: false,
+    bcnTsf: 0, bcnStamp: 0, bcnRssi: 0, dtimCount: 0, dtimPeriod: 0, phyStamp: 0, teActive: false, teUid: 0,
+};
+
+/// The device's state, with nothing allocated yet.
+fn makeIwm(pdev: *mut pci_device) -> Result<Box<Iwm, KernelHeap>, AllocError> {
+    let ctl = Mutex<Ctl>.create("iwm.ctl\0".ptr as *CChar, Ctl {
+        started: false, powered: false, dma: false, nicLocks: 0, cmdCur: 0, program: 0, fw: noFwInfo(), nvm: noNvm(), ltr: false, scanAntenna: 0,
+        registered: false, bss: noBss(), addressed: false, unstopped: false,
+    })?;
+    let shared = IrqSpinLock<Shared>.create("iwm\0".ptr as *CChar, noShared())?;
+    return Box.createIn(KernelHeap {}, Iwm {
+        pdev: pdev,
+        bar: 0,
+        hwRev: 0,
+        vector: -1,
+        pcie: 0,
+        fwBuf: noDma(),
+        kw: noDma(),
+        ict: noDma(),
+        sched: noDma(),
+        rxRing: noDma(),
+        rxBuf: [noDma(); 16],
+        txRing: [noDma(); 31],
+        txBuf: [noDma(); 2],
+        cmd: noDma(),
+        resp: noDma(),
+        phyDb: noDma(),
+        ctl: ctl,
+        shared: shared,
+    });
+}
+
+/// One piece of zeroed DMA memory, or false.
+/// Safety: `pdev` is the live device being probed; dma_alloc writes the bus address to the local it is given.
+unsafe fn allocOne(pdev: *mut pci_device, d: borrow mut Dma, size: usize) -> bool {
+    var pa: u64 = 0;
+    let va = dma_alloc(Pci.deviceOf(pdev), size, borrow mut pa as *mut u64, DMA_ZERO) as *mut u8;
+    if (va.isNull()) {
+        return false;
+    }
+    *d = Dma { va: va, pa: pa, size: size };
+    return true;
+}
+
+/// All the device's memory, every piece below 4 GiB. False when any is missing.
+/// Safety: as allocOne.
+unsafe fn allocDma(a: borrow mut Iwm) -> bool {
+    let p = a.pdev;
+    if (!allocOne(p, mut a.fwBuf, FW_PIECE) || !allocOne(p, mut a.kw, 4096) || !allocOne(p, mut a.ict, ICT_SIZE) ||
+        !allocOne(p, mut a.sched, SCHED_SIZE) || !allocOne(p, mut a.rxRing, 2 * RBUF_SIZE) ||
+        !allocOne(p, mut a.cmd, CMD_MAX) || !allocOne(p, mut a.resp, CMD_MAX) || !allocOne(p, mut a.phyDb, PHY_DB_SIZE)) {
+        return false;
+    }
+    for (i in 0..RX_CHUNKS) {
+        if (!allocOne(p, mut a.rxBuf[i], RX_CHUNK)) {
+            return false;
+        }
+    }
+    for (q in 0..MAX_QUEUES) {
+        if (!allocOne(p, mut a.txRing[q], TFD_RING)) {
+            return false;
+        }
+    }
+    for (i in 0..TX_CHUNKS) {
+        if (!allocOne(p, mut a.txBuf[i], TX_CHUNK)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Safety: the device no longer uses the memory.
+unsafe fn freeOne(pdev: *mut pci_device, d: borrow mut Dma) {
+    if (!d.va.isNull()) {
+        dma_free(Pci.deviceOf(pdev), d.size, d.va as *mut void, d.pa);
+        *d = noDma();
+    }
+}
+
+/// Frees what allocDma got.
+/// Safety: the device no longer uses the memory (its DMA stopped, or never started).
+unsafe fn freeDma(a: borrow mut Iwm) {
+    let p = a.pdev;
+    for (i in 0..TX_CHUNKS) {
+        freeOne(p, mut a.txBuf[i]);
+    }
+    for (q in 0..MAX_QUEUES) {
+        freeOne(p, mut a.txRing[q]);
+    }
+    for (i in 0..RX_CHUNKS) {
+        freeOne(p, mut a.rxBuf[i]);
+    }
+    freeOne(p, mut a.phyDb);
+    freeOne(p, mut a.resp);
+    freeOne(p, mut a.cmd);
+    freeOne(p, mut a.rxRing);
+    freeOne(p, mut a.sched);
+    freeOne(p, mut a.ict);
+    freeOne(p, mut a.kw);
+    freeOne(p, mut a.fwBuf);
+}
+
+/// Sets a found device up: mapped, its memory and its interrupt got, registered with the Wi-Fi layer. The chip
+/// itself is started by the first scan. 0, or an errno with what was done recorded for `undo`.
+/// Safety: `pdev` is the device being probed, `raw` its state, which nothing else has yet.
+unsafe fn setup(pdev: *mut pci_device, raw: *mut Iwm) -> i32 {
+    let a = Ptr.toBorrowMut(raw);
+    let name = Pci.nameOf(pdev);
+    pci_enable_device(pdev, true);
+    if (dma_set_mask(Pci.deviceOf(pdev), 32) != 0) {
+        klog(KLOG_ERROR, "iwm: %s: cannot limit DMA to 32 bits\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    a.pcie = pci_find_capability(pdev as *pci_device, PCI_CAP_ID_EXP, 0);
+    if (a.pcie == 0) {
+        klog(KLOG_ERROR, "iwm: %s: no PCIe capability\0".ptr as *CChar, name);
+        return -ENODEV;
+    }
+    // The RETRY_TIMEOUT register (0x41) off, so that PCI retries do not keep the processor from its C3 state
+    // (iwm_attach).
+    let reg = pci_cfg_read16(pdev as *pci_device, 0x40);
+    pci_cfg_write16(pdev as *pci_device, 0x40, reg & 0x00ff);
+    a.bar = pci_map_bar(pdev, 0);
+    if (a.bar == 0) {
+        klog(KLOG_ERROR, "iwm: %s: cannot map BAR0\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    if (!allocDma(a)) {
+        klog(KLOG_ERROR, "iwm: %s: cannot allocate the rings\0".ptr as *CChar, name);
+        return -ENOMEM;
+    }
+    let b = Ptr.toBorrow(raw as *Iwm);
+    Ptr.toBorrowMut(raw).hwRev = rd32(b, CSR_HW_REV);
+    // Nothing may interrupt yet, and nothing is pending.
+    wr32(b, CSR_INT_MASK, 0);
+    wr32(b, CSR_INT, 0xffffffff);
+    let vector = pci_msi_enable(pdev, iwmIrq, raw as *mut void, "iwm\0".ptr as *CChar, IRQ_CPU_ANY);
+    Ptr.toBorrowMut(raw).vector = vector;
+    if (vector < 0) {
+        klog(KLOG_ERROR, "iwm: %s: no MSI (%d); legacy INTx is not supported\0".ptr as *CChar, name, vector);
+        return vector;
+    }
+    {
+        var guard = b.shared.lock();
+        guard.data().live = true;
+    }
+    // No address yet: the chip tells it once its firmware runs (wlan.h).
+    let none: [u8; 6] = [0; 6];
+    let index = wlan_register(raw as *mut void, borrow OPS as *wlan_ops, borrow none as *[u8; 6] as *u8);
+    if (index < 0) {
+        klog(KLOG_ERROR, "iwm: %s: the Wi-Fi layer has no place for the adapter (%d)\0".ptr as *CChar, name, index);
+        return index;
+    }
+    {
+        var guard = b.shared.lock();
+        let s = guard.data();
+        s.wlan = truncate<u32>(index);
+        s.wlanOk = true;
+    }
+    {
+        var guard = b.ctl.lock();
+        guard.data().registered = true;
+    }
+    klog(
+        KLOG_INFO,
+        "iwm: %s: Intel Wireless 3160, hw rev 0x%x, MSI vector %d, wlan%d; its firmware /lib/firmware/iwm-3160-17 is loaded at the first scan\0"
+            .ptr as *CChar,
+        name, b.hwRev, vector, index,
+    );
+    return 0;
+}
+
+/// Undoes a failed setup, from what the state records. The chip was never started: its DMA never ran.
+/// Safety: `pdev` is the device being probed and `raw` its state; the adapter was not registered.
+unsafe fn undo(pdev: *mut pci_device, raw: *mut Iwm) {
+    let a = Ptr.toBorrowMut(raw);
+    if (a.vector >= 0) {
+        {
+            var guard = a.shared.lock();
+            guard.data().live = false;
+        }
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+    }
+    freeDma(a);
+    if (a.bar != 0) {
+        device_unmap_mmio(a.bar);
+    }
+}
+
+/// The bus's probe.
+/// Safety: the bus passes a live device, not yet bound, matched by IDS.
+@callback
+fn iwmProbe(pdev: *mut pci_device, id: *pci_id) -> i32 {
+    match (makeIwm(pdev)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            let rc = unsafe { setup(pdev, raw) };
+            if (rc != 0) {
+                unsafe { undo(pdev, raw); }
+                let failed: Box<Iwm, KernelHeap> = unsafe { Box.fromRaw(raw) };
+                return rc;
+            }
+            unsafe { Pci.setDrvdata(pdev, raw as *mut void); }
+            return 0;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// The bus's remove: the adapter unregistered (after which no scan runs or will), the chip stopped, its interrupt
+/// and memory given back, the state dropped.
+/// Safety: the bus passes a device this driver probed, whose drvdata is its Iwm.
+@callback
+fn iwmRemove(pdev: *mut pci_device) {
+    let raw = unsafe { Pci.drvdataOf(pdev) } as *mut Iwm;
+    if (raw.isNull()) {
+        return;
+    }
+    let a = unsafe { Ptr.toBorrow(raw as *Iwm) };
+    var index: u32 = 0;
+    {
+        var guard = a.shared.lock();
+        let s = guard.data();
+        index = s.wlan;
+        s.wlanOk = false; // nothing more goes up
+        s.scanning = false;
+    }
+    unsafe { wlan_unregister(index); }
+    var idle = true;
+    {
+        var guard = a.ctl.lock();
+        let c = guard.data();
+        idle = stopDevice(a, mut c);
+        c.registered = false;
+    }
+    {
+        var guard = a.shared.lock();
+        guard.data().live = false;
+    }
+    unsafe {
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+        Pci.setDrvdata(pdev, 0 as *mut void);
+    }
+    if (!idle) {
+        // A DMA channel still runs: the memory stays the chip's, and so does the state (as alx's remove).
+        unsafe {
+            device_retain_dma(Pci.deviceOf(pdev));
+            klog(KLOG_WARN, "iwm: %s: retaining DMA memory: the chip's DMA did not stop\0".ptr as *CChar, Pci.nameOf(pdev));
+        }
+        return;
+    }
+    unsafe {
+        freeDma(Ptr.toBorrowMut(raw));
+        device_unmap_mmio(a.bar);
+        let gone: Box<Iwm, KernelHeap> = Box.fromRaw(raw);
+    }
+}
+
+/// The 3160's two ids (iwm_devices).
+static IDS: [pci_id; 3] = [
+    pci_id { vendor: VENDOR_INTEL, device: WL_3160_1 },
+    pci_id { vendor: VENDOR_INTEL, device: WL_3160_2 },
+    pci_id { flags: PCI_ID_END_FLAGS },
+];
+
+static mut DRIVER: pci_driver = pci_driver {
+    drv: device_driver { name: "iwm\0".ptr as *CChar },
+    ids: borrow IDS[0] as *pci_id,
+    probe: iwmProbe,
+    remove: iwmRemove,
+};
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("iwm_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { pci_register_driver(borrow mut DRIVER as *mut pci_driver) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("iwm_module_shutdown")
+fn moduleShutdown() {
+    unsafe { pci_unregister_driver(borrow mut DRIVER as *mut pci_driver); }
+}

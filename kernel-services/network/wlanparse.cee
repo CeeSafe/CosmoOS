@@ -1,0 +1,486 @@
+// wlanparse.cee - what Wi-Fi's frames say (kernel/net/wlanparse.h, which ceesafec writes from this file; design.md,
+// "Wi-Fi"). Every check and field read that wlan.cee makes on bytes the air brought: a beacon or a probe response into
+// a `wlan_bss` (kernel/wlan.h), the network it announces.
+//
+// Each decoder is a safe function over a slice of exactly the frame's bytes; the exports make the slices from the
+// caller's pointer, so an index past them is a bounds panic, never a read of another buffer. Anyone in range writes
+// these bytes: tests/fuzz/fuzz_wlan.c gives the decoders what a fuzzer can think of, tests/host/test_wlan.c what
+// access points send.
+//
+// The formats are IEEE 802.11-2020's: 9.2 (the MAC header), 9.3.3.2 and 9.3.3.10 (the beacon and the probe response),
+// 9.4.2 (the elements), 9.4.2.24 (the RSN element). What an element means for a station that joins follows OpenBSD's
+// net80211 (sys/net80211/ieee80211_input.c, ieee80211_recv_probe_resp and ieee80211_parse_rsn_body), which is named
+// where it decided something. A result is a struct of named facts; C cannot import a CeeSafe constant, so the
+// constants a C reader needs are said in the comments.
+
+@header("kernel/wlan.h")
+extern "C" {
+    /// wlan.cee's, where its fields are explained.
+    struct wlan_bss {
+        bssid: [u8; 6];
+        ssid_len: u8;
+        ssid: [u8; 32];
+        channel: u8;
+        band: u8;
+        security: u8;
+        flags: u8;
+        group: u8;
+        pairwise: u8;
+        akm: u8;
+        nrates: u8;
+        rates: [u8; 16];
+        capability: u16;
+        interval: u16;
+        rsn_caps: u16;
+        rsn_len: u8;
+        rsn: [u8; 66];
+        rssi: i32;
+        seen_ns: u64;
+    }
+}
+
+/// A frame's MAC header (9.2.3 and 9.2.4.1): `kind` is 0 management, 1 control, 2 data; `subtype` its four bits;
+/// `to_ds` and `from_ds` the two bits that say which address is which; `protected` that the body is encrypted; `hlen`
+/// where the body begins (24, or more for a frame with four addresses, QoS or the HT control field). The addresses are
+/// the header's first three as they stand.
+@repr(C)
+public struct wlan_header {
+    kind: u8;
+    subtype: u8;
+    to_ds: bool;
+    from_ds: bool;
+    retry: bool;
+    protected: bool;
+    qos: bool;
+    tid: u8;
+    hlen: u32;
+    seq: u16; // the sequence number, 12 bits
+    fragment: u8;
+    more_fragments: bool;
+    addr1: [u8; 6];
+    addr2: [u8; 6];
+    addr3: [u8; 6];
+}
+
+public const WLAN_BSS_JOINABLE: u8 = 1;
+public const WLAN_BSS_HIDDEN: u8 = 2;
+public const WLAN_BSS_ADHOC: u8 = 4;
+
+public const WLAN_SEC_OPEN: u8 = 0;
+public const WLAN_SEC_WEP: u8 = 1;
+public const WLAN_SEC_WPA: u8 = 2;
+public const WLAN_SEC_WPA2: u8 = 3;
+public const WLAN_SEC_WPA2_WPA3: u8 = 4;
+public const WLAN_SEC_WPA3: u8 = 5;
+public const WLAN_SEC_ENTERPRISE: u8 = 6;
+public const WLAN_SEC_OTHER: u8 = 7;
+
+public const WLAN_CIPHER_WEP40: u8 = 1;
+public const WLAN_CIPHER_TKIP: u8 = 2;
+public const WLAN_CIPHER_CCMP: u8 = 4;
+public const WLAN_CIPHER_WEP104: u8 = 8;
+public const WLAN_CIPHER_OTHER: u8 = 16;
+
+public const WLAN_AKM_8021X: u8 = 1;
+public const WLAN_AKM_PSK: u8 = 2;
+public const WLAN_AKM_PSK_SHA256: u8 = 4;
+public const WLAN_AKM_SAE: u8 = 8;
+public const WLAN_AKM_OTHER: u8 = 16;
+
+/// The RSN capabilities' "management frame protection required" (9.4.2.24.4).
+const RSN_CAP_MFPR: u16 = 0x0040;
+
+// ---- Frame control (9.2.4.1) ----
+
+const FC_TYPE_MGMT: u8 = 0;
+const FC_TYPE_DATA: u8 = 2;
+const MGMT_PROBE_RESP: u8 = 5;
+const MGMT_BEACON: u8 = 8;
+/// Frame control's second byte.
+const FC1_TO_DS: u8 = 0x01;
+const FC1_FROM_DS: u8 = 0x02;
+const FC1_MORE_FRAG: u8 = 0x04;
+const FC1_RETRY: u8 = 0x08;
+const FC1_PROTECTED: u8 = 0x40;
+const FC1_ORDER: u8 = 0x80;
+
+/// The fixed part of the header: frame control, duration, three addresses, sequence control.
+const HDR_LEN: usize = 24;
+/// A beacon's fixed fields: the timestamp (8), the interval (2), the capabilities (2).
+const BEACON_FIXED: usize = 12;
+
+/// The capability field (9.4.1.4).
+const CAP_ESS: u16 = 0x0001;
+const CAP_IBSS: u16 = 0x0002;
+const CAP_PRIVACY: u16 = 0x0010;
+
+// ---- Elements (9.4.2.1) ----
+
+const IE_SSID: u8 = 0;
+const IE_RATES: u8 = 1;
+const IE_DS: u8 = 3;
+const IE_RSN: u8 = 48;
+const IE_XRATES: u8 = 50;
+const IE_HT_OPERATION: u8 = 61;
+const IE_VENDOR: u8 = 221;
+
+fn get16(b: Slice<u8>, at: usize) -> u16 => (b[at] as u16) | ((b[at + 1] as u16) << 8);
+
+/// Everything zero: a C struct of wlan.cee's, which this file only points to.
+fn clear(out: borrow mut wlan_bss) {
+    out.bssid = [0; 6];
+    out.ssid_len = 0;
+    out.ssid = [0; 32];
+    out.channel = 0;
+    out.band = 0;
+    out.security = 0;
+    out.flags = 0;
+    out.group = 0;
+    out.pairwise = 0;
+    out.akm = 0;
+    out.nrates = 0;
+    out.rates = [0; 16];
+    out.capability = 0;
+    out.interval = 0;
+    out.rsn_caps = 0;
+    out.rsn_len = 0;
+    out.rsn = [0; 66];
+    out.rssi = 0;
+    out.seen_ns = 0;
+}
+
+@constant
+fn noHeader() -> wlan_header => wlan_header {
+    kind: 0, subtype: 0, to_ds: false, from_ds: false, retry: false, protected: false, qos: false, tid: 0, hlen: 0,
+    seq: 0, fragment: 0, more_fragments: false, addr1: [0; 6], addr2: [0; 6], addr3: [0; 6],
+};
+
+/// The band of a channel number as an element gives it, or null for a number that is none: 1 to 14 are 2.4 GHz, 36 to
+/// 177 are 5 GHz (Annex E; the numbers between are no Wi-Fi channel).
+fn bandOf(channel: u8) -> u8? {
+    if (channel >= 1 && channel <= 14) {
+        return 0;
+    }
+    if (channel >= 36 && channel <= 177) {
+        return 1;
+    }
+    return null;
+}
+
+/// A frame's MAC header, or false for bytes that are none: too short for what frame control promises, or of a protocol
+/// version that does not exist. A control frame has no third address and is refused: nothing here reads one.
+fn header(f: Slice<u8>, out: borrow mut wlan_header) -> bool {
+    *out = noHeader();
+    if (f.length < HDR_LEN) {
+        return false;
+    }
+    let fc0 = f[0];
+    let fc1 = f[1];
+    if ((fc0 & 0x03) != 0) {
+        return false;
+    }
+    let kind = (fc0 >> 2) & 0x03;
+    let subtype = fc0 >> 4;
+    if (kind != FC_TYPE_MGMT && kind != FC_TYPE_DATA) {
+        return false;
+    }
+    var hlen = HDR_LEN;
+    var qos = false;
+    var tid = 0u8;
+    if (kind == FC_TYPE_DATA) {
+        if ((fc1 & (FC1_TO_DS | FC1_FROM_DS)) == (FC1_TO_DS | FC1_FROM_DS)) {
+            hlen += 6; // the fourth address
+        }
+        if ((subtype & 0x08) != 0) {
+            // QoS data (9.2.4.5): two bytes of QoS control after the addresses.
+            if (f.length < hlen + 2) {
+                return false;
+            }
+            qos = true;
+            tid = f[hlen] & 0x0f;
+            hlen += 2;
+        }
+    }
+    if ((fc1 & FC1_ORDER) != 0 && (kind == FC_TYPE_MGMT || qos)) {
+        hlen += 4; // the HT control field (9.2.4.6)
+    }
+    if (f.length < hlen) {
+        return false;
+    }
+    let sc = get16(f, 22);
+    out.kind = kind;
+    out.subtype = subtype;
+    out.to_ds = (fc1 & FC1_TO_DS) != 0;
+    out.from_ds = (fc1 & FC1_FROM_DS) != 0;
+    out.retry = (fc1 & FC1_RETRY) != 0;
+    out.protected = (fc1 & FC1_PROTECTED) != 0;
+    out.more_fragments = (fc1 & FC1_MORE_FRAG) != 0;
+    out.qos = qos;
+    out.tid = tid;
+    out.hlen = truncate<u32>(hlen);
+    out.seq = sc >> 4;
+    out.fragment = truncate<u8>(sc & 0x0f);
+    out.addr1[..].copyFrom(f[4..10]);
+    out.addr2[..].copyFrom(f[10..16]);
+    out.addr3[..].copyFrom(f[16..22]);
+    return true;
+}
+
+/// A cipher suite selector (9.4.2.24.2) as a bit: the standard's own are 00-0F-AC and a number.
+fn cipherBit(s: Slice<u8>) -> u8 {
+    if (s[0] != 0x00 || s[1] != 0x0f || s[2] != 0xac) {
+        return WLAN_CIPHER_OTHER;
+    }
+    return match (s[3]) {
+        1 => WLAN_CIPHER_WEP40,
+        2 => WLAN_CIPHER_TKIP,
+        4 => WLAN_CIPHER_CCMP,
+        5 => WLAN_CIPHER_WEP104,
+        _ => WLAN_CIPHER_OTHER,
+    };
+}
+
+/// A key management suite selector (9.4.2.24.3) as a bit.
+fn akmBit(s: Slice<u8>) -> u8 {
+    if (s[0] != 0x00 || s[1] != 0x0f || s[2] != 0xac) {
+        return WLAN_AKM_OTHER;
+    }
+    return match (s[3]) {
+        1 => WLAN_AKM_8021X,
+        2 => WLAN_AKM_PSK,
+        6 => WLAN_AKM_PSK_SHA256,
+        8 => WLAN_AKM_SAE,
+        _ => WLAN_AKM_OTHER,
+    };
+}
+
+/// What an RSN element's body says (ieee80211_parse_rsn_body). The element may end after any whole field, and what it
+/// leaves out is the standard's default: CCMP for the group and for the pair, 802.1X for the keys (9.4.2.24.1).
+struct Rsn {
+    group: u8;
+    pairwise: u8;
+    akm: u8;
+    caps: u16;
+}
+
+/// The body of an RSN element, or null for one that is malformed: of another version, or with a list longer than the
+/// element.
+fn rsn(b: Slice<u8>) -> Rsn? {
+    if (b.length < 2 || get16(b, 0) != 1) {
+        return null;
+    }
+    var r = Rsn { group: WLAN_CIPHER_CCMP, pairwise: WLAN_CIPHER_CCMP, akm: WLAN_AKM_8021X, caps: 0 };
+    var at = 2usize;
+    if (b.length - at < 4) {
+        return if (b.length == at) r else null;
+    }
+    r.group = cipherBit(b[at..at + 4]);
+    at += 4;
+    if (b.length - at < 2) {
+        return if (b.length == at) r else null;
+    }
+    var n = get16(b, at) as usize;
+    at += 2;
+    if (n == 0 || (b.length - at) / 4 < n) {
+        return null;
+    }
+    r.pairwise = 0;
+    for (i in 0..n) {
+        r.pairwise |= cipherBit(b[at + i * 4..at + i * 4 + 4]);
+    }
+    at += n * 4;
+    if (b.length - at < 2) {
+        return if (b.length == at) r else null;
+    }
+    n = get16(b, at) as usize;
+    at += 2;
+    if (n == 0 || (b.length - at) / 4 < n) {
+        return null;
+    }
+    r.akm = 0;
+    for (i in 0..n) {
+        r.akm |= akmBit(b[at + i * 4..at + i * 4 + 4]);
+    }
+    at += n * 4;
+    if (b.length - at < 2) {
+        return if (b.length == at) r else null;
+    }
+    r.caps = get16(b, at);
+    // PMKIDs and the group management cipher follow: a station that joins with a passphrase and without protected
+    // management frames reads neither.
+    return r;
+}
+
+/// Whether a vendor element is WPA's, the first one (Wi-Fi Alliance's 00-50-F2, type 1, version 1), which only TKIP
+/// networks still need.
+fn isWpa1(b: Slice<u8>) -> bool =>
+    b.length >= 6 && b[0] == 0x00 && b[1] == 0x50 && b[2] == 0xf2 && b[3] == 0x01 && b[4] == 0x01 && b[5] == 0x00;
+
+/// What a person calls the network's security, and whether this version joins it.
+fn classify(out: borrow mut wlan_bss, privacy: bool, hasRsn: bool, rsnGood: bool, wpa1: bool) {
+    if (hasRsn) {
+        if (!rsnGood) {
+            out.security = WLAN_SEC_OTHER;
+            return;
+        }
+        let psk = (out.akm & WLAN_AKM_PSK) != 0;
+        let sae = (out.akm & WLAN_AKM_SAE) != 0;
+        out.security = if (psk && sae) WLAN_SEC_WPA2_WPA3
+            else if (psk) WLAN_SEC_WPA2
+            else if (sae) WLAN_SEC_WPA3
+            else if ((out.akm & WLAN_AKM_8021X) != 0) WLAN_SEC_ENTERPRISE
+            else if ((out.akm & WLAN_AKM_PSK_SHA256) != 0) WLAN_SEC_WPA2
+            else WLAN_SEC_OTHER;
+        // CCMP for this station's frames and for everybody's: a group key for TKIP would need TKIP, which this
+        // version has not. An access point that requires protected management frames is not joined either.
+        if (psk && (out.pairwise & WLAN_CIPHER_CCMP) != 0 && out.group == WLAN_CIPHER_CCMP &&
+            (out.rsn_caps & RSN_CAP_MFPR) == 0 && out.rsn_len != 0) {
+            out.flags |= WLAN_BSS_JOINABLE;
+        }
+        return;
+    }
+    if (wpa1) {
+        out.security = WLAN_SEC_WPA;
+        return;
+    }
+    if (privacy) {
+        out.security = WLAN_SEC_WEP;
+        return;
+    }
+    out.security = WLAN_SEC_OPEN;
+    out.flags |= WLAN_BSS_JOINABLE;
+}
+
+/// A beacon or a probe response as the network it announces, or false for a frame that is neither, or that is
+/// malformed: an element that runs past the frame, a name of more than 32 bytes, no channel that exists. `heard` is the
+/// channel the radio was on, which stands when the frame names none; a frame that names one is believed, since a
+/// 2.4 GHz channel is heard on its neighbours too (ieee80211_recv_probe_resp drops those; here the network is listed
+/// where it says it is). Of an element that comes twice the first counts. `rssi` and `seen_ns` are left zero.
+fn beacon(f: Slice<u8>, heard: u8, out: borrow mut wlan_bss) -> bool {
+    clear(mut out);
+    var h = noHeader();
+    if (!header(f, mut h) || h.kind != FC_TYPE_MGMT || (h.subtype != MGMT_BEACON && h.subtype != MGMT_PROBE_RESP) ||
+        h.protected) {
+        return false;
+    }
+    let start = h.hlen as usize;
+    if (f.length - start < BEACON_FIXED) {
+        return false;
+    }
+    out.bssid[..].copyFrom(h.addr3[..]);
+    // A network's address is one station's: not a group's, and not nobody's.
+    if ((out.bssid[0] & 0x01) != 0) {
+        return false;
+    }
+    out.interval = get16(f, start + 8);
+    out.capability = get16(f, start + 10);
+    let ess = (out.capability & CAP_ESS) != 0;
+    let ibss = (out.capability & CAP_IBSS) != 0;
+    if (ess == ibss) {
+        return false; // an access point's, or stations' among themselves: one of the two
+    }
+    if (ibss) {
+        out.flags |= WLAN_BSS_ADHOC;
+    }
+
+    var at = start + BEACON_FIXED;
+    var named = false;
+    var channel = 0u8;
+    var hasChannel = false;
+    var hasRsn = false;
+    var rsnGood = false;
+    var wpa1 = false;
+    while (at < f.length) {
+        if (f.length - at < 2) {
+            return false;
+        }
+        let id = f[at];
+        let len = f[at + 1] as usize;
+        at += 2;
+        if (f.length - at < len) {
+            return false;
+        }
+        let body = f[at..at + len];
+        if (id == IE_SSID && !named) {
+            if (len > 32) {
+                return false;
+            }
+            named = true;
+            out.ssid_len = truncate<u8>(len);
+            out.ssid[..len].copyFrom(body);
+        } else if (id == IE_RATES || id == IE_XRATES) {
+            for (i in 0..len) {
+                // A value with nothing but the "basic" bit is a membership selector (9.4.2.3), which is no rate.
+                if (out.nrates as usize < out.rates.length && (body[i] & 0x7f) != 0 && (body[i] & 0x7f) < 0x7c) {
+                    out.rates[out.nrates as usize] = body[i];
+                    out.nrates += 1;
+                }
+            }
+        } else if (id == IE_DS && !hasChannel && len == 1) {
+            channel = body[0];
+            hasChannel = true;
+        } else if (id == IE_HT_OPERATION && !hasChannel && len >= 1) {
+            channel = body[0];
+            hasChannel = true;
+        } else if (id == IE_RSN && !hasRsn) {
+            hasRsn = true;
+            match (rsn(body)) {
+                Some(r) => {
+                    rsnGood = true;
+                    out.group = r.group;
+                    out.pairwise = r.pairwise;
+                    out.akm = r.akm;
+                    out.rsn_caps = r.caps;
+                    if (len + 2 <= out.rsn.length) {
+                        out.rsn_len = truncate<u8>(len + 2);
+                        out.rsn[..len + 2].copyFrom(f[at - 2..at + len]);
+                    }
+                }
+                null => {}
+            }
+        } else if (id == IE_VENDOR && isWpa1(body)) {
+            wpa1 = true;
+        }
+        at += len;
+    }
+
+    if (!hasChannel) {
+        channel = heard;
+    }
+    match (bandOf(channel)) {
+        Some(band) => {
+            out.channel = channel;
+            out.band = band;
+        }
+        null => { return false; }
+    }
+    // A name of no bytes, or of zero bytes alone, is a network that keeps its name to itself.
+    var hidden = true;
+    for (i in 0..out.ssid_len as usize) {
+        if (out.ssid[i] != 0) {
+            hidden = false;
+        }
+    }
+    if (hidden) {
+        out.flags |= WLAN_BSS_HIDDEN;
+        out.ssid_len = 0;
+        out.ssid = [0; 32];
+    }
+    classify(mut out, (out.capability & CAP_PRIVACY) != 0, hasRsn, rsnGood, wpa1);
+    if (ibss) {
+        out.flags &= ~WLAN_BSS_JOINABLE;
+    }
+    return true;
+}
+
+/// wlanparse.h's wlan_parse_header.
+/// Safety: `frame` points to `len` readable bytes and `out` to a writable struct.
+@export("wlan_parse_header")
+unsafe fn headerC(frame: *u8, len: u32, out: *mut wlan_header) -> bool =>
+    header(Slice.fromRaw(frame, len as usize), Ptr.toBorrowMut(out));
+
+/// wlanparse.h's wlan_parse_beacon.
+/// Safety: `frame` points to `len` readable bytes and `out` to a writable struct.
+@export("wlan_parse_beacon")
+unsafe fn beaconC(frame: *u8, len: u32, heard: u8, out: *mut wlan_bss) -> bool =>
+    beacon(Slice.fromRaw(frame, len as usize), heard, Ptr.toBorrowMut(out));

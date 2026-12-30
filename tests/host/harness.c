@@ -262,6 +262,7 @@ void bridge_input(struct netif *nif, struct mbuf *m);
 void bridge_leave(struct netif *nif);
 int bridge_sent(struct netif *nif, struct mbuf *m);
 int netport_init(void);
+int32_t wlan_dev_init(void);
 __attribute__((weak)) uint32_t netns_here(void) { return harness_net; }
 __attribute__((weak)) uint32_t netns_act(uint32_t net)
 {
@@ -283,6 +284,8 @@ __attribute__((weak)) void bridge_input(struct netif *nif, struct mbuf *m) { (vo
 __attribute__((weak)) void bridge_leave(struct netif *nif) { (void)nif; }
 __attribute__((weak)) int bridge_sent(struct netif *nif, struct mbuf *m) { (void)nif, (void)m; return -1; }
 __attribute__((weak)) int netport_init(void) { return 0; }
+/* Wi-Fi's node, which tap_dev_init makes with its own: a test of tap.cee without wlan.cee has none. */
+__attribute__((weak)) int32_t wlan_dev_init(void) { return 0; }
 
 /* rtnetlink.c's, for a test of what calls it and not of what it tells. */
 void rtnetlink_changed(void);

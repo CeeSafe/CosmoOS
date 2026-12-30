@@ -1,0 +1,571 @@
+// wpa.cee - WPA2 with a passphrase, as far as it is arithmetic on bytes (kernel/net/wpa.h, which ceesafec writes from
+// this file; design.md, "Wi-Fi: joining"): the keys of the four-way handshake, its EAPOL-Key frames read and written,
+// and CCMP, which encrypts every frame afterwards. wlan.cee decides when; nothing here keeps state or knows an
+// adapter.
+//
+// The formats are IEEE 802.11-2020's: 12.7.1.2 (the PRF), 12.7.1.3 (the pairwise keys), 12.7.2 (the EAPOL-Key frame),
+// 12.7.6 and 12.7.7 (the two handshakes' messages), 12.5.3 (CCMP). Only what a WPA2 network with a passphrase and
+// CCMP uses is here: key descriptor version 2, which is HMAC-SHA1 for the check and the AES key wrap for the key
+// data. Version 1 is TKIP's (MD5 and RC4) and version 3 belongs to the SHA-256 key managements; both are refused,
+// and wlanparse.cee marks their networks as not joinable.
+//
+// Each decoder is a safe function over a slice of exactly the frame's bytes, as in wlanparse.cee: the access point's
+// bytes are a stranger's until the check under the handshake's key has passed, and the first message has no check.
+// tests/host/test_wpa.c has the standard's vectors and a whole handshake; tests/fuzz/fuzz_wlan.c gives the decoders
+// what a fuzzer makes.
+
+@header("kernel/sha1.h", "kernel/aes.h")
+extern "C" {
+    struct aes128_key {
+        rk: [u32; 88];
+    }
+    struct sha1_state {
+        h: [u32; 5];
+        count: u64;
+        buf: [u8; 64];
+    }
+    struct hmac_sha1_state {
+        inner: sha1_state;
+        outer: sha1_state;
+    }
+    fn hmac_sha1_init(m: *mut hmac_sha1_state, key: *void, keylen: usize);
+    fn hmac_sha1_update(m: *mut hmac_sha1_state, input: *void, n: usize);
+    fn hmac_sha1_final(m: *mut hmac_sha1_state, out: *mut u8);
+    fn aes128_set_key(k: *mut aes128_key, key: *u8);
+    fn aes128_wipe(k: *mut aes128_key);
+    fn aes_ccm_seal(
+        k: *aes128_key, nonce: *u8, nonceLen: usize, aad: *u8, aadLen: usize, data: *mut u8, n: usize,
+        tag: *mut u8, tagLen: usize,
+    ) -> bool;
+    fn aes_ccm_open(
+        k: *aes128_key, nonce: *u8, nonceLen: usize, aad: *u8, aadLen: usize, data: *mut u8, n: usize,
+        tag: *u8, tagLen: usize,
+    ) -> bool;
+    fn aes_key_unwrap(k: *aes128_key, wrapped: *u8, n: usize, out: *mut u8) -> bool;
+}
+
+/// The pairwise transient key's three parts (12.7.1.3, for CCMP): the key that checks the handshake's frames, the
+/// key that wraps the group key in them, and the key that encrypts this station's frames.
+@repr(C)
+public struct wpa_ptk {
+    kck: [u8; 16];
+    kek: [u8; 16];
+    tk: [u8; 16];
+}
+
+/// An EAPOL-Key frame's fields (12.7.2). `total` is the frame's length as its own header states it, which is what
+/// the check covers; `data_at` and `data_len` are where the key data is in the frame.
+@repr(C)
+public struct wpa_key {
+    version: u8;      // the key descriptor version: 2 here
+    pairwise: bool;   // of the four-way handshake, not the group key's
+    install: bool;
+    ack: bool;        // the access point wants an answer
+    mic: bool;        // the frame is checked
+    secure: bool;
+    error: bool;
+    request: bool;
+    encrypted: bool;  // the key data is wrapped
+    key_len: u16;
+    replay: u64;
+    nonce: [u8; 32];
+    rsc: [u8; 8];     // the group key's receive counter, low byte first
+    mic_value: [u8; 16];
+    data_at: u32;
+    data_len: u32;
+    total: u32;
+}
+
+/// A group key as the access point hands it over, in a KDE (12.7.2, table 12-9).
+@repr(C)
+public struct wpa_gtk {
+    key: [u8; 16];
+    id: u8; // which of the four key places, 1 to 3 for a group key
+}
+
+const KEY_FIXED: usize = 99; // an EAPOL-Key frame with no key data
+const EAPOL_KEY: u8 = 3;     // the 802.1X packet type
+const DESCRIPTOR_RSN: u8 = 2;
+
+const INFO_VERSION: u16 = 0x0007;
+const INFO_PAIRWISE: u16 = 0x0008;
+const INFO_INSTALL: u16 = 0x0040;
+const INFO_ACK: u16 = 0x0080;
+const INFO_MIC: u16 = 0x0100;
+const INFO_SECURE: u16 = 0x0200;
+const INFO_ERROR: u16 = 0x0400;
+const INFO_REQUEST: u16 = 0x0800;
+const INFO_ENCRYPTED: u16 = 0x1000;
+
+const AT_INFO: usize = 5;
+const AT_KEY_LEN: usize = 7;
+const AT_REPLAY: usize = 9;
+const AT_NONCE: usize = 17;
+const AT_RSC: usize = 65;
+const AT_MIC: usize = 81;
+const AT_DATA_LEN: usize = 97;
+
+fn be16(b: Slice<u8>, at: usize) -> u16 => ((b[at] as u16) << 8) | (b[at + 1] as u16);
+
+fn putBe16(b: SliceMut<u8>, at: usize, v: u16) {
+    b[at] = truncate<u8>(v >> 8);
+    b[at + 1] = truncate<u8>(v);
+}
+
+/// PRF-n (12.7.1.2): HMAC-SHA1 of the label, a zero byte, the data and a counter, for as many counters as fill
+/// `out`.
+/// Safety: every pointer handed to the hash is a slice's or a local's, with that slice's or local's length.
+fn prf(key: Slice<u8>, label: Slice<u8>, data: Slice<u8>, out: SliceMut<u8>) {
+    var done: usize = 0;
+    var counter: u8 = 0;
+    let zero: [u8; 1] = [0];
+    while (done < out.length) {
+        var m: hmac_sha1_state;
+        var digest = [0u8; 20];
+        let one: [u8; 1] = [counter];
+        unsafe {
+            let state = borrow mut m as *mut hmac_sha1_state;
+            hmac_sha1_init(state, key.ptr as *void, key.length);
+            hmac_sha1_update(state, label.ptr as *void, label.length);
+            hmac_sha1_update(state, (borrow zero as *[u8; 1]) as *void, 1);
+            hmac_sha1_update(state, data.ptr as *void, data.length);
+            hmac_sha1_update(state, (borrow one as *[u8; 1]) as *void, 1);
+            hmac_sha1_final(state, (borrow mut digest as *mut [u8; 20]) as *mut u8);
+        }
+        let n = if (out.length - done < 20) out.length - done else 20;
+        out[done..done + n].copyFrom(digest[..n]);
+        done += n;
+        counter += 1;
+    }
+}
+
+/// Whether `a` comes before `b` as numbers with their first byte the most significant (12.7.1.3's Min and Max).
+fn less(a: Slice<u8>, b: Slice<u8>) -> bool {
+    for (i in 0..a.length) {
+        if (a[i] != b[i]) {
+            return a[i] < b[i];
+        }
+    }
+    return false;
+}
+
+/// 12.7.1.3: the pairwise keys from the network's key and what the two sides said: their addresses and the
+/// numbers each made up for this handshake.
+fn derive(pmk: Slice<u8>, aa: Slice<u8>, spa: Slice<u8>, anonce: Slice<u8>, snonce: Slice<u8>, out: borrow mut wpa_ptk) {
+    var data = [0u8; 76];
+    if (less(aa, spa)) {
+        data[0..6].copyFrom(aa);
+        data[6..12].copyFrom(spa);
+    } else {
+        data[0..6].copyFrom(spa);
+        data[6..12].copyFrom(aa);
+    }
+    if (less(anonce, snonce)) {
+        data[12..44].copyFrom(anonce);
+        data[44..76].copyFrom(snonce);
+    } else {
+        data[12..44].copyFrom(snonce);
+        data[44..76].copyFrom(anonce);
+    }
+    var keys = [0u8; 48];
+    prf(pmk, "Pairwise key expansion".bytes(), data[..], mut keys[..]);
+    out.kck[..].copyFrom(keys[0..16]);
+    out.kek[..].copyFrom(keys[16..32]);
+    out.tk[..].copyFrom(keys[32..48]);
+    keys = [0; 48];
+}
+
+/// An EAPOL-Key frame's fields. False for what is none, is cut short, or is of a kind this version does not speak
+/// (another descriptor, another version).
+fn parse(f: Slice<u8>, out: borrow mut wpa_key) -> bool {
+    if (f.length < KEY_FIXED || f[1] != EAPOL_KEY || f[4] != DESCRIPTOR_RSN) {
+        return false;
+    }
+    let body = be16(f, 2) as usize;
+    if (body + 4 > f.length || body + 4 < KEY_FIXED) {
+        return false; // the frame may be padded; it may not be shorter than it says
+    }
+    let info = be16(f, AT_INFO);
+    let dataLen = be16(f, AT_DATA_LEN) as usize;
+    if ((info & INFO_VERSION) != 2 || KEY_FIXED + dataLen > body + 4) {
+        return false;
+    }
+    out.version = 2;
+    out.pairwise = (info & INFO_PAIRWISE) != 0;
+    out.install = (info & INFO_INSTALL) != 0;
+    out.ack = (info & INFO_ACK) != 0;
+    out.mic = (info & INFO_MIC) != 0;
+    out.secure = (info & INFO_SECURE) != 0;
+    out.error = (info & INFO_ERROR) != 0;
+    out.request = (info & INFO_REQUEST) != 0;
+    out.encrypted = (info & INFO_ENCRYPTED) != 0;
+    out.key_len = be16(f, AT_KEY_LEN);
+    var replay: u64 = 0;
+    for (i in 0..8usize) {
+        replay = (replay << 8) | (f[AT_REPLAY + i] as u64);
+    }
+    out.replay = replay;
+    out.nonce[..].copyFrom(f[AT_NONCE..AT_NONCE + 32]);
+    out.rsc[..].copyFrom(f[AT_RSC..AT_RSC + 8]);
+    out.mic_value[..].copyFrom(f[AT_MIC..AT_MIC + 16]);
+    out.data_at = truncate<u32>(KEY_FIXED);
+    out.data_len = truncate<u32>(dataLen);
+    out.total = truncate<u32>(body + 4);
+    return true;
+}
+
+/// The check of an EAPOL-Key frame of `total` bytes (12.7.2, key descriptor version 2): HMAC-SHA1 under the KCK of
+/// the frame with its check field zero, the first 16 bytes of it.
+/// Safety: every pointer handed to the hash is a slice's or a local's, with that slice's or local's length; `f` is
+/// at least KEY_FIXED bytes (parse, build and checkedC see to it).
+fn micOf(kck: Slice<u8>, f: Slice<u8>, out: SliceMut<u8>) {
+    var m: hmac_sha1_state;
+    var digest = [0u8; 20];
+    let zeros = [0u8; 16];
+    unsafe {
+        let state = borrow mut m as *mut hmac_sha1_state;
+        hmac_sha1_init(state, kck.ptr as *void, kck.length);
+        hmac_sha1_update(state, f.ptr as *void, AT_MIC);
+        hmac_sha1_update(state, (borrow zeros as *[u8; 16]) as *void, 16);
+        let rest = f[AT_MIC + 16..];
+        hmac_sha1_update(state, rest.ptr as *void, rest.length);
+        hmac_sha1_final(state, (borrow mut digest as *mut [u8; 20]) as *mut u8);
+    }
+    out[0..16].copyFrom(digest[0..16]);
+}
+
+/// Whether the frame's check is the one its bytes have under `kck`. Every byte is compared, whatever differs.
+fn checked(kck: Slice<u8>, f: Slice<u8>) -> bool {
+    var want = [0u8; 16];
+    micOf(kck, f, mut want[..]);
+    var differs: u8 = 0;
+    for (i in 0..16usize) {
+        differs |= want[i] ^ f[AT_MIC + i];
+    }
+    return differs == 0;
+}
+
+/// A station's EAPOL-Key frame into `out`: `info` its key information (the version is added), `replay` the counter
+/// of the frame it answers, `nonce` 32 bytes or none, `data` its key data, unencrypted. With INFO_MIC the check is
+/// made under `kck`. Its length, or 0 when `out` is too small.
+fn build(kck: Slice<u8>, info: u16, replay: u64, nonce: Slice<u8>, data: Slice<u8>, out: SliceMut<u8>) -> usize {
+    let total = KEY_FIXED + data.length;
+    if (out.length < total || data.length > 0xff00 || (nonce.length != 0 && nonce.length != 32)) {
+        return 0;
+    }
+    out[0..total].fill(0);
+    out[0] = 1; // the 802.1X version every access point takes (OpenBSD's EAPOL_VERSION)
+    out[1] = EAPOL_KEY;
+    putBe16(out, 2, truncate<u16>(total - 4));
+    out[4] = DESCRIPTOR_RSN;
+    putBe16(out, AT_INFO, (info & ~INFO_VERSION) | 2);
+    for (i in 0..8usize) {
+        out[AT_REPLAY + i] = truncate<u8>(replay >> (56 - 8 * truncate<u32>(i)));
+    }
+    if (nonce.length == 32) {
+        out[AT_NONCE..AT_NONCE + 32].copyFrom(nonce);
+    }
+    putBe16(out, AT_DATA_LEN, truncate<u16>(data.length));
+    out[KEY_FIXED..total].copyFrom(data);
+    if ((info & INFO_MIC) != 0) {
+        var mic = [0u8; 16];
+        micOf(kck, out[0..total], mut mic[..]);
+        out[AT_MIC..AT_MIC + 16].copyFrom(mic[..]);
+    }
+    return total;
+}
+
+/// A frame's key data unwrapped under the KEK (RFC 3394; 12.7.2, version 2) into `out`. Its length, eight less
+/// than the wrapped one; 0 when the length is no wrapped data's, `out` is too small, or the unwrapping's own check
+/// fails, which is what a wrong key gives.
+/// Safety: `kek` is 16 bytes (the callers' slices are); the lengths were checked above against both slices.
+fn unwrap(kek: Slice<u8>, wrapped: Slice<u8>, out: SliceMut<u8>) -> usize {
+    if (wrapped.length < 24 || wrapped.length % 8 != 0 || wrapped.length > 1024 || out.length < wrapped.length - 8) {
+        return 0;
+    }
+    var key: aes128_key;
+    var ok = false;
+    unsafe {
+        let k = borrow mut key as *mut aes128_key;
+        aes128_set_key(k, kek.ptr);
+        ok = aes_key_unwrap(k as *aes128_key, wrapped.ptr, wrapped.length, out.ptr);
+        aes128_wipe(k);
+    }
+    return if (ok) wrapped.length - 8 else 0;
+}
+
+/// The elements of key data, one after the other (12.7.2): `id` 0xdd with the standard's OUI is a KDE. Where the
+/// element after `at` begins and ends, or none at the padding (0xdd and a zero length) or the end.
+fn element(d: Slice<u8>, at: usize) -> usize? {
+    if (at + 2 > d.length) {
+        return null;
+    }
+    let len = d[at + 1] as usize;
+    if ((d[at] == 0xdd && len == 0) || at + 2 + len > d.length) {
+        return null;
+    }
+    return Some(at + 2 + len);
+}
+
+/// The group key in unwrapped key data: the KDE 00-0f-ac 1. False without one, or with one that is no CCMP key.
+fn findGtk(d: Slice<u8>, out: borrow mut wpa_gtk) -> bool {
+    var at: usize = 0;
+    while (true) {
+        match (element(d, at)) {
+            Some(end) => {
+                let body = d[at + 2..end];
+                if (
+                    d[at] == 0xdd && body.length >= 6 && body[0] == 0x00 && body[1] == 0x0f && body[2] == 0xac &&
+                    body[3] == 1
+                ) {
+                    if (body.length != 6 + 16 || (body[4] & 3) == 0) {
+                        return false; // not a key of 16 bytes, or in the pairwise key's place
+                    }
+                    out.id = body[4] & 3;
+                    out.key[..].copyFrom(body[6..22]);
+                    return true;
+                }
+                at = end;
+            }
+            null => { return false; }
+        }
+    }
+    return false;
+}
+
+/// Whether unwrapped key data carries exactly the RSN element `rsn` (the one the network announced): the third
+/// message's proof that nobody changed what the beacon offered (12.7.6.4).
+fn hasRsn(d: Slice<u8>, rsn: Slice<u8>) -> bool {
+    var at: usize = 0;
+    while (true) {
+        match (element(d, at)) {
+            Some(end) => {
+                if (d[at] == 0x30) {
+                    return d[at..end] == rsn;
+                }
+                at = end;
+            }
+            null => { return false; }
+        }
+    }
+    return false;
+}
+
+// ---- CCMP (12.5.3) ----
+
+const CCMP_HEADER: usize = 8;
+const CCMP_MIC: usize = 8;
+
+/// The header's bytes that the check covers and the encryption does not (12.5.3.3.3), into `aad`: the frame
+/// control without what a retransmission changes, the addresses, the fragment number without the sequence number,
+/// and of QoS control the traffic class. Its length; 0 for a header that is none of a data frame's.
+fn aadOf(h: Slice<u8>, aad: borrow mut [u8; 30]) -> usize {
+    if (h.length < 24 || (h[0] & 0x0c) != 0x08) {
+        return 0;
+    }
+    let four = (h[1] & 0x03) == 0x03;
+    let qos = (h[0] & 0x80) != 0;
+    let want = 24 + (if (four) 6usize else 0) + (if (qos) 2usize else 0);
+    if (h.length != want) {
+        return 0;
+    }
+    aad[0] = h[0] & 0x8f;
+    aad[1] = (h[1] & (if (qos) 0x47u8 else 0xc7u8)) | 0x40;
+    aad[2..20].copyFrom(h[4..22]);
+    aad[20] = h[22] & 0x0f;
+    aad[21] = 0;
+    var n: usize = 22;
+    if (four) {
+        aad[n..n + 6].copyFrom(h[24..30]);
+        n += 6;
+    }
+    if (qos) {
+        aad[n] = h[want - 2] & 0x0f;
+        aad[n + 1] = 0;
+        n += 2;
+    }
+    return n;
+}
+
+/// The nonce (12.5.3.3.4): the traffic class, the sender's address, and the packet number, high byte first.
+fn nonceOf(h: Slice<u8>, pn: u64) -> [u8; 13] {
+    var nonce = [0u8; 13];
+    if ((h[0] & 0x80) != 0) {
+        nonce[0] = h[h.length - 2] & 0x0f;
+    }
+    nonce[1..7].copyFrom(h[10..16]);
+    for (i in 0..6usize) {
+        nonce[7 + i] = truncate<u8>(pn >> (40 - 8 * truncate<u32>(i)));
+    }
+    return nonce;
+}
+
+/// A data frame's body encrypted in place under `key`: `h` is its MAC header as it will be sent (with the
+/// Protected bit), `pn` its packet number, 48 bits, which the caller never uses twice under one key, `id` the
+/// key's place. The eight bytes that go between header and body come out in `ccmp`, the eight after the body in
+/// `mic`. False for a header that is no data frame's.
+/// Safety: the nonce and the AAD are locals of the lengths given; `body` and `mic` are the caller's slices.
+fn seal(key: borrow aes128_key, h: Slice<u8>, pn: u64, id: u8, body: SliceMut<u8>, ccmp: SliceMut<u8>, mic: SliceMut<u8>) -> bool {
+    var aad = [0u8; 30];
+    let n = aadOf(h, mut aad);
+    if (n == 0 || ccmp.length < CCMP_HEADER || mic.length < CCMP_MIC) {
+        return false;
+    }
+    let nonce = nonceOf(h, pn);
+    ccmp[0] = truncate<u8>(pn);
+    ccmp[1] = truncate<u8>(pn >> 8);
+    ccmp[2] = 0;
+    ccmp[3] = 0x20 | ((id & 3) << 6); // the extended IV, always, and the key's place
+    ccmp[4] = truncate<u8>(pn >> 16);
+    ccmp[5] = truncate<u8>(pn >> 24);
+    ccmp[6] = truncate<u8>(pn >> 32);
+    ccmp[7] = truncate<u8>(pn >> 40);
+    return unsafe {
+        aes_ccm_seal(
+            key as *aes128_key, (borrow nonce as *[u8; 13]) as *u8, 13, (borrow aad as *[u8; 30]) as *u8, n, body.ptr,
+            body.length, mic.ptr, CCMP_MIC,
+        )
+    };
+}
+
+/// The packet number and the key's place in the eight bytes after a protected frame's header. None when they are
+/// not CCMP's (no extended IV).
+fn ccmpHeader(c: Slice<u8>, id: borrow mut u8) -> u64? {
+    if (c.length < CCMP_HEADER || (c[3] & 0x20) == 0) {
+        return null;
+    }
+    *id = c[3] >> 6;
+    return Some(
+        (c[0] as u64) | ((c[1] as u64) << 8) | ((c[4] as u64) << 16) | ((c[5] as u64) << 24) | ((c[6] as u64) << 32) |
+            ((c[7] as u64) << 40),
+    );
+}
+
+/// A received data frame's body decrypted in place: `h` its MAC header as received, `rest` what follows it, which
+/// is CCMP's eight bytes, the encrypted body and the check. Where the body is in `rest` is always byte 8; its
+/// length, or none when the check fails or the frame is too short to have one. The caller compares the packet
+/// number (ccmpHeader) with the last one it took, before or after: a replayed frame passes this check.
+/// Safety: the body and its check are inside `rest`, whose length was checked to hold both.
+fn open(key: borrow aes128_key, h: Slice<u8>, rest: SliceMut<u8>) -> usize? {
+    var aad = [0u8; 30];
+    let n = aadOf(h, mut aad);
+    if (n == 0 || rest.length < CCMP_HEADER + CCMP_MIC) {
+        return null;
+    }
+    var id: u8 = 0;
+    match (ccmpHeader(rest[0..CCMP_HEADER], mut id)) {
+        Some(pn) => {
+            let nonce = nonceOf(h, pn);
+            let len = rest.length - CCMP_HEADER - CCMP_MIC;
+            let ok = unsafe {
+                aes_ccm_open(
+                    key as *aes128_key, (borrow nonce as *[u8; 13]) as *u8, 13, (borrow aad as *[u8; 30]) as *u8, n,
+                    (rest.ptr as usize + CCMP_HEADER) as *mut u8, len,
+                    ((rest.ptr as usize + CCMP_HEADER + len) as *mut u8) as *u8, CCMP_MIC,
+                )
+            };
+            return if (ok) Some(len) else null;
+        }
+        null => { return null; }
+    }
+}
+
+// ---- wpa.h ----
+
+/// wpa.h's wpa_prf: PRF-n with a label of `labelLen` bytes.
+/// Safety: each pointer has its length in readable bytes, `out` `outLen` writable ones.
+@export("wpa_prf")
+unsafe fn prfC(key: *u8, keyLen: usize, label: *u8, labelLen: usize, data: *u8, dataLen: usize, out: *mut u8, outLen: usize) {
+    prf(Slice.fromRaw(key, keyLen), Slice.fromRaw(label, labelLen), Slice.fromRaw(data, dataLen), SliceMut.fromRaw(out, outLen));
+}
+
+/// wpa.h's wpa_ptk_derive: the pairwise keys from the network's 32-byte key, the access point's and the station's
+/// addresses (6 bytes each) and their two numbers (32 bytes each).
+/// Safety: each pointer has that many readable bytes; `out` is writable.
+@export("wpa_ptk_derive")
+unsafe fn deriveC(pmk: *u8, aa: *u8, spa: *u8, anonce: *u8, snonce: *u8, out: *mut wpa_ptk) {
+    derive(
+        Slice.fromRaw(pmk, 32), Slice.fromRaw(aa, 6), Slice.fromRaw(spa, 6), Slice.fromRaw(anonce, 32),
+        Slice.fromRaw(snonce, 32), Ptr.toBorrowMut(out),
+    );
+}
+
+/// wpa.h's wpa_key_parse.
+/// Safety: `frame` has `len` readable bytes; `out` is writable.
+@export("wpa_key_parse")
+unsafe fn parseC(frame: *u8, len: u32, out: *mut wpa_key) -> bool =>
+    parse(Slice.fromRaw(frame, len as usize), Ptr.toBorrowMut(out));
+
+/// wpa.h's wpa_key_checked: whether a parsed frame's check holds under the 16-byte KCK. `total` is wpa_key's.
+/// Safety: `frame` has `total` readable bytes, at least 99; `kck` 16.
+@export("wpa_key_checked")
+unsafe fn checkedC(kck: *u8, frame: *u8, total: u32) -> bool {
+    if ((total as usize) < KEY_FIXED) {
+        return false;
+    }
+    return checked(Slice.fromRaw(kck, 16), Slice.fromRaw(frame, total as usize));
+}
+
+/// wpa.h's wpa_key_build: `nonce` is 32 bytes or null. The frame's length, or 0.
+/// Safety: `kck` has 16 readable bytes, `data` `dataLen`, `out` `max` writable ones.
+@export("wpa_key_build")
+unsafe fn buildC(kck: *u8, info: u16, replay: u64, nonce: *u8, data: *u8, dataLen: u32, out: *mut u8, max: u32) -> u32 {
+    let none = [0u8; 1];
+    let n = if (nonce == (0 as *u8)) none[0..0] else Slice.fromRaw(nonce, 32);
+    let d = if (dataLen == 0) none[0..0] else Slice.fromRaw(data, dataLen as usize);
+    return truncate<u32>(build(Slice.fromRaw(kck, 16), info, replay, n, d, SliceMut.fromRaw(out, max as usize)));
+}
+
+/// wpa.h's wpa_key_unwrap: the unwrapped length, or 0.
+/// Safety: `kek` has 16 readable bytes, `wrapped` `len`, `out` `max` writable ones.
+@export("wpa_key_unwrap")
+unsafe fn unwrapC(kek: *u8, wrapped: *u8, len: u32, out: *mut u8, max: u32) -> u32 =>
+    truncate<u32>(unwrap(Slice.fromRaw(kek, 16), Slice.fromRaw(wrapped, len as usize), SliceMut.fromRaw(out, max as usize)));
+
+/// wpa.h's wpa_kde_gtk.
+/// Safety: `data` has `len` readable bytes; `out` is writable.
+@export("wpa_kde_gtk")
+unsafe fn gtkC(data: *u8, len: u32, out: *mut wpa_gtk) -> bool =>
+    findGtk(Slice.fromRaw(data, len as usize), Ptr.toBorrowMut(out));
+
+/// wpa.h's wpa_kde_has_rsn.
+/// Safety: `data` has `len` readable bytes, `rsn` `rsnLen`.
+@export("wpa_kde_has_rsn")
+unsafe fn hasRsnC(data: *u8, len: u32, rsn: *u8, rsnLen: u32) -> bool =>
+    hasRsn(Slice.fromRaw(data, len as usize), Slice.fromRaw(rsn, rsnLen as usize));
+
+/// wpa.h's wpa_ccmp_seal: `body`'s `n` bytes are encrypted in place; `ccmp` and `mic` get eight bytes each.
+/// Safety: `key` was set; `hdr` has `hlen` readable bytes; `body` `n` writable ones; `ccmp` and `mic` eight each.
+@export("wpa_ccmp_seal")
+unsafe fn sealC(key: *aes128_key, hdr: *u8, hlen: u32, pn: u64, id: u8, body: *mut u8, n: u32, ccmp: *mut u8, mic: *mut u8) -> bool =>
+    seal(
+        Ptr.toBorrow(key), Slice.fromRaw(hdr, hlen as usize), pn, id, SliceMut.fromRaw(body, n as usize),
+        SliceMut.fromRaw(ccmp, CCMP_HEADER), SliceMut.fromRaw(mic, CCMP_MIC),
+    );
+
+/// wpa.h's wpa_ccmp_pn: the packet number and the key's place of a protected frame, from the eight bytes after
+/// its header. False when they are not CCMP's.
+/// Safety: `ccmp` has eight readable bytes; `pn` and `id` are writable.
+@export("wpa_ccmp_pn")
+unsafe fn pnC(ccmp: *u8, pn: *mut u64, id: *mut u8) -> bool {
+    var place: u8 = 0;
+    match (ccmpHeader(Slice.fromRaw(ccmp, CCMP_HEADER), mut place)) {
+        Some(v) => {
+            pn.write(v);
+            id.write(place);
+            return true;
+        }
+        null => { return false; }
+    }
+}
+
+/// wpa.h's wpa_ccmp_open: `rest`'s `n` bytes are what follows the header; the body is decrypted in place at byte 8.
+/// Its length, or -1 when the check fails.
+/// Safety: `key` was set; `hdr` has `hlen` readable bytes; `rest` `n` writable ones.
+@export("wpa_ccmp_open")
+unsafe fn openC(key: *aes128_key, hdr: *u8, hlen: u32, rest: *mut u8, n: u32) -> i32 {
+    match (open(Ptr.toBorrow(key), Slice.fromRaw(hdr, hlen as usize), SliceMut.fromRaw(rest, n as usize))) {
+        Some(len) => { return truncate<i32>(len); }
+        null => { return -1; }
+    }
+}

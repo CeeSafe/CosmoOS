@@ -2439,6 +2439,212 @@ does not have is `-EOPNOTSUPP` and not taken in silence: a second IPv4 address, 
 new kind of link, another table, rules, an attribute it does not know. The groups
 that are told are links, and the addresses and routes of each family.
 
+## Wi-Fi (`wlan.cee`, `wlanparse.cee`, `wlansta.cee`, `wpa.cee`; DRV-48)
+
+The owner asked for Wi-Fi on 2026-12-29, for a laptop whose adapter is an
+Intel 3160. Wi-Fi is two halves. One knows a chip: its registers, its
+firmware, its commands. The other is the same for every chip: what a
+beacon says, how a network is joined, the WPA2 handshake, a frame of
+802.11 into a frame of Ethernet. The first is a driver, a module; the
+second is in the kernel, and this section: `wlan.cee` (the adapters, the
+networks they hear, the device), `wlanparse.cee` (frames from the air),
+`wlansta.cee` (a station that joins) and `wpa.cee` (WPA2's arithmetic).
+
+**The interface.** A driver registers its adapter (`wlan_register`) and
+`wlan.cee` makes its interface, `wlan0`, which the rest of the stack
+sees as it sees an Ethernet card's: frames of Ethernet both ways. It is
+registered with no link (`NETIF_NOCARRIER`, "A link that comes and
+goes"), so nothing asks for an address on it, nothing routes through it,
+and boot does not wait for it. The interface belongs to `wlan.cee`, not
+to the driver: its transmit and its memory are here, and it is gone when
+`wlan_unregister` returns.
+
+**An address that comes later.** An Ethernet card's address is in its
+registers when it is found. Intel's Wi-Fi chips keep theirs in a memory
+that only their firmware reads, and the firmware's file cannot be read
+when a module is loaded at boot: the root file system is not there yet.
+So a driver may register its adapter with no address, six zero bytes.
+The adapter has its place and its name and can scan, and has no
+interface; the driver tells the address when it has it
+(`wlan_address`), and the interface is made then. It could not be made
+before and corrected: an interface's IPv6 link-local address is derived
+from its hardware address when it is registered. Until then the state
+shows `-` where the address goes.
+
+**What a driver is asked.** Five functions (`wlan_ops`): `scan`; `join`
+(tune to this access point and listen to it), `assoc` (the access point
+took the station, under this number) and `leave`, which are the three
+moments a chip's firmware wants to know of; and `tx`, a whole 802.11
+frame to send, already encrypted when it is to be. All but `tx` are
+called in thread context with a lock (`CALLS`) held that
+`wlan_unregister` takes too; so none of them runs after its adapter has
+been unregistered. `tx` is also called from the interface's transmit,
+which may not sleep and holds no `CALLS`: the stack calls a transmit
+inside a read-side section, and `netif_unregister`, which
+`wlan_unregister` calls before it returns, waits for those. The driver need not be started before: `scan` may
+load the firmware and bring the chip up first, which is why it may sleep
+and why its errno comes back to whoever asked (`-ENOENT` is "the
+firmware's file is not there"). With the scan's id and the name to ask
+for, the driver is given the two rates elements a probe request
+carries, one for each band: which rates a station of this version
+offers is not a chip's business, and a chip that sends its own probe
+requests wants them in the frame it is handed.
+
+**What a driver gives.** Every management frame it receives, to
+`wlan_rx`, from wherever it receives (an interrupt handler is fine: the
+adapters and their networks are behind one lock that is held with
+interrupts off, and never across a call out). And `wlan_scan_done` when
+the chip has been through its channels. A scan has an id, which the
+driver gives back: the end of a scan that is not the one running is an
+old one's and changes nothing.
+
+**A scan's end.** Three things end a scan: the driver's
+`wlan_scan_done`; the driver's `scan` returning an errno; and twenty
+seconds (`SCAN_NS`), since a chip that hangs must not leave the adapter
+"scanning" for good. No timer runs for the last: the time is looked at
+when the state is read and when the next scan is asked for.
+
+**The networks.** `wlanparse.cee` reads a beacon or a probe response
+into a `wlan_bss`: the access point's address, the name, the channel,
+the rates, and what the RSN element says of ciphers and keys
+(IEEE 802.11-2020, 9.3.3 and 9.4.2; the choices follow OpenBSD's
+`ieee80211_recv_probe_resp` and `ieee80211_parse_rsn_body`). An adapter
+keeps 32 of them, one for each access point's address, and forgets one
+that was not heard for two minutes; a 33rd takes the place of the one
+heard longest ago. Three choices:
+
+- A network is listed on the channel it names (the DS parameter set, or
+  the HT operation element on 5 GHz), not the channel it was heard on. A
+  2.4 GHz channel is 22 MHz wide and five apart from the next that does
+  not overlap, so channel 6's beacons are heard on 4 to 8. OpenBSD drops
+  what was heard off its channel; listing it where it says it is keeps
+  the weak ones too.
+- A network that keeps its name to itself sends beacons with an empty
+  name and answers a probe for its name with it. The probe response's
+  name stays when the next beacon comes without one.
+- "Can be joined" (`WLAN_BSS_JOINABLE`) is decided here, once, from the
+  frame: an open network, or WPA2 with a passphrase where both this
+  station's frames and everybody's are CCMP, protected management frames
+  are not required, and the RSN element was short enough to keep whole
+  (the handshake's third message must repeat it). WPA2 with a TKIP group
+  key (routers set to "WPA/WPA2 mixed"), WPA3 alone, 802.1X and WEP are
+  listed and said not to be joinable; TKIP and WEP will stay so.
+
+**Joining** (`wlansta.cee`). A station is what an adapter is to one
+network: it authenticates, associates, agrees keys when the network has
+a passphrase, and then carries the interface's frames. Each adapter has
+one, a state under a lock (`STA`) and no memory of its own, and one
+worker thread serves them all: frames that matter are queued for it
+(`wlan_sta_input`, from the driver's interrupt), and it does what time
+asks (a request sent again, a try given up, a network gone silent). The
+worker's whole body is `wlan_sta_work`, which the host tests call. The
+worker has the default priority, as `netrx` has ("The worker's
+priority"), and while no network is joined or wanted time brings it
+nothing: it sleeps until a join or a frame wakes it, so a machine
+without Wi-Fi never sees it run.
+
+A try goes: the driver tunes to the network (`wlan_ops.join`, with what
+the chosen beacon said); the authentication request, open system, which
+is all WPA2 uses (the passphrase is proved in the handshake); the
+association request with the network's name, the rates and, on a network
+with a passphrase, the RSN element that asks for CCMP and a key from a
+passphrase; the driver is told the association's number
+(`wlan_ops.assoc`); and on an open network that is all. A request
+without an answer is sent again after half a second, three times; then
+the try is over. A network stays wanted after a try that failed for a
+reason that may pass (no answer, "no room", the access point sending the
+station away, its beacons stopping): it is tried again ten seconds
+later, and then as often, until `leave`. A try that failed for a reason
+that will not pass by itself ends the wanting: a passphrase the access
+point does not take, and a handshake that does not confirm the beacon.
+
+**The handshake** (`wpa.cee` has the arithmetic, IEEE 802.11-2020 12.7;
+`wlansta.cee` the order). The network's key is the passphrase and the
+name through PBKDF2 (`wlan.cee`, when `join` is written; the passphrase
+is not kept, the key is, for the next try). The access point's first
+message brings its number; the station makes its own, derives the
+pairwise keys from the two numbers and the two addresses, and answers
+with its number and its RSN element under the new key's check. The third
+message proves the access point has the key too, and brings the group's
+key wrapped; the station answers, and only then puts the pairwise key in
+use. Three rules here are the ones attacks went through:
+
+- *A key in use is never installed again.* The first message is not
+  authenticated, so it changes nothing that is in use: it makes keys
+  that wait. The third message's check must hold under those, its
+  counter must be above the last one taken, and if the key it confirms
+  is the one in use (the access point did not hear the fourth message
+  and repeats the third), the answer is sent again and the key, with its
+  packet numbers, stays as it is. The group's key likewise. Installing
+  again resets the packet numbers, and with them every frame's keystream
+  repeats: "Key Reinstallation Attacks" (Vanhoef and Piessens, 2017).
+- *What the beacon offered is what the handshake confirms.* The RSN
+  element the access point announced, by which this station chose its
+  ciphers, must be in the third message byte for byte, where the key
+  protects it. Otherwise somebody between the two removed the better
+  offer, and the station does not join.
+- *Once there are keys, nothing of the handshake is taken without them.*
+  A first message anybody can write would otherwise replace the waiting
+  keys of a rekeying, and a third message from before the keys has had
+  its answer.
+
+A wrong passphrase has no message of its own: the access point cannot
+check the second message and repeats the first, or sends the station
+away, or says nothing. Each of the three ends the try with
+`-EKEYREJECTED`, which `wifi` can say as "the passphrase is probably
+wrong". It is a guess the access point forces: an access point that
+loses the second message three times looks the same.
+
+**Data.** The interface's frames are Ethernet's; on the air they are
+802.11 data frames to the access point with the type behind RFC 1042's
+header, and under CCMP on a network with keys (12.5.3, in `wpa.cee`,
+over the kernel's AES). The station encrypts and decrypts itself: every
+chip can then be driven the same way, and the firmware of the first one
+is not asked to keep keys. A frame down is decrypted, its check held,
+and only then its packet number counted, against the last one of its
+traffic class (or of the group's key, whose count begins where the
+handshake said): a recording played again is dropped, and a frame whose
+check fails uses up no number. A network with keys hands the stack no
+frame that was not encrypted, and no group frame this station sent
+itself, which the access point repeats to everybody. Fragments and
+aggregates, which this station never asks for, are dropped.
+
+**When a network goes.** An access point that is not heard for ten
+seconds (a hundred beacons at the usual interval) is gone: the driver
+lets go (`wlan_ops.leave`), the interface loses its link, which the
+stack knows what to do with (above, "A link that comes and goes"), and
+the keys are forgotten. A deauthentication or disassociation does the
+same at once. The station then tries again as above; a network that
+comes back is joined with a new handshake and new keys.
+
+**The user's side.** `/dev/net/wlan` is text both ways, as
+`/dev/net/port` is: a write is a command, a read is the state, an
+adapter's line, a line for each network it heard, and the station's line
+when it has or wants a network. It is root's, and opening it takes the
+network privilege. A device has no position, so a read is the whole
+state or, into too little room, `-ERANGE`; the read after one that gave
+the state gives nothing, which ends `cat`. The commands are `scan`,
+`join` with the network's name and its passphrase, both in hexadecimal
+(a name is any 32 bytes, and a passphrase with a space in it must not
+end a word), and `leave`. A write returns when what it asked for is
+over: the scan, or the joining, with the errno that ended it. A file
+that does not block gets its answer at once and reads the rest from the
+state. `join` chooses among the access points of one name the strongest
+that can be joined, and scans first when the name is not among those
+heard and the writer waits. The node is there without an adapter too:
+`wifi` on a machine that has none says so. The format is in `wlan.cee`'s
+head; `wifi` (docs/userland/design.md) prints it as a table.
+
+**Not yet.** `wifi join`, a remembered network and a service that joins
+it at boot: until then a network is joined by writing `join` to
+`/dev/net/wlan`. No adapter has joined a real access point yet: `iwm`'s
+joining is tested against a simulated chip (drivers/network/README.md). Moving to a stronger access point of the
+same name while joined. WPA3 (SAE) and protected management frames:
+without them a stranger can send any station away with a forged
+farewell, as on every WPA2 network; this station then joins again. A
+regulatory domain other than the chip's own. A hidden network is asked
+for by name in the scan that `join` makes.
+
 ## Autoconfiguring the guest: DHCP and a DNS proxy (`tapsvc.c`; audit unit "autoconfiguring the guest")
 
 Forwarding and NAT let a guest reach the world, but only after it was

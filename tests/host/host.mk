@@ -44,6 +44,15 @@ HOST_NETDEV_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/netdev.c kernel-
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_netdev.c
 HOST_NETPORT_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/netport.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_netport.c
+HOST_WLAN_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/wlan.c kernel-services/network/wlanparse.c \
+	kernel/security/sha1.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_wlan.c
+HOST_WLANSTA_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/wlan.c kernel-services/network/wlanparse.c \
+	kernel-services/network/wlansta.c kernel-services/network/wpa.c kernel/security/sha1.c kernel/security/aes.c \
+	kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
+	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_wlansta.c
+# WPA2's handshake and CCMP, with the hashes and the cipher they are made of.
+HOST_WPA_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/wpa.c kernel/security/sha1.c kernel/security/aes.c \
+	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_wpa.c
 HOST_MBUF_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/mbuf.c kernel-services/network/netinfo.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_mbuf.c
 HOST_LOOPBACK_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/loopback.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
@@ -261,6 +270,9 @@ HOST_ENA_SRCS := $(HOST_COMMON_SRCS) kernel/ceesafe/ceesafe_rt_core.c tests/host
 # And Google's.
 HOST_GVE_SRCS := $(HOST_COMMON_SRCS) kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c \
 	tests/host/test_gve.c
+# And Intel's Wi-Fi chip's, with the firmware that runs on it.
+HOST_IWM_SRCS := $(HOST_COMMON_SRCS) kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c \
+	tests/host/test_iwm.c
 # And the virtio SCSI host's, whose virtio core and block layer are the test's.
 HOST_VIRTIO_SCSI_SRCS := $(HOST_COMMON_SRCS) kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c \
 	tests/host/test_virtio_scsi.c
@@ -393,8 +405,9 @@ HOST_NETCFG_SRCS := $(HOST_COMMON_SRCS) userland/system/netcfg.c kernel/ceesafe/
 	tests/host/ceesafe_panic.c tests/host/test_netcfg.c
 HOST_VMNET_SRCS := $(subst netcfg,vmnet,$(HOST_NETCFG_SRCS))
 HOST_IP_SRCS := $(subst netcfg,ip,$(HOST_NETCFG_SRCS))
+HOST_WIFI_SRCS := $(subst netcfg,wifi,$(HOST_NETCFG_SRCS))
 HOST_NFT_SRCS := $(subst netcfg,nft,$(HOST_NETCFG_SRCS))
-HOST_TESTS := $(HOST_OUT)/test_cksum $(HOST_OUT)/test_inet $(HOST_OUT)/test_ether $(HOST_OUT)/test_loopback $(HOST_OUT)/test_mbuf $(HOST_OUT)/test_netif $(HOST_OUT)/test_netdev $(HOST_OUT)/test_netport $(HOST_OUT)/test_arp $(HOST_OUT)/test_nd $(HOST_OUT)/test_diskid $(HOST_OUT)/test_ipv6 $(HOST_OUT)/test_addr6 $(HOST_OUT)/test_ipv4 $(HOST_OUT)/test_udp $(HOST_OUT)/test_raw $(HOST_OUT)/test_netlink $(HOST_OUT)/test_fw $(HOST_OUT)/test_nat $(HOST_OUT)/test_socket $(HOST_OUT)/test_tcp $(HOST_OUT)/test_dhcp $(HOST_OUT)/test_tapsvc $(HOST_OUT)/test_tap $(HOST_OUT)/test_procnet $(HOST_OUT)/test_procfs $(HOST_OUT)/test_sysfs $(HOST_OUT)/test_memdev $(HOST_OUT)/test_mountns $(HOST_OUT)/test_blkctl $(HOST_OUT)/test_pagecache $(HOST_OUT)/test_ramfs $(HOST_OUT)/test_fsctl $(HOST_OUT)/test_vfs $(HOST_OUT)/test_overlay $(HOST_OUT)/test_interrupt $(HOST_OUT)/test_buddy $(HOST_OUT)/test_slab $(HOST_OUT)/test_crypto $(HOST_OUT)/test_wpa_crypto $(HOST_OUT)/test_relsig $(HOST_OUT)/test_modelf $(HOST_OUT)/test_cosmofs $(HOST_OUT)/test_libc $(HOST_OUT)/test_math $(HOST_OUT)/test_pkg $(HOST_OUT)/test_linux $(HOST_OUT)/test_hv $(HOST_OUT)/test_vmx $(HOST_OUT)/test_hv_s2 $(HOST_OUT)/test_reloc_aarch64 $(HOST_OUT)/test_reloc_x86_64 $(HOST_OUT)/test_virtq $(HOST_OUT)/test_cred $(HOST_OUT)/test_audit $(HOST_OUT)/test_seccomp $(HOST_OUT)/test_fat $(HOST_OUT)/test_ext $(HOST_OUT)/test_iso $(HOST_OUT)/test_mbr $(HOST_OUT)/test_quiesce $(HOST_OUT)/test_lockdep $(HOST_OUT)/test_lockdep_threads $(HOST_OUT)/test_lockup $(HOST_OUT)/test_lz4 $(HOST_OUT)/test_chacha20 $(HOST_OUT)/test_keyslot $(HOST_OUT)/test_fbvalid $(HOST_OUT)/test_display $(HOST_OUT)/test_load_option $(HOST_OUT)/test_kernel_elf $(HOST_OUT)/test_floor $(HOST_OUT)/test_start_programs $(HOST_OUT)/test_fdt $(HOST_OUT)/test_vblk_dev $(HOST_OUT)/test_vnet_dev $(HOST_OUT)/test_gpt $(HOST_OUT)/test_part $(HOST_OUT)/test_ramblk $(HOST_OUT)/test_blk $(HOST_OUT)/test_pool $(HOST_OUT)/test_cputime $(HOST_OUT)/test_nice $(HOST_OUT)/test_domain $(HOST_OUT)/test_cgroup $(HOST_OUT)/test_devfilter $(HOST_OUT)/test_fair $(HOST_OUT)/test_upgrade_be $(HOST_OUT)/test_seed $(HOST_OUT)/test_metadata $(HOST_OUT)/test_upgrade_parts $(HOST_OUT)/test_install_table $(HOST_OUT)/test_ntfs_shrink $(HOST_OUT)/test_pci_bar $(HOST_OUT)/test_jitter $(HOST_OUT)/test_entropy $(HOST_OUT)/test_handles $(HOST_OUT)/test_netparse $(HOST_OUT)/test_elf $(HOST_OUT)/test_cfsparse $(HOST_OUT)/test_cfsreach $(HOST_OUT)/test_cfsclone $(HOST_OUT)/test_cfsrollback $(HOST_OUT)/test_cfsscrub $(HOST_OUT)/test_cfscrypt $(HOST_OUT)/test_cfsresilver $(HOST_OUT)/test_cfsmember $(HOST_OUT)/test_cfscheck $(HOST_OUT)/test_cfssnap $(HOST_OUT)/test_cfsbuf $(HOST_OUT)/test_cfsalloc $(HOST_OUT)/test_cfscommit $(HOST_OUT)/test_cfsformat $(HOST_OUT)/test_cfscorrupt $(HOST_OUT)/test_cfshooks $(HOST_OUT)/test_cfscore $(HOST_OUT)/test_cfssnapctl $(HOST_OUT)/test_cfscsum $(HOST_OUT)/test_cfsdata $(HOST_OUT)/test_cfsfile $(HOST_OUT)/test_cfsvnode $(HOST_OUT)/test_cfsdirblk $(HOST_OUT)/test_cfsdir $(HOST_OUT)/test_usbdesc $(HOST_OUT)/test_rtl8168 $(HOST_OUT)/test_rtl8125 $(HOST_OUT)/test_vmxnet3 $(HOST_OUT)/test_igb $(HOST_OUT)/test_sound $(HOST_OUT)/test_alsa $(HOST_OUT)/test_ena $(HOST_OUT)/test_gve $(HOST_OUT)/test_virtio_scsi $(HOST_OUT)/test_usb_audio $(HOST_OUT)/test_usb_ether $(HOST_OUT)/test_usb_hid $(HOST_OUT)/test_conterm $(HOST_OUT)/test_screen $(HOST_OUT)/test_vmbus $(HOST_OUT)/test_aml $(HOST_OUT)/test_acpi_devices $(HOST_OUT)/test_acpi $(HOST_OUT)/test_smbios $(HOST_OUT)/test_tpm $(HOST_OUT)/test_spec $(HOST_OUT)/test_turn $(HOST_OUT)/test_swap $(HOST_OUT)/test_disknodes $(HOST_OUT)/test_loopdev $(HOST_OUT)/test_programs $(HOST_OUT)/test_wallclock $(HOST_OUT)/test_syslogd $(HOST_OUT)/test_tcp_link $(HOST_OUT)/test_netcfg $(HOST_OUT)/test_vmnet $(HOST_OUT)/test_ip $(HOST_OUT)/test_nft $(HOST_OUT)/test_spawn_request $(HOST_OUT)/test_cfsmap $(HOST_OUT)/test_sync
+HOST_TESTS := $(HOST_OUT)/test_cksum $(HOST_OUT)/test_inet $(HOST_OUT)/test_ether $(HOST_OUT)/test_loopback $(HOST_OUT)/test_mbuf $(HOST_OUT)/test_netif $(HOST_OUT)/test_netdev $(HOST_OUT)/test_netport $(HOST_OUT)/test_wlan $(HOST_OUT)/test_wlansta $(HOST_OUT)/test_wpa $(HOST_OUT)/test_arp $(HOST_OUT)/test_nd $(HOST_OUT)/test_diskid $(HOST_OUT)/test_ipv6 $(HOST_OUT)/test_addr6 $(HOST_OUT)/test_ipv4 $(HOST_OUT)/test_udp $(HOST_OUT)/test_raw $(HOST_OUT)/test_netlink $(HOST_OUT)/test_fw $(HOST_OUT)/test_nat $(HOST_OUT)/test_socket $(HOST_OUT)/test_tcp $(HOST_OUT)/test_dhcp $(HOST_OUT)/test_tapsvc $(HOST_OUT)/test_tap $(HOST_OUT)/test_procnet $(HOST_OUT)/test_procfs $(HOST_OUT)/test_sysfs $(HOST_OUT)/test_memdev $(HOST_OUT)/test_mountns $(HOST_OUT)/test_blkctl $(HOST_OUT)/test_pagecache $(HOST_OUT)/test_ramfs $(HOST_OUT)/test_fsctl $(HOST_OUT)/test_vfs $(HOST_OUT)/test_overlay $(HOST_OUT)/test_interrupt $(HOST_OUT)/test_buddy $(HOST_OUT)/test_slab $(HOST_OUT)/test_crypto $(HOST_OUT)/test_wpa_crypto $(HOST_OUT)/test_relsig $(HOST_OUT)/test_modelf $(HOST_OUT)/test_cosmofs $(HOST_OUT)/test_libc $(HOST_OUT)/test_math $(HOST_OUT)/test_pkg $(HOST_OUT)/test_linux $(HOST_OUT)/test_hv $(HOST_OUT)/test_vmx $(HOST_OUT)/test_hv_s2 $(HOST_OUT)/test_reloc_aarch64 $(HOST_OUT)/test_reloc_x86_64 $(HOST_OUT)/test_virtq $(HOST_OUT)/test_cred $(HOST_OUT)/test_audit $(HOST_OUT)/test_seccomp $(HOST_OUT)/test_fat $(HOST_OUT)/test_ext $(HOST_OUT)/test_iso $(HOST_OUT)/test_mbr $(HOST_OUT)/test_quiesce $(HOST_OUT)/test_lockdep $(HOST_OUT)/test_lockdep_threads $(HOST_OUT)/test_lockup $(HOST_OUT)/test_lz4 $(HOST_OUT)/test_chacha20 $(HOST_OUT)/test_keyslot $(HOST_OUT)/test_fbvalid $(HOST_OUT)/test_display $(HOST_OUT)/test_load_option $(HOST_OUT)/test_kernel_elf $(HOST_OUT)/test_floor $(HOST_OUT)/test_start_programs $(HOST_OUT)/test_fdt $(HOST_OUT)/test_vblk_dev $(HOST_OUT)/test_vnet_dev $(HOST_OUT)/test_gpt $(HOST_OUT)/test_part $(HOST_OUT)/test_ramblk $(HOST_OUT)/test_blk $(HOST_OUT)/test_pool $(HOST_OUT)/test_cputime $(HOST_OUT)/test_nice $(HOST_OUT)/test_domain $(HOST_OUT)/test_cgroup $(HOST_OUT)/test_devfilter $(HOST_OUT)/test_fair $(HOST_OUT)/test_upgrade_be $(HOST_OUT)/test_seed $(HOST_OUT)/test_metadata $(HOST_OUT)/test_upgrade_parts $(HOST_OUT)/test_install_table $(HOST_OUT)/test_ntfs_shrink $(HOST_OUT)/test_pci_bar $(HOST_OUT)/test_jitter $(HOST_OUT)/test_entropy $(HOST_OUT)/test_handles $(HOST_OUT)/test_netparse $(HOST_OUT)/test_elf $(HOST_OUT)/test_cfsparse $(HOST_OUT)/test_cfsreach $(HOST_OUT)/test_cfsclone $(HOST_OUT)/test_cfsrollback $(HOST_OUT)/test_cfsscrub $(HOST_OUT)/test_cfscrypt $(HOST_OUT)/test_cfsresilver $(HOST_OUT)/test_cfsmember $(HOST_OUT)/test_cfscheck $(HOST_OUT)/test_cfssnap $(HOST_OUT)/test_cfsbuf $(HOST_OUT)/test_cfsalloc $(HOST_OUT)/test_cfscommit $(HOST_OUT)/test_cfsformat $(HOST_OUT)/test_cfscorrupt $(HOST_OUT)/test_cfshooks $(HOST_OUT)/test_cfscore $(HOST_OUT)/test_cfssnapctl $(HOST_OUT)/test_cfscsum $(HOST_OUT)/test_cfsdata $(HOST_OUT)/test_cfsfile $(HOST_OUT)/test_cfsvnode $(HOST_OUT)/test_cfsdirblk $(HOST_OUT)/test_cfsdir $(HOST_OUT)/test_usbdesc $(HOST_OUT)/test_rtl8168 $(HOST_OUT)/test_rtl8125 $(HOST_OUT)/test_vmxnet3 $(HOST_OUT)/test_igb $(HOST_OUT)/test_sound $(HOST_OUT)/test_alsa $(HOST_OUT)/test_ena $(HOST_OUT)/test_gve $(HOST_OUT)/test_iwm $(HOST_OUT)/test_virtio_scsi $(HOST_OUT)/test_usb_audio $(HOST_OUT)/test_usb_ether $(HOST_OUT)/test_usb_hid $(HOST_OUT)/test_conterm $(HOST_OUT)/test_screen $(HOST_OUT)/test_vmbus $(HOST_OUT)/test_aml $(HOST_OUT)/test_acpi_devices $(HOST_OUT)/test_acpi $(HOST_OUT)/test_smbios $(HOST_OUT)/test_tpm $(HOST_OUT)/test_spec $(HOST_OUT)/test_turn $(HOST_OUT)/test_swap $(HOST_OUT)/test_disknodes $(HOST_OUT)/test_loopdev $(HOST_OUT)/test_programs $(HOST_OUT)/test_wallclock $(HOST_OUT)/test_syslogd $(HOST_OUT)/test_tcp_link $(HOST_OUT)/test_netcfg $(HOST_OUT)/test_vmnet $(HOST_OUT)/test_ip $(HOST_OUT)/test_wifi $(HOST_OUT)/test_nft $(HOST_OUT)/test_spawn_request $(HOST_OUT)/test_cfsmap $(HOST_OUT)/test_sync
 
 $(HOST_OUT)/test_fbvalid: $(call src_paths,$(HOST_FBVALID_SRCS)) | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
@@ -694,6 +707,10 @@ $(HOST_OUT)/test_ip: $(call src_paths,$(HOST_IP_SRCS)) $(ROOT)/tests/host/netcfg
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(ROOT)/tests/host/netcfg $(call src_paths,$(HOST_IP_SRCS)) $(HOST_LDFLAGS) -o $@
+$(HOST_OUT)/test_wifi: $(call src_paths,$(HOST_WIFI_SRCS)) $(ROOT)/tests/host/netcfg/cosmo/syscall.h | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(ROOT)/tests/host/netcfg $(call src_paths,$(HOST_WIFI_SRCS)) $(HOST_LDFLAGS) -o $@
 $(HOST_OUT)/test_nft: $(call src_paths,$(HOST_NFT_SRCS)) $(ROOT)/tests/host/netcfg/cosmo/syscall.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
@@ -1174,6 +1191,21 @@ $(HOST_OUT)/test_netport: $(call src_paths,$(HOST_NETPORT_SRCS)) $(ROOT)/kernel/
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
 
+$(HOST_OUT)/test_wlan: $(call src_paths,$(HOST_WLAN_SRCS)) $(ROOT)/tests/host/wpa_vectors.h | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
+
+$(HOST_OUT)/test_wlansta: $(call src_paths,$(HOST_WLANSTA_SRCS)) $(ROOT)/tests/host/wpa_vectors.h | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
+
+$(HOST_OUT)/test_wpa: $(call src_paths,$(HOST_WPA_SRCS)) $(ROOT)/tests/host/wpa_vectors.h | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
+
 # MBUF_BENCH times the packet buffers with clock_gettime: POSIX, which glibc hides under -std=c11.
 $(HOST_OUT)/test_mbuf: $(call src_paths,$(HOST_MBUF_SRCS)) $(ROOT)/kernel/include/kernel/mbuf.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
@@ -1255,6 +1287,16 @@ $(HOST_OUT)/test_gve: $(HOST_OUT)/gve_host.c $(call src_paths,$(HOST_GVE_SRCS)) 
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -I$(ROOT)/drivers/include -include $(ROOT)/tests/host/sim_gve.h -D_DEFAULT_SOURCE $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
+
+$(HOST_OUT)/iwm_host.c: $(call src_paths,drivers/network/iwm.c) | $(CEE_STAMP)
+	$(call log,GEN,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)sed -e '/^static /!s/ceeF_\([rw][dr]\)\([0-9]*\)(/sim_\1\2(/g' -e '/^COSMO_MODULE(/d' $< > $@
+
+$(HOST_OUT)/test_iwm: $(HOST_OUT)/iwm_host.c $(call src_paths,$(HOST_IWM_SRCS)) $(ROOT)/tests/host/sim_iwm.h | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -I$(ROOT)/drivers/include -include $(ROOT)/tests/host/sim_iwm.h -D_DEFAULT_SOURCE $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
 
 $(HOST_OUT)/virtio_scsi_host.c: $(call src_paths,drivers/virtio/virtio_scsi.c) | $(CEE_STAMP)
 	$(call log,GEN,$@)

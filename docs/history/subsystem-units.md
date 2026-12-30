@@ -5810,3 +5810,54 @@ See the [history index](README.md).
   - `crc32c.h` is generated from `crc32c.cee`, which pays for the C lines the above adds to `kernel/`.
   - Backlog DRV-48 (the Wi-Fi layer, the driver and the command are open), NET-42. Report:
     `docs/audit/2026-12-29-wifi-groundwork-report.md`.
+- **Wi-Fi: scanning** (2026-12-29, `wifi-scan`):
+  - The second unit of DRV-48: the half of Wi-Fi that is the same for every chip, as far as listing networks.
+  - `wlan.cee`: a driver registers its adapter (`wlan_register`) and gets `wlanN`, an interface with no link (a chip
+    that learns its address from its firmware gets the interface then, `wlan_address`); a scan is
+    asked for through `/dev/net/wlan` (text both ways), the driver's `scan` runs it, its beacons come in by `wlan_rx`, and
+    the networks they announce are kept, 32 for an adapter, two minutes each. A scan ends by its driver's word, by an
+    errno, or after twenty seconds.
+  - `wlanparse.cee`: a beacon or a probe response as a `wlan_bss`; what its RSN element means, and whether this version
+    can join the network (open, or WPA2 with a passphrase and CCMP alone). Invariant N37.
+  - `wifi` (`userland/system/wifi.cee`): the adapters and their networks as a table; `wifi scan`.
+  - `test_wlan` (10 tests), `test_wifi` (4), `fuzz_wlan`; `test-net-login`'s stage g on a machine without an adapter,
+    which is all a boot can test: QEMU has none.
+  - `cksum_floor.c`'s one export moved into `mbuf_floor.c`: the CeeSafe rule's offset for `wlan_floor.c`.
+  - Report: `docs/audit/2026-12-29-wifi-scan-report.md`.
+- **Wi-Fi: the Intel 3160's driver, scanning** (2026-12-29, `wifi-iwm`):
+  - The third unit of DRV-48: `drivers/network/iwm.cee`, module `iwm`, for `8086:08b3` and `8086:08b4`, after OpenBSD's
+    `iwm(4)` and FreeBSD's.
+  - Probe maps the chip and registers the adapter without an address. The first scan reads `/lib/firmware/iwm-3160-17`
+    (Intel's file, which the images do not carry), runs the init program for the address and the channels and again for
+    the calibration, then the regular program, and has the chip scan; frames heard go to `wlan_rx`.
+  - A firmware file that expects what the driver does not do is refused with a line that says what. A firmware or
+    hardware error, or the radio's switch, stops the chip; the next scan starts it again.
+  - `test_iwm` (11 tests) against a simulated chip that runs a made firmware file, and with Intel's own file when
+    `COSMO_IWM_FIRMWARE` names it. QEMU has no such adapter, and the laptop's has not run it yet.
+  - Report: `docs/audit/2026-12-29-wifi-iwm-report.md`.
+- **Wi-Fi: joining a network** (2026-12-29, `wifi-join`):
+  - The fourth unit of DRV-48: the layer joins an open network or one with a passphrase (WPA2, CCMP) and carries the
+    interface's frames. No driver joins yet; `iwm` answers `-ENOTSUP`.
+  - `wlansta.cee` is a station for each adapter, served by one worker thread: authentication, association, the
+    handshake, the data path, and what time does (requests again, a try given up, a silent access point, the next try).
+    `wpa.cee` is the arithmetic: the pairwise keys, the EAPOL-Key frame, CCMP.
+  - A key in use is never installed again and no packet number is used twice; the beacon's RSN element must be the
+    third message's; once there are keys nothing is taken without them (invariant N38).
+  - `wlan_ops` has `join`, `assoc`, `leave` and `tx` beside `scan`. `/dev/net/wlan` takes `join` and `leave` and shows
+    the station's line.
+  - `test_wlansta` (9 tests) with the test as access point, one of them byte for byte against a model in Python that
+    shares no code with the tree; `test_wpa` (6); `fuzz_wpa`. No real access point has been joined.
+  - Report: `docs/audit/2026-12-29-wifi-join-report.md`.
+- **Wi-Fi: the Intel 3160's driver joins** (2026-12-29, `wifi-iwm-join`):
+  - The fifth unit of DRV-48: `iwm` joins a network, sends and receives its frames, and leaves it.
+  - `join`, `assoc` and `leave` are OpenBSD's `iwm_auth`, `iwm_run`, `iwm_run_stop` and `iwm_deauth`, command by
+    command; `tx` is `iwm_tx` through the firmware's first data queue, with a place of memory for each frame. The
+    driver reads the joined access point's beacons itself for what the firmware wants to know of its DTIM.
+  - No key goes to the firmware: the layer's CCMP does the work. No rate control yet: the table of rates begins where
+    the beacon's strength suggests, and the firmware goes down it with every retry.
+  - A step of a join fails where `iwm(4)`'s fails: on the binding's and the station's answers, and on a command that
+    goes unanswered. A firmware that does not let go of a network is stopped, and the next scan or join starts the
+    chip again.
+  - `test_iwm` has four tests more (fifteen), and its simulated chip knows the commands of a network and the data
+    queue. QEMU has no such adapter, and the laptop's has not run it yet.
+  - Report: `docs/audit/2026-12-29-wifi-iwm-join-report.md`.

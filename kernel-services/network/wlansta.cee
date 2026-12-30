@@ -1,0 +1,1623 @@
+// wlansta.cee - Wi-Fi: a station that joins a network (kernel/net/wlansta.h, which ceesafec writes from this file;
+// docs/kernel-services/network/design.md, "Wi-Fi: joining").
+//
+// wlan.cee has the adapters and the networks they hear. This file is what an adapter does with one of them: it
+// authenticates and associates with the access point (IEEE 802.11-2020 11.3), agrees keys with it when the network
+// has a passphrase (12.7.6, with wpa.cee's arithmetic), and from then on carries the interface's frames: an
+// Ethernet frame from the stack becomes an 802.11 data frame, encrypted with CCMP, and back. It notices when the
+// access point is gone or sends the station away, and joins again.
+//
+// What it does, and no more: one network at a time for an adapter, an open one or WPA2 with a passphrase and CCMP,
+// with the rates of 802.11a/b/g. No fragments, no aggregates (it asks for neither), no power saving, no roaming to
+// another access point of the same name: when its access point is lost it tries the same one again.
+//
+// Who runs what. A driver hands every frame it receives to wlan_rx, wherever it receives, an interrupt handler
+// included; wlan_sta_input takes from those the ones of the joined network into a short queue and wakes the worker,
+// a kernel thread (wlan_sta_work is its body, which the host test calls itself). The worker reads the frames,
+// decrypts, answers the handshake, and gives data to the stack. The stack's transmit (wlan_sta_output) runs where
+// the stack calls it and may not sleep: it copies the key under the lock and encrypts outside it. A driver's `tx`
+// is therefore called from any context and may not sleep; its `join`, `assoc` and `leave` are called by the worker
+// or by whoever wrote the command, and may.
+//
+// Keys. A key is kept as its sixteen bytes and expanded for each frame, which costs a few blocks' work and keeps
+// the lock's state small. A key that is in use is never set again by a repeated handshake message, and its packet
+// numbers never go back (12.7.6.4; the reinstallation attacks of 2017 were this).
+//
+// Locks: STA (interrupts off) holds every adapter's station state; it is never held across a call out of this
+// file. wlan.cee's CALLS is taken inside its wlan_drv_* calls, so nothing here may hold STA or be under CALLS when
+// it makes them.
+
+@header(
+    "kernel/errno.h", "kernel/log.h", "kernel/mbuf.h", "kernel/netif.h", "kernel/timer.h", "kernel/thread.h",
+    "kernel/wait.h", "kernel/random.h", "kernel/aes.h", "kernel/sha1.h", "kernel/net/wpa.h", "kernel/net/wlanparse.h",
+    "kernel/wlan.h",
+)
+extern "C" {
+    struct netif;
+    struct thread;
+    struct waitqueue;
+    struct mbuf {
+        data: *mut u8;
+        len: u32;
+        pkt: mbuf_pkt;
+    }
+    struct mbuf_pkt {
+        len: u32;
+    }
+    struct aes128_key {
+        rk: [u32; 88];
+    }
+    struct wpa_ptk {
+        kck: [u8; 16];
+        kek: [u8; 16];
+        tk: [u8; 16];
+    }
+    struct wpa_key {
+        version: u8;
+        pairwise: bool;
+        install: bool;
+        ack: bool;
+        mic: bool;
+        secure: bool;
+        error: bool;
+        request: bool;
+        encrypted: bool;
+        key_len: u16;
+        replay: u64;
+        nonce: [u8; 32];
+        rsc: [u8; 8];
+        mic_value: [u8; 16];
+        data_at: u32;
+        data_len: u32;
+        total: u32;
+    }
+    struct wpa_gtk {
+        key: [u8; 16];
+        id: u8;
+    }
+    struct wlan_header {
+        kind: u8;
+        subtype: u8;
+        to_ds: bool;
+        from_ds: bool;
+        retry: bool;
+        protected: bool;
+        qos: bool;
+        tid: u8;
+        hlen: u32;
+        seq: u16;
+        fragment: u8;
+        more_fragments: bool;
+        addr1: [u8; 6];
+        addr2: [u8; 6];
+        addr3: [u8; 6];
+    }
+    struct wlan_bss {
+        bssid: [u8; 6];
+        ssid_len: u8;
+        ssid: [u8; 32];
+        channel: u8;
+        band: u8;
+        security: u8;
+        flags: u8;
+        group: u8;
+        pairwise: u8;
+        akm: u8;
+        nrates: u8;
+        rates: [u8; 16];
+        capability: u16;
+        interval: u16;
+        rsn_caps: u16;
+        rsn_len: u8;
+        rsn: [u8; 66];
+        rssi: i32;
+        seen_ns: u64;
+    }
+
+    @cvalue("SCHED_PRIO_DEFAULT")
+    const SCHED_PRIO_DEFAULT: i32 = 32;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("ENODEV")
+    const ENODEV: i32 = 19;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+    @cvalue("ENOBUFS")
+    const ENOBUFS: i32 = 105;
+    @cvalue("EKEYREJECTED")
+    const EKEYREJECTED: i32 = 129;
+    @cvalue("ECONNABORTED")
+    const ECONNABORTED: i32 = 103;
+    @cvalue("ETIMEDOUT")
+    const ETIMEDOUT: i32 = 110;
+    @cvalue("ENETUNREACH")
+    const ENETUNREACH: i32 = 101;
+    @cvalue("EHOSTUNREACH")
+    const EHOSTUNREACH: i32 = 113;
+    @cvalue("ENOTCONN")
+    const ENOTCONN: i32 = 107;
+    @cvalue("ECONNREFUSED")
+    const ECONNREFUSED: i32 = 111;
+    @cvalue("ECONNRESET")
+    const ECONNRESET: i32 = 104;
+    @cvalue("EMSGSIZE")
+    const EMSGSIZE: i32 = 90;
+
+    @effects()
+    fn clock_now_ns() -> u64;
+    @effects()
+    fn random_get_bytes(buf: *mut void, len: usize);
+    @effects()
+    fn m_getcl() -> *mut mbuf;
+    @effects()
+    fn m_freem(m: *mut mbuf);
+    @effects()
+    fn m_append(m: *mut mbuf, src: *void, len: u32) -> i32;
+    @effects()
+    fn m_adj(m: *mut mbuf, n: i32);
+    @effects()
+    fn m_copydata(m: *mbuf, off: u32, len: u32, dst: *mut void) -> bool;
+    @effects()
+    fn netif_rx(nif: *mut netif, m: *mut mbuf);
+    @effects(sleep)
+    fn netif_set_carrier(nif: *mut netif, on: bool);
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
+    @effects()
+    fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
+    @effects(sleep)
+    fn wait_floor_until_killable_timeout(
+        wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void, ns: u64,
+    ) -> i32;
+
+    @effects()
+    fn aes128_set_key(k: *mut aes128_key, key: *u8);
+    @effects()
+    fn aes128_wipe(k: *mut aes128_key);
+    @effects()
+    fn wpa_ptk_derive(pmk: *u8, aa: *u8, spa: *u8, anonce: *u8, snonce: *u8, out: *mut wpa_ptk);
+    @effects()
+    fn wpa_key_parse(frame: *u8, len: u32, out: *mut wpa_key) -> bool;
+    @effects()
+    fn wpa_key_checked(kck: *u8, frame: *u8, total: u32) -> bool;
+    @effects()
+    fn wpa_key_build(kck: *u8, info: u16, replay: u64, nonce: *u8, data: *u8, dataLen: u32, out: *mut u8, max: u32) -> u32;
+    @effects()
+    fn wpa_key_unwrap(kek: *u8, wrapped: *u8, len: u32, out: *mut u8, max: u32) -> u32;
+    @effects()
+    fn wpa_kde_gtk(data: *u8, len: u32, out: *mut wpa_gtk) -> bool;
+    @effects()
+    fn wpa_kde_has_rsn(data: *u8, len: u32, rsn: *u8, rsnLen: u32) -> bool;
+    @effects()
+    fn wpa_ccmp_seal(key: *aes128_key, hdr: *u8, hlen: u32, pn: u64, id: u8, body: *mut u8, n: u32, ccmp: *mut u8, mic: *mut u8) -> bool;
+    @effects()
+    fn wpa_ccmp_pn(ccmp: *u8, pn: *mut u64, id: *mut u8) -> bool;
+    @effects()
+    fn wpa_ccmp_open(key: *aes128_key, hdr: *u8, hlen: u32, rest: *mut u8, n: u32) -> i32;
+    @effects()
+    fn wlan_parse_header(frame: *u8, len: u32, out: *mut wlan_header) -> bool;
+
+    // wlan.cee's, for this file.
+    @effects(sleep)
+    fn wlan_drv_join(index: u32, bssid: *u8, channel: u8, band: u8, interval: u16, capability: u16, nrates: u8, rates: *u8) -> i32;
+    @effects(sleep)
+    fn wlan_drv_assoc(index: u32, aid: u16) -> i32;
+    @effects(sleep)
+    fn wlan_drv_leave(index: u32);
+    @effects(sleep)
+    fn wlan_drv_send(index: u32, frame: *u8, len: u32) -> i32;
+    @effects()
+    fn wlan_drv_transmit(index: u32, frame: *u8, len: u32) -> i32;
+    @effects()
+    fn wlan_nif_get(index: u32) -> *mut netif;
+    @effects(sleep)
+    fn wlan_nif_put(nif: *mut netif);
+    @effects()
+    fn wlan_changed();
+}
+
+const DEVS: usize = 2;
+
+const S_IDLE: u8 = 0;
+const S_AUTH: u8 = 1;
+const S_ASSOC: u8 = 2;
+const S_KEYS: u8 = 3;
+const S_RUN: u8 = 4;
+
+const MS: u64 = 1000000;
+/// An authentication or association request is repeated after this long, TRIES times in all.
+const ASK_NS: u64 = 500 * MS;
+const TRIES: u8 = 3;
+/// The handshake has this long from the association.
+const KEYS_NS: u64 = 5000 * MS;
+/// Without a beacon for this long the access point is gone (a hundred of the usual interval).
+const BEACON_NS: u64 = 10000 * MS;
+/// A lost network is tried again after this long, and then as often.
+const RETRY_NS: u64 = 10000 * MS;
+/// With no network joined or wanted the worker has nothing that time brings: it sleeps until it is woken (a join,
+/// a frame), and this is only the longest it sleeps at a stretch.
+const IDLE_NS: u64 = 3600 * 1000 * MS;
+/// The first message again this often after the second was sent means the access point did not like the second:
+/// the passphrase is not the network's.
+const REPEATS: u8 = 3;
+
+const QUEUE: usize = 32;
+/// The longest frame taken: an Ethernet frame of 1500 bytes with every header and CCMP's sixteen bytes.
+const FRAME_MAX: usize = 1600;
+
+/// wlanparse.cee's.
+const WLAN_SEC_OPEN: u8 = 0;
+
+const SUB_ASSOC_REQ: u8 = 0x00;
+const SUB_ASSOC_RESP: u8 = 0x10;
+const SUB_REASSOC_RESP: u8 = 0x30;
+const SUB_BEACON: u8 = 0x80;
+const SUB_DISASSOC: u8 = 0xa0;
+const SUB_AUTH: u8 = 0xb0;
+const SUB_DEAUTH: u8 = 0xc0;
+
+const ETHERTYPE_EAPOL: u16 = 0x888e;
+/// "Leaving" (9.4.1.7, reason 3), which a station says when it goes.
+const REASON_LEAVING: u16 = 3;
+
+/// The RSN element this station asks to join with (9.4.2.24): CCMP for the group's frames and for its own, a
+/// passphrase, no capabilities. The handshake's second message repeats it byte for byte.
+const OUR_RSN: [u8; 22] = [
+    0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
+    0x00, 0x00,
+];
+/// The rates offered, 802.11b's and 802.11g's on the low band, 802.11a's on the high one (units of 500 kb/s).
+static RATES_LOW: [u8; 12] = [2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108];
+static RATES_HIGH: [u8; 8] = [12, 18, 24, 36, 48, 72, 96, 108];
+/// The header that says an Ethernet type follows (RFC 1042).
+const SNAP: [u8; 6] = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00];
+
+struct Sta {
+    state: u8;
+    wanted: bool;
+    open: bool;
+    error: i32;
+    mac: [u8; 6];
+    // The network, from the beacon that was chosen.
+    bssid: [u8; 6];
+    ssid_len: u8;
+    ssid: [u8; 32];
+    channel: u8;
+    band: u8;
+    capability: u16;
+    interval: u16;
+    nrates: u8;
+    rates: [u8; 16];
+    rsn_len: u8;
+    rsn: [u8; 66];
+    pmk: [u8; 32];
+    // Asking.
+    tries: u8;
+    deadline_ns: u64;
+    retry_ns: u64;
+    aid: u16;
+    beacon_ns: u64;
+    rssi: i32;
+    // The handshake.
+    haveAnonce: bool;
+    anonce: [u8; 32];
+    snonce: [u8; 32];
+    sentSecond: bool;
+    repeats: u8;
+    replayValid: bool;
+    replay: u64;
+    havePending: bool;
+    pendKck: [u8; 16];
+    pendKek: [u8; 16];
+    pendTk: [u8; 16];
+    // The keys in use.
+    haveKeys: bool;
+    kck: [u8; 16];
+    kek: [u8; 16];
+    tk: [u8; 16];
+    txPn: u64;
+    rxPn: [u64; 17]; // the last packet number taken, for each traffic class and for frames without one
+    gtkSet: [bool; 4];
+    gtk: [[u8; 16]; 4];
+    gtkPn: [u64; 4];
+    // Frames waiting for the worker, each with the try it was taken for (`attempt` then): a frame that waited
+    // while its network was left, or another joined, is not read as the new one's.
+    queue: [usize; 32];
+    tags: [u32; 32];
+    head: usize;
+    count: usize;
+    /// Counts the tries and their ends: what was begun under one number is not finished under another.
+    attempt: u32;
+    rx: u64;
+    tx: u64;
+    dropped: u64;
+}
+
+@constant
+fn noSta() -> Sta => Sta {
+    state: 0, wanted: false, open: true, error: 0, mac: [0; 6], bssid: [0; 6], ssid_len: 0, ssid: [0; 32], channel: 0,
+    band: 0, capability: 0, interval: 0, nrates: 0, rates: [0; 16], rsn_len: 0, rsn: [0; 66], pmk: [0; 32], tries: 0,
+    deadline_ns: 0, retry_ns: 0, aid: 0, beacon_ns: 0, rssi: 0, haveAnonce: false, anonce: [0; 32], snonce: [0; 32],
+    sentSecond: false, repeats: 0, replayValid: false, replay: 0, havePending: false, pendKck: [0; 16],
+    pendKek: [0; 16], pendTk: [0; 16], haveKeys: false, kck: [0; 16], kek: [0; 16], tk: [0; 16], txPn: 0,
+    rxPn: [0; 17], gtkSet: [false; 4], gtk: [[0; 16]; 4], gtkPn: [0; 4], queue: [0; 32], tags: [0; 32], head: 0, count: 0,
+    attempt: 0, rx: 0, tx: 0, dropped: 0,
+};
+
+struct Stas {
+    s: [Sta; 2];
+}
+
+@constant
+fn noStas() -> Stas => Stas { s: [noSta(), noSta()] };
+
+static STA: IrqSpinLock<Stas> = IrqSpinLock<Stas>.constant("wlansta\0".ptr as *CChar, noStas());
+/// One at a time: a command's join or leave, and the worker's turn at a frame or at the timers. Each is several
+/// steps with calls of the driver between them (which sleep), and one in the middle of another's would have the
+/// driver told of one network and the station's state say another. Taken before wlan.cee's CALLS, never under it:
+/// wlan_sta_gone, which is called under CALLS, does without it, and the worker looks again after each call of the
+/// driver whether the try it began is still the adapter's (`attempt`). Its value counts the turns.
+static TURN: Mutex<u64> = Mutex<u64>.constant("wlansta.turn\0".ptr as *CChar, 0);
+/// What the worker sleeps on, and whether there is something for it.
+static mut WORK: waitqueue = waitqueue {};
+static PENDING: AtomicBool = AtomicBool.constant(false);
+static STARTED: AtomicBool = AtomicBool.constant(false);
+
+/// Safety: WORK lives as long as the kernel and is set up by wlan_sta_init before anything waits on it or wakes it.
+unsafe fn workQueue() -> *mut waitqueue => borrow mut WORK as *mut waitqueue;
+
+/// Something for the worker.
+/// Safety: any context; before wlan_sta_init nothing is woken, and the first pass finds the flag.
+@effects()
+unsafe fn wake() {
+    PENDING.storeWith(true, StoreOrdering.Release);
+    if (STARTED.loadWith(LoadOrdering.Acquire)) {
+        waitqueue_wake_all(workQueue());
+    }
+}
+
+/// The keys and the handshake's state forgotten: on leaving, on losing the network, before a new try.
+fn forget(s: borrow mut Sta) {
+    s.haveAnonce = false;
+    s.anonce = [0; 32];
+    s.snonce = [0; 32];
+    s.sentSecond = false;
+    s.repeats = 0;
+    s.replayValid = false;
+    s.replay = 0;
+    s.havePending = false;
+    s.pendKck = [0; 16];
+    s.pendKek = [0; 16];
+    s.pendTk = [0; 16];
+    s.haveKeys = false;
+    s.kck = [0; 16];
+    s.kek = [0; 16];
+    s.tk = [0; 16];
+    s.txPn = 0;
+    s.rxPn = [0; 17];
+    s.gtkSet = [false; 4];
+    s.gtk = [[0; 16]; 4];
+    s.gtkPn = [0; 4];
+    s.aid = 0;
+}
+
+fn note(level: LogLevel, index: usize, what: StringView, value: i64) {
+    var buffer: [u8; 120] = [0; 120];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("wlan");
+    line.decimal(index as u64);
+    line.text(": ");
+    line.text(what);
+    if (value != 0) {
+        line.text(" (");
+        if (value < 0) {
+            line.text("-");
+            line.decimal(truncate<u64>(-value));
+        } else {
+            line.decimal(truncate<u64>(value));
+        }
+        line.text(")");
+    }
+    KernelLog.send(level, line);
+}
+
+// ---- Frames out ----
+
+/// A management frame's header into `f`'s first 24 bytes: to the access point, from this station.
+fn mgmtHeader(f: SliceMut<u8>, subtype: u8, bssid: borrow [u8; 6], mac: borrow [u8; 6]) {
+    f[0..24].fill(0);
+    f[0] = subtype;
+    f[4..10].copyFrom(bssid[..]);
+    f[10..16].copyFrom(mac[..]);
+    f[16..22].copyFrom(bssid[..]);
+}
+
+/// A rates element (`id` 1, or 50 for those beyond eight) of `rates` from `from` on, at most `most`, each marked
+/// as one every station must know when the access point marks it so. The bytes written.
+fn ratesElement(out: SliceMut<u8>, id: u8, rates: Slice<u8>, from: usize, most: usize, theirs: Slice<u8>) -> usize {
+    var n: usize = 0;
+    while (from + n < rates.length && n < most) {
+        var r = rates[from + n];
+        for (i in 0..theirs.length) {
+            if (theirs[i] == (r | 0x80)) {
+                r |= 0x80;
+            }
+        }
+        out[2 + n] = r;
+        n += 1;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    out[0] = id;
+    out[1] = truncate<u8>(n);
+    return 2 + n;
+}
+
+/// The authentication request (9.3.3.11): the open system's, first of two; a network's passphrase is proved later,
+/// in the handshake.
+/// Safety: thread context; not under STA or CALLS.
+unsafe fn sendAuth(index: usize) -> i32 {
+    var f = [0u8; 30];
+    {
+        var guard = STA.lock();
+        let s = borrow guard.data().s[index];
+        mgmtHeader(mut f[..], SUB_AUTH, borrow s.bssid, borrow s.mac);
+    }
+    f[24] = 0; // the open system
+    f[26] = 1; // the first frame of the exchange
+    return wlan_drv_send(truncate<u32>(index), (borrow f as *[u8; 30]) as *u8, 30);
+}
+
+/// The association request (9.3.3.5): what this station can do, the network's name, the rates, and for a network
+/// with a passphrase the RSN element.
+/// Safety: thread context; not under STA or CALLS.
+unsafe fn sendAssoc(index: usize) -> i32 {
+    var f = [0u8; 128];
+    var at: usize = 24;
+    {
+        var guard = STA.lock();
+        let s = borrow guard.data().s[index];
+        mgmtHeader(mut f[..], SUB_ASSOC_REQ, borrow s.bssid, borrow s.mac);
+        // An access point's station (ESS), short preambles, and of what the network announces the privacy and the
+        // short slot time.
+        let capability: u16 = 0x0001 | 0x0020 | (if (s.open) 0u16 else 0x0010u16) | (s.capability & 0x0400);
+        f[24] = truncate<u8>(capability);
+        f[25] = truncate<u8>(capability >> 8);
+        f[26] = 10; // it listens to every beacon; ten is what stations that never sleep say
+        f[27] = 0;
+        at = 28;
+        f[at] = 0;
+        f[at + 1] = s.ssid_len;
+        f[at + 2..at + 2 + s.ssid_len as usize].copyFrom(s.ssid[..s.ssid_len as usize]);
+        at += 2 + s.ssid_len as usize;
+        let ours = if (s.band == 0) RATES_LOW[..] else RATES_HIGH[..];
+        let theirs = s.rates[..s.nrates as usize];
+        at += ratesElement(mut f[at..], 1, ours, 0, 8, theirs);
+        at += ratesElement(mut f[at..], 50, ours, 8, 8, theirs);
+        if (!s.open) {
+            f[at..at + 22].copyFrom(OUR_RSN[..]);
+            at += 22;
+        }
+    }
+    return wlan_drv_send(truncate<u32>(index), (borrow f as *[u8; 128]) as *u8, truncate<u32>(at));
+}
+
+/// A deauthentication (9.3.3.12) with `reason`.
+/// Safety: thread context; not under STA or CALLS.
+unsafe fn sendDeauth(index: usize, reason: u16) {
+    var f = [0u8; 26];
+    {
+        var guard = STA.lock();
+        let s = borrow guard.data().s[index];
+        mgmtHeader(mut f[..], SUB_DEAUTH, borrow s.bssid, borrow s.mac);
+    }
+    f[24] = truncate<u8>(reason);
+    f[25] = truncate<u8>(reason >> 8);
+    let _ = wlan_drv_send(truncate<u32>(index), (borrow f as *[u8; 26]) as *u8, 26);
+}
+
+/// What a data frame to the access point needs of the state, taken under the lock.
+struct Out {
+    ok: bool;
+    protect: bool;
+    bssid: [u8; 6];
+    mac: [u8; 6];
+    tk: [u8; 16];
+    pn: u64;
+}
+
+/// The state for one data frame out, with its packet number taken when it will be encrypted. `eapol` is a frame of
+/// the handshake, which goes out as soon as the access point took the station; anything else when the network is
+/// joined.
+fn outState(index: usize, eapol: bool) -> Out {
+    var o = Out { ok: false, protect: false, bssid: [0; 6], mac: [0; 6], tk: [0; 16], pn: 0 };
+    var guard = STA.lock();
+    let s = borrow mut guard.data().s[index];
+    if (s.state == S_RUN || (eapol && s.state == S_KEYS)) {
+        o.ok = true;
+        o.bssid = s.bssid;
+        o.mac = s.mac;
+        if (s.haveKeys) {
+            o.protect = true;
+            o.tk = s.tk;
+            s.txPn += 1;
+            o.pn = s.txPn;
+        }
+    }
+    return o;
+}
+
+/// A data frame built in `f`: the header to the access point for `dst`, CCMP's eight bytes when it is encrypted, the
+/// header that names `ethertype`, and room for `n` bytes of payload, which the caller has put or puts at the
+/// returned offset before sealing. The offset of the payload.
+fn dataHeader(f: SliceMut<u8>, o: borrow Out, dst: borrow [u8; 6], ethertype: u16) -> usize {
+    f[0..24].fill(0);
+    f[0] = 0x08;
+    f[1] = 0x01 | (if (o.protect) 0x40u8 else 0u8); // to the access point
+    f[4..10].copyFrom(o.bssid[..]);
+    f[10..16].copyFrom(o.mac[..]);
+    f[16..22].copyFrom(dst[..]);
+    let at: usize = if (o.protect) 32 else 24;
+    f[at..at + 6].copyFrom(SNAP[..]);
+    f[at + 6] = truncate<u8>(ethertype >> 8);
+    f[at + 7] = truncate<u8>(ethertype);
+    return at + 8;
+}
+
+/// Encrypts the frame in `f` whose header dataHeader wrote and whose payload ends at `end`: the body is sealed in
+/// place and its check appended. The frame's length.
+/// Safety: `f` has eight bytes of room after `end`.
+unsafe fn sealFrame(f: SliceMut<u8>, o: borrow Out, end: usize) -> usize {
+    if (!o.protect) {
+        return end;
+    }
+    var key: aes128_key;
+    let k = borrow mut key as *mut aes128_key;
+    aes128_set_key(k, (borrow o.tk as *[u8; 16]) as *u8);
+    let base = f.ptr as usize;
+    let _ = wpa_ccmp_seal(
+        k as *aes128_key, f.ptr as *u8, 24, o.pn, 0, (base + 32) as *mut u8, truncate<u32>(end - 32),
+        (base + 24) as *mut u8, (base + end) as *mut u8,
+    );
+    aes128_wipe(k);
+    return end + 8;
+}
+
+/// A frame of the handshake to the access point: as data, encrypted once there are keys.
+/// Safety: thread context; not under STA or CALLS. `eapol` is at most 160 bytes.
+unsafe fn sendEapol(index: usize, eapol: Slice<u8>) {
+    var f = [0u8; 224];
+    let o = outState(index, true);
+    if (!o.ok || eapol.length > 160) {
+        return;
+    }
+    let at = dataHeader(mut f[..], borrow o, borrow o.bssid, ETHERTYPE_EAPOL);
+    f[at..at + eapol.length].copyFrom(eapol);
+    let n = sealFrame(mut f[..], borrow o, at + eapol.length);
+    let _ = wlan_drv_send(truncate<u32>(index), (borrow f as *[u8; 224]) as *u8, truncate<u32>(n));
+}
+
+// ---- Joining and leaving ----
+
+/// The link is up or down for the stack.
+/// Safety: thread context: netif_set_carrier sleeps.
+unsafe fn carrier(index: usize, on: bool) {
+    let nif = wlan_nif_get(truncate<u32>(index));
+    if (nif != (0 as *mut netif)) {
+        netif_set_carrier(nif, on);
+        wlan_nif_put(nif);
+    }
+}
+
+/// Begins a try: the driver tunes to the network, and the first request goes out.
+/// Safety: thread context; not under STA or CALLS.
+unsafe fn begin(index: usize) -> i32 {
+    var bssid: [u8; 6] = [0; 6];
+    var rates: [u8; 16] = [0; 16];
+    var channel: u8 = 0;
+    var band: u8 = 0;
+    var interval: u16 = 0;
+    var capability: u16 = 0;
+    var nrates: u8 = 0;
+    {
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index];
+        forget(mut s);
+        s.attempt = s.attempt.wrappingAdd(1);
+        s.state = S_AUTH;
+        s.tries = 1;
+        let now = clock_now_ns();
+        s.deadline_ns = now + ASK_NS;
+        s.beacon_ns = now;
+        bssid = s.bssid;
+        channel = s.channel;
+        band = s.band;
+        interval = s.interval;
+        capability = s.capability;
+        nrates = s.nrates;
+        rates = s.rates;
+    }
+    var rc = wlan_drv_join(
+        truncate<u32>(index), (borrow bssid as *[u8; 6]) as *u8, channel, band, interval, capability, nrates,
+        (borrow rates as *[u8; 16]) as *u8,
+    );
+    if (rc == 0) {
+        rc = sendAuth(index);
+    }
+    if (rc != 0) {
+        {
+            var guard = STA.lock();
+            let s = borrow mut guard.data().s[index];
+            s.state = S_IDLE;
+            s.error = rc;
+            s.attempt = s.attempt.wrappingAdd(1);
+        }
+        // wlan.h: `leave` is called after a `join` that failed, too, and after one that went well when the first
+        // request could not be sent: the driver does not stay on a network the station is not joining.
+        wlan_drv_leave(truncate<u32>(index));
+    }
+    return rc;
+}
+
+/// A try or the joined network is over, with `error`: the access point is told when it had taken the station, the
+/// driver lets go, the link goes down, the keys are forgotten. The network stays wanted, and is tried again in a
+/// while, unless `forGood`.
+/// Safety: thread context; not under STA or CALLS.
+unsafe fn end(index: usize, error: i32, forGood: bool, tell: bool) {
+    var was: u8 = S_IDLE;
+    {
+        var guard = STA.lock();
+        let s = borrow guard.data().s[index];
+        was = s.state;
+    }
+    if (was == S_IDLE) {
+        if (forGood) {
+            var guard = STA.lock();
+            guard.data().s[index].wanted = false;
+        }
+        return;
+    }
+    if (tell && was >= S_ASSOC) {
+        sendDeauth(index, REASON_LEAVING);
+    }
+    {
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index];
+        s.state = S_IDLE;
+        s.error = error;
+        s.attempt = s.attempt.wrappingAdd(1);
+        s.retry_ns = clock_now_ns() + RETRY_NS;
+        if (forGood) {
+            s.wanted = false;
+        }
+        forget(mut s);
+    }
+    wlan_drv_leave(truncate<u32>(index));
+    if (was == S_RUN) {
+        carrier(index, false);
+    }
+    wlan_changed();
+}
+
+/// wlansta.h's wlan_sta_join: adapter `index`, whose address is `mac`, joins the network `bss` announced; `pmk` is
+/// the network's 32-byte key (the passphrase and the name through PBKDF2), or null for an open network. What was
+/// joined before is left. 0 when the first request is out, which says nothing of the answer (wlan_sta_link does);
+/// -EINVAL for a network this version cannot join; the driver's errno.
+/// Safety: `bss` and `mac` are readable, `pmk` 32 bytes or null. Thread context; not under CALLS.
+@export("wlan_sta_join")
+unsafe fn join(index: u32, bss: *wlan_bss, mac: *u8, pmk: *u8) -> i32 {
+    if (index as usize >= DEVS) {
+        return -ENODEV;
+    }
+    let b = Ptr.toBorrow(bss);
+    let open = b.security == WLAN_SEC_OPEN;
+    if ((b.flags & 1) == 0 || (!open && pmk == (0 as *u8)) || b.ssid_len > 32 || b.nrates > 16) {
+        return -EINVAL;
+    }
+    var turn = TURN.lock();
+    let turns = turn.data();
+    *turns = (*turns).wrappingAdd(1);
+    end(index as usize, 0, true, true);
+    {
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index as usize];
+        s.wanted = true;
+        s.open = open;
+        s.error = 0;
+        s.mac = *Ptr.toBorrow(mac as *[u8; 6]);
+        s.bssid = b.bssid;
+        s.ssid_len = b.ssid_len;
+        s.ssid = b.ssid;
+        s.channel = b.channel;
+        s.band = b.band;
+        s.capability = b.capability;
+        s.interval = b.interval;
+        s.nrates = b.nrates;
+        s.rates = b.rates;
+        s.rsn_len = b.rsn_len;
+        s.rsn = b.rsn;
+        s.rssi = b.rssi;
+        s.pmk = if (open) [0; 32] else *Ptr.toBorrow(pmk as *[u8; 32]);
+        s.rx = 0;
+        s.tx = 0;
+        s.dropped = 0;
+    }
+    let rc = begin(index as usize);
+    if (rc != 0) {
+        var guard = STA.lock();
+        guard.data().s[index as usize].wanted = false;
+    }
+    wake();
+    return rc;
+}
+
+/// wlansta.h's wlan_sta_leave: the adapter leaves its network and wants none.
+/// Safety: thread context; not under CALLS.
+@export("wlan_sta_leave")
+unsafe fn leave(index: u32) {
+    if ((index as usize) < DEVS) {
+        var turn = TURN.lock();
+        let turns = turn.data();
+        *turns = (*turns).wrappingAdd(1);
+        end(index as usize, 0, true, true);
+        var guard = STA.lock();
+        guard.data().s[index as usize].pmk = [0; 32];
+    }
+}
+
+/// wlansta.h's wlan_sta_gone: the adapter is being unregistered. Its state and the frames that waited are dropped;
+/// its driver is not called (wlan.cee holds CALLS, and the driver is on its way out).
+/// Safety: thread context, under CALLS.
+@export("wlan_sta_gone")
+unsafe fn gone(index: u32) {
+    if (index as usize >= DEVS) {
+        return;
+    }
+    while (true) {
+        var tag: u32 = 0;
+        let m = pop(index as usize, mut tag);
+        if (m == 0) {
+            break;
+        }
+        m_freem(m as *mut mbuf);
+    }
+    var guard = STA.lock();
+    let s = borrow mut guard.data().s[index as usize];
+    forget(mut s);
+    s.attempt = s.attempt.wrappingAdd(1);
+    s.state = S_IDLE;
+    s.wanted = false;
+    s.pmk = [0; 32];
+    s.error = 0;
+}
+
+/// wlansta.h's wlan_sta_settled: where adapter `index`'s joining stands: 1 joined, 0 still asking, or the errno the
+/// last try ended with (-ENOTCONN when nothing was asked for).
+/// Safety: any context.
+@export("wlan_sta_settled")
+@effects()
+unsafe fn settled(index: u32) -> i32 {
+    if (index as usize >= DEVS) {
+        return -ENODEV;
+    }
+    var guard = STA.lock();
+    let s = borrow guard.data().s[index as usize];
+    if (s.state == S_RUN) {
+        return 1;
+    }
+    if (s.state != S_IDLE) {
+        return 0;
+    }
+    return if (s.error != 0) s.error else -ENOTCONN;
+}
+
+/// wlansta.h's wlan_sta_report: adapter `index`'s link as a line of /dev/net/wlan's state, into `buf`; its length,
+/// 0 when the adapter has no network and wants none, or when the line does not fit.
+///
+///     link wlan0 joined 00:1d:7e:aa:bb:cc 36 -48 error=0 rx=120 tx=98 dropped=0 436f736d6f
+///
+/// `joined`, or `joining` while it asks and agrees keys, or `down` for a network that is wanted and not there, with
+/// the errno of the last try; the access point, the channel, the strength of its last beacon, the data frames
+/// taken from it and sent to it and those of its that were not taken, and the network's name in hexadecimal.
+/// Safety: `buf` has `max` writable bytes. Any context.
+@export("wlan_sta_report")
+@effects()
+unsafe fn report(index: u32, buf: *mut u8, max: usize) -> usize {
+    if (index as usize >= DEVS || max == 0) {
+        return 0;
+    }
+    var out = TextWriter.create(SliceMut.fromRaw(buf, max));
+    var guard = STA.lock();
+    let s = borrow guard.data().s[index as usize];
+    if (s.state == S_IDLE && !s.wanted && s.error == 0) {
+        return 0;
+    }
+    out.text("link wlan");
+    out.decimal(index as u64);
+    out.text(if (s.state == S_RUN) " joined " else if (s.state != S_IDLE) " joining " else " down ");
+    for (i in 0..6usize) {
+        if (i != 0) {
+            out.text(":");
+        }
+        out.hex(s.bssid[i] as u64, 2);
+    }
+    out.text(" ");
+    out.decimal(s.channel as u64);
+    out.text(" ");
+    out.signed(s.rssi as i64);
+    out.text(" error=");
+    out.signed(s.error as i64);
+    out.text(" rx=");
+    out.decimal(s.rx);
+    out.text(" tx=");
+    out.decimal(s.tx);
+    out.text(" dropped=");
+    out.decimal(s.dropped);
+    out.text(" ");
+    if (s.ssid_len == 0) {
+        out.text("-");
+    }
+    for (n in 0..s.ssid_len as usize) {
+        out.hex(s.ssid[n] as u64, 2);
+    }
+    out.text("\n");
+    return if (out.truncated()) 0 else out.length();
+}
+
+// ---- Frames in ----
+
+/// wlansta.h's wlan_sta_input: a frame adapter `index` received. A beacon of the joined network says that it is
+/// still there; its answers, its farewells and its data go to the worker; everything else is nothing to a station.
+/// Safety: `frame` points to `len` readable bytes. Any context.
+@export("wlan_sta_input")
+@effects()
+unsafe fn input(index: u32, frame: *u8, len: u32, rssi: i32) {
+    if (index as usize >= DEVS || (len as usize) < 24 || (len as usize) > FRAME_MAX) {
+        return;
+    }
+    let f = Slice.fromRaw(frame, len as usize);
+    let kind = f[0] & 0x0c;
+    var attempt: u32 = 0;
+    {
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index as usize];
+        if (s.state == S_IDLE) {
+            return;
+        }
+        attempt = s.attempt;
+        if (kind == 0x00) {
+            // Management: from the access point, about its own network.
+            if (f[10..16] != s.bssid[..] || f[16..22] != s.bssid[..]) {
+                return;
+            }
+            let subtype = f[0] & 0xf0;
+            if (subtype == SUB_BEACON) {
+                s.beacon_ns = clock_now_ns();
+                s.rssi = rssi;
+                return;
+            }
+            let forUs = f[4..10] == s.mac[..];
+            let farewell = subtype == SUB_DEAUTH || subtype == SUB_DISASSOC;
+            let answer = subtype == SUB_AUTH || subtype == SUB_ASSOC_RESP || subtype == SUB_REASSOC_RESP;
+            if (!(forUs && (farewell || answer)) && !(farewell && (f[4] & 1) != 0)) {
+                return;
+            }
+        } else if (kind == 0x08) {
+            // Data: from the access point (9.3.2.1: from the DS, the second address is the network's), to this
+            // station or to a group.
+            if ((f[1] & 0x03) != 0x02 || f[10..16] != s.bssid[..] || (f[4..10] != s.mac[..] && (f[4] & 1) == 0)) {
+                return;
+            }
+        } else {
+            return;
+        }
+        if (s.count == QUEUE) {
+            s.dropped += 1;
+            return;
+        }
+    }
+    let m = m_getcl();
+    if (m == (0 as *mut mbuf)) {
+        return;
+    }
+    if (m_append(m, frame as *void, len) != 0) {
+        m_freem(m);
+        return;
+    }
+    {
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index as usize];
+        // (The try the frame was looked at for may be over since the lock was let go for the copy.)
+        if (s.state == S_IDLE || s.attempt != attempt || s.count == QUEUE) {
+            m_freem(m);
+            return;
+        }
+        s.queue[(s.head + s.count) % QUEUE] = m as usize;
+        s.tags[(s.head + s.count) % QUEUE] = attempt;
+        s.count += 1;
+    }
+    wake();
+}
+
+/// The next frame that waits for adapter `index`, or 0, and in `tag` the try it was taken for.
+fn pop(index: usize, tag: borrow mut u32) -> usize {
+    var guard = STA.lock();
+    let s = borrow mut guard.data().s[index];
+    if (s.count == 0) {
+        return 0;
+    }
+    let m = s.queue[s.head];
+    *tag = s.tags[s.head];
+    s.head = (s.head + 1) % QUEUE;
+    s.count -= 1;
+    return m;
+}
+
+fn le16(b: Slice<u8>, at: usize) -> u16 => (b[at] as u16) | ((b[at + 1] as u16) << 8);
+
+/// An answer or a farewell of the access point's: `body` is what follows the header.
+/// Safety: thread context, in the worker's turn; not under STA or CALLS.
+unsafe fn management(index: usize, subtype: u8, body: Slice<u8>, tag: u32) {
+    var state: u8 = S_IDLE;
+    var open = true;
+    {
+        var guard = STA.lock();
+        let s = borrow guard.data().s[index];
+        if (s.attempt != tag) {
+            return;
+        }
+        state = s.state;
+        open = s.open;
+    }
+    if (subtype == SUB_DEAUTH || subtype == SUB_DISASSOC) {
+        // The access point sends the station away. During the handshake that is how most say that the second
+        // message's check failed, which is a wrong passphrase.
+        let reason = if (body.length >= 2) le16(body, 0) else 0;
+        var sentSecond = false;
+        {
+            var guard = STA.lock();
+            sentSecond = guard.data().s[index].sentSecond;
+        }
+        if (state == S_KEYS && sentSecond) {
+            note(LogLevel.Warn, index, "the access point ended the handshake: the passphrase is probably not this network's; its reason", reason as i64);
+            end(index, -EKEYREJECTED, true, false);
+        } else {
+            note(LogLevel.Warn, index, "the access point sent the station away; its reason", reason as i64);
+            end(index, -ECONNRESET, false, false);
+        }
+        return;
+    }
+    if (subtype == SUB_AUTH && state == S_AUTH) {
+        if (body.length < 6 || le16(body, 0) != 0 || le16(body, 2) != 2) {
+            return; // not the open system's second frame
+        }
+        let status = le16(body, 4);
+        if (status != 0) {
+            note(LogLevel.Warn, index, "the access point refused the station; its status", status as i64);
+            end(index, -ECONNREFUSED, false, false);
+            return;
+        }
+        {
+            var guard = STA.lock();
+            let s = borrow mut guard.data().s[index];
+            if (s.attempt != tag || s.state != S_AUTH) {
+                return; // the adapter went meanwhile
+            }
+            s.state = S_ASSOC;
+            s.tries = 1;
+            s.deadline_ns = clock_now_ns() + ASK_NS;
+        }
+        let _ = sendAssoc(index);
+        return;
+    }
+    if ((subtype == SUB_ASSOC_RESP || subtype == SUB_REASSOC_RESP) && state == S_ASSOC) {
+        if (body.length < 6) {
+            return;
+        }
+        let status = le16(body, 2);
+        if (status != 0) {
+            note(LogLevel.Warn, index, "the access point refused the association; its status", status as i64);
+            end(index, -ECONNREFUSED, false, false);
+            return;
+        }
+        let aid = le16(body, 4) & 0x3fff;
+        let rc = wlan_drv_assoc(truncate<u32>(index), aid);
+        if (rc != 0) {
+            note(LogLevel.Warn, index, "the adapter's driver could not finish the association", rc as i64);
+            end(index, rc, false, true);
+            return;
+        }
+        {
+            var guard = STA.lock();
+            let s = borrow mut guard.data().s[index];
+            // The driver's call slept. No command had its turn meanwhile, but the adapter may have gone
+            // (wlan_sta_gone): what was begun as one try is finished as that try or not at all.
+            if (s.attempt != tag || s.state != S_ASSOC) {
+                return;
+            }
+            s.aid = aid;
+            let now = clock_now_ns();
+            s.beacon_ns = now;
+            if (open) {
+                s.state = S_RUN;
+                s.error = 0;
+            } else {
+                s.state = S_KEYS;
+                s.deadline_ns = now + KEYS_NS;
+            }
+        }
+        if (open) {
+            note(LogLevel.Info, index, "joined an open network", 0);
+            carrier(index, true);
+            wlan_changed();
+        }
+    }
+}
+
+/// The handshake's frames (12.7.6 and 12.7.7): `f` is the EAPOL frame, `secured` that it came encrypted.
+/// Safety: thread context; not under STA or CALLS.
+unsafe fn eapol(index: usize, f: Slice<u8>, secured: bool) {
+    var parsed: wpa_key;
+    let kp = borrow mut parsed as *mut wpa_key;
+    if (!wpa_key_parse(f.ptr, truncate<u32>(f.length), kp)) {
+        return;
+    }
+    let k = Ptr.toBorrow(kp as *wpa_key);
+    if (k.error || k.request || !k.ack) {
+        return;
+    }
+    var reply = [0u8; 128];
+    var replyLen: u32 = 0;
+    var joined = false;
+    var refused: i32 = 0;
+
+    if (k.pairwise && !k.mic) {
+        // The first message: the access point's number. Nothing proves who sent it, so it changes no key in use:
+        // it makes keys that wait for the third message's proof.
+        var derived: wpa_ptk;
+        let dp = borrow mut derived as *mut wpa_ptk;
+        var snonce = [0u8; 32];
+        random_get_bytes((borrow mut snonce as *mut [u8; 32]) as *mut void, 32);
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index];
+        if (s.open || (s.state != S_KEYS && s.state != S_RUN)) {
+            return;
+        }
+        if (s.state == S_RUN && s.replayValid && k.replay <= s.replay) {
+            return;
+        }
+        if (s.haveAnonce && s.anonce == k.nonce) {
+            // The same message again: the same answer. Counted, since an access point that repeats itself after
+            // the answer did not like the answer.
+            if (s.sentSecond && s.repeats < 255) {
+                s.repeats += 1;
+            }
+        } else {
+            s.anonce = k.nonce;
+            s.haveAnonce = true;
+            s.snonce = snonce;
+            s.repeats = 0;
+        }
+        wpa_ptk_derive(
+            (borrow s.pmk as *[u8; 32]) as *u8, (borrow s.bssid as *[u8; 6]) as *u8, (borrow s.mac as *[u8; 6]) as *u8,
+            (borrow s.anonce as *[u8; 32]) as *u8, (borrow s.snonce as *[u8; 32]) as *u8, dp,
+        );
+        let d = Ptr.toBorrow(dp as *wpa_ptk);
+        s.pendKck = d.kck;
+        s.pendKek = d.kek;
+        s.pendTk = d.tk;
+        s.havePending = true;
+        s.sentSecond = true;
+        // The second: this station's number and the RSN element it asked with, checked under the new key.
+        replyLen = wpa_key_build(
+            (borrow s.pendKck as *[u8; 16]) as *u8, 0x0108, k.replay, (borrow s.snonce as *[u8; 32]) as *u8,
+            (borrow OUR_RSN as *[u8; 22]) as *u8, 22, (borrow mut reply as *mut [u8; 128]) as *mut u8, 128,
+        );
+    } else if (k.pairwise && k.mic && k.install) {
+        // The third: the access point proves that it has the key, and hands over the group's.
+        var kde = [0u8; 160];
+        var gtk: wpa_gtk;
+        let gp = borrow mut gtk as *mut wpa_gtk;
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index];
+        if (!s.havePending || (s.state != S_KEYS && s.state != S_RUN)) {
+            return;
+        }
+        if (!wpa_key_checked((borrow s.pendKck as *[u8; 16]) as *u8, f.ptr, k.total) || k.nonce != s.anonce) {
+            s.dropped += 1;
+            return;
+        }
+        if (s.replayValid && k.replay <= s.replay) {
+            return;
+        }
+        if (!k.encrypted || k.data_len as usize > 168) {
+            return;
+        }
+        let n = wpa_key_unwrap(
+            (borrow s.pendKek as *[u8; 16]) as *u8, (f.ptr as usize + k.data_at as usize) as *u8, k.data_len,
+            (borrow mut kde as *mut [u8; 160]) as *mut u8, 160,
+        );
+        let data = (borrow kde as *[u8; 160]) as *u8;
+        if (n == 0 || !wpa_kde_gtk(data, n, gp)) {
+            s.dropped += 1;
+            return;
+        }
+        if (s.rsn_len == 0 || !wpa_kde_has_rsn(data, n, (borrow s.rsn as *[u8; 66]) as *u8, s.rsn_len as u32)) {
+            // What the beacon offered is not what the access point confirms under the key: somebody changed one
+            // of the two (12.7.6.4). No keys from this handshake.
+            refused = -ECONNABORTED;
+        } else {
+            s.replay = k.replay;
+            s.replayValid = true;
+            // The fourth, before the keys change: it is sent as the third came.
+            replyLen = wpa_key_build(
+                (borrow s.pendKck as *[u8; 16]) as *u8, 0x0308, k.replay, 0 as *u8, 0 as *u8, 0,
+                (borrow mut reply as *mut [u8; 128]) as *mut u8, 128,
+            );
+            let g = Ptr.toBorrow(gp as *wpa_gtk);
+            joined = true;
+            // (The keys are put in use after the answer is out, below.)
+            s.kck = s.pendKck;
+            s.kek = s.pendKek;
+            let id = (g.id & 3) as usize;
+            if (!s.gtkSet[id] || s.gtk[id] != g.key) {
+                s.gtk[id] = g.key;
+                s.gtkSet[id] = true;
+                var pn: u64 = 0;
+                for (i in 0..6usize) {
+                    pn |= (k.rsc[i] as u64) << (8 * truncate<u32>(i));
+                }
+                s.gtkPn[id] = pn;
+            }
+        }
+    } else if (!k.pairwise && k.mic && secured) {
+        // Later: the group's key changes. Checked under the keys in use, and newer than anything seen.
+        var kde = [0u8; 160];
+        var gtk: wpa_gtk;
+        let gp = borrow mut gtk as *mut wpa_gtk;
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index];
+        if (s.state != S_RUN || !s.haveKeys || !k.encrypted || k.data_len as usize > 168) {
+            return;
+        }
+        if (!wpa_key_checked((borrow s.kck as *[u8; 16]) as *u8, f.ptr, k.total) || k.replay <= s.replay) {
+            s.dropped += 1;
+            return;
+        }
+        let n = wpa_key_unwrap(
+            (borrow s.kek as *[u8; 16]) as *u8, (f.ptr as usize + k.data_at as usize) as *u8, k.data_len,
+            (borrow mut kde as *mut [u8; 160]) as *mut u8, 160,
+        );
+        if (n == 0 || !wpa_kde_gtk((borrow kde as *[u8; 160]) as *u8, n, gp)) {
+            s.dropped += 1;
+            return;
+        }
+        s.replay = k.replay;
+        let g = Ptr.toBorrow(gp as *wpa_gtk);
+        let id = (g.id & 3) as usize;
+        if (!s.gtkSet[id] || s.gtk[id] != g.key) {
+            s.gtk[id] = g.key;
+            s.gtkSet[id] = true;
+            var pn: u64 = 0;
+            for (i in 0..6usize) {
+                pn |= (k.rsc[i] as u64) << (8 * truncate<u32>(i));
+            }
+            s.gtkPn[id] = pn;
+        }
+        replyLen = wpa_key_build(
+            (borrow s.kck as *[u8; 16]) as *u8, 0x0300, k.replay, 0 as *u8, 0 as *u8, 0,
+            (borrow mut reply as *mut [u8; 128]) as *mut u8, 128,
+        );
+    } else {
+        return;
+    }
+
+    if (refused != 0) {
+        note(LogLevel.Error, index, "the access point's handshake does not confirm what its beacon offered; not joining", 0);
+        end(index, refused, true, true);
+        return;
+    }
+    if (replyLen != 0) {
+        sendEapol(index, reply[..replyLen as usize]);
+    }
+    if (joined) {
+        // The pairwise key goes into use now, after the fourth message went out under what was in use before. A
+        // key that is in use already (the third message came again) is left as it is, with its packet numbers.
+        var first = false;
+        {
+            var guard = STA.lock();
+            let s = borrow mut guard.data().s[index];
+            if (s.state != S_KEYS && s.state != S_RUN) {
+                return; // the adapter went while the fourth message was sent
+            }
+            if (!s.haveKeys || s.tk != s.pendTk) {
+                s.tk = s.pendTk;
+                s.txPn = 0;
+                s.rxPn = [0; 17];
+                s.haveKeys = true;
+            }
+            if (s.state == S_KEYS) {
+                s.state = S_RUN;
+                s.error = 0;
+                s.beacon_ns = clock_now_ns();
+                first = true;
+            }
+        }
+        if (first) {
+            note(LogLevel.Info, index, "joined a network, keys agreed", 0);
+            carrier(index, true);
+            wlan_changed();
+        }
+    }
+}
+
+/// A data frame from the access point, in `m`: decrypted, checked against replay, and given to the stack as an
+/// Ethernet frame, or to the handshake. Takes `m`.
+/// Safety: thread context; not under STA or CALLS. `m` is one buffer of the whole frame (wlan_sta_input made it).
+unsafe fn dataIn(index: usize, m: *mut mbuf, h: borrow wlan_header) {
+    let mb = Ptr.toBorrow(m as *mbuf);
+    let f = SliceMut.fromRaw(mb.data, mb.len as usize);
+    let hlen = h.hlen as usize;
+    // Only frames that carry something, whole: not the empty ones that say "I am awake", no fragments, no
+    // aggregates (bit 7 of QoS control), none of which this station asked for.
+    if ((h.subtype & 0x7) != 0 || h.fragment != 0 || h.more_fragments || f.length < hlen + 8 ||
+        (h.qos && (f[hlen - 2] & 0x80) != 0)) {
+        m_freem(m);
+        return;
+    }
+    let group = (h.addr1[0] & 1) != 0;
+    var open = true;
+    var haveKeys = false;
+    var mac: [u8; 6] = [0; 6];
+    var key: [u8; 16] = [0; 16];
+    var keyOk = false;
+    var pn: u64 = 0;
+    var id: u8 = 0;
+    if (h.protected) {
+        if (f.length < hlen + 16 || !wpa_ccmp_pn((f.ptr as usize + hlen) as *u8, borrow mut pn as *mut u64, borrow mut id as *mut u8)) {
+            m_freem(m);
+            return;
+        }
+    }
+    {
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index];
+        if (s.state < S_KEYS) {
+            m_freem(m);
+            return;
+        }
+        open = s.open;
+        haveKeys = s.haveKeys;
+        mac = s.mac;
+        if (h.protected) {
+            if (group) {
+                if (s.gtkSet[(id & 3) as usize]) {
+                    key = s.gtk[(id & 3) as usize];
+                    keyOk = true;
+                }
+            } else if (id == 0 && s.haveKeys) {
+                key = s.tk;
+                keyOk = true;
+            }
+            if (!keyOk) {
+                s.dropped += 1;
+            }
+        }
+    }
+    var at = hlen;
+    var end = f.length;
+    if (h.protected) {
+        if (!keyOk) {
+            m_freem(m);
+            return;
+        }
+        var expanded: aes128_key;
+        let k = borrow mut expanded as *mut aes128_key;
+        aes128_set_key(k, (borrow key as *[u8; 16]) as *u8);
+        let n = wpa_ccmp_open(
+            k as *aes128_key, f.ptr as *u8, truncate<u32>(hlen), (f.ptr as usize + hlen) as *mut u8,
+            truncate<u32>(f.length - hlen),
+        );
+        aes128_wipe(k);
+        // The check passed: now, and only now, its packet number counts. One that is not above the last taken is
+        // a frame sent again by someone who recorded it.
+        var fresh = false;
+        {
+            var guard = STA.lock();
+            let s = borrow mut guard.data().s[index];
+            if (n >= 0) {
+                if (group) {
+                    if (pn > s.gtkPn[(id & 3) as usize]) {
+                        s.gtkPn[(id & 3) as usize] = pn;
+                        fresh = true;
+                    }
+                } else {
+                    let class: usize = if (h.qos) (h.tid & 0x0f) as usize else 16;
+                    if (pn > s.rxPn[class] && s.haveKeys && s.tk == key) {
+                        s.rxPn[class] = pn;
+                        fresh = true;
+                    }
+                }
+            }
+            if (!fresh) {
+                s.dropped += 1;
+            }
+        }
+        if (!fresh) {
+            m_freem(m);
+            return;
+        }
+        at = hlen + 8;
+        end = at + truncate<usize>(n);
+    }
+    if (end < at + 8 || f[at..at + 6] != SNAP[..]) {
+        m_freem(m);
+        return;
+    }
+    let ethertype = ((f[at + 6] as u16) << 8) | (f[at + 7] as u16);
+    if (ethertype == ETHERTYPE_EAPOL) {
+        // The handshake's first messages come before there is a key; once there is one, only under it.
+        if (!open && (h.protected || !haveKeys) && !group) {
+            eapol(index, f[at + 8..end], h.protected);
+        }
+        m_freem(m);
+        return;
+    }
+    // Anything else needs the network joined, and on a network with keys, encryption; and a group's frame that
+    // this station sent itself, which the access point repeats to everybody, is not news.
+    var running = false;
+    {
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index];
+        running = s.state == S_RUN && (open || h.protected) && h.addr3 != mac;
+        if (running) {
+            s.rx += 1;
+        } else {
+            s.dropped += 1;
+        }
+    }
+    if (!running) {
+        m_freem(m);
+        return;
+    }
+    // In place: the Ethernet header goes into the fourteen bytes before the payload.
+    let front = at + 8 - 14;
+    f[front..front + 6].copyFrom(h.addr1[..]);
+    f[front + 6..front + 12].copyFrom(h.addr3[..]);
+    f[front + 12] = truncate<u8>(ethertype >> 8);
+    f[front + 13] = truncate<u8>(ethertype);
+    if (end < f.length) {
+        m_adj(m, -truncate<i32>(f.length - end));
+    }
+    m_adj(m, truncate<i32>(front));
+    let nif = wlan_nif_get(truncate<u32>(index));
+    if (nif == (0 as *mut netif)) {
+        m_freem(m);
+        return;
+    }
+    netif_rx(nif, m);
+    wlan_nif_put(nif);
+}
+
+/// One frame that waited: read, and sent where it belongs, when the try it was taken for (`tag`) is still the
+/// adapter's. Takes `m`.
+/// Safety: thread context, in the worker's turn; not under STA or CALLS.
+unsafe fn handle(index: usize, m: *mut mbuf, tag: u32) {
+    var stale = false;
+    {
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index];
+        if (s.attempt != tag) {
+            // It waited while its network was left or another joined: it says nothing about this one.
+            s.dropped += 1;
+            stale = true;
+        }
+    }
+    if (stale) {
+        m_freem(m);
+        return;
+    }
+    let mb = Ptr.toBorrow(m as *mbuf);
+    var header: wlan_header;
+    let hp = borrow mut header as *mut wlan_header;
+    if (mb.len != mb.pkt.len || !wlan_parse_header(mb.data as *u8, mb.len, hp)) {
+        m_freem(m);
+        return;
+    }
+    let h = Ptr.toBorrow(hp as *wlan_header);
+    if (h.kind == 0) {
+        let f = Slice.fromRaw(mb.data as *u8, mb.len as usize);
+        management(index, h.subtype << 4, f[h.hlen as usize..], tag);
+        m_freem(m);
+    } else if (h.kind == 2) {
+        dataIn(index, m, h);
+    } else {
+        m_freem(m);
+    }
+}
+
+/// What time does to adapter `index`: a request that got no answer is sent again or given up, a handshake that
+/// does not end is over, an access point that is not heard is gone, and a network that is wanted and not joined
+/// is tried again. When it next has to be looked at, as nanoseconds from `now`.
+/// Safety: thread context; not under STA or CALLS.
+unsafe fn timers(index: usize, now: u64) -> u64 {
+    var state: u8 = S_IDLE;
+    var wanted = false;
+    var due = false;
+    var tries: u8 = 0;
+    var sentSecond = false;
+    var repeats: u8 = 0;
+    var silent = false;
+    var next: u64 = 1000 * MS;
+    {
+        var guard = STA.lock();
+        let s = borrow mut guard.data().s[index];
+        state = s.state;
+        wanted = s.wanted;
+        tries = s.tries;
+        sentSecond = s.sentSecond;
+        repeats = s.repeats;
+        if (state == S_AUTH || state == S_ASSOC || state == S_KEYS) {
+            due = now >= s.deadline_ns;
+            if (due && state != S_KEYS && tries < TRIES) {
+                s.tries += 1;
+                s.deadline_ns = now + ASK_NS;
+                next = ASK_NS;
+            }
+            if (!due && s.deadline_ns - now < next) {
+                next = s.deadline_ns - now;
+            }
+        } else if (state == S_RUN) {
+            // (A beacon heard since the worker read the clock has the later stamp: no time, not an overflow.)
+            silent = now > s.beacon_ns && now - s.beacon_ns > BEACON_NS;
+        } else if (wanted) {
+            due = now >= s.retry_ns;
+            if (!due && s.retry_ns - now < next) {
+                next = s.retry_ns - now;
+            }
+        } else {
+            return IDLE_NS; // idle, and nothing wanted: time brings nothing
+        }
+    }
+    if (state == S_AUTH || state == S_ASSOC) {
+        if (due && tries < TRIES) {
+            let _ = if (state == S_AUTH) sendAuth(index) else sendAssoc(index);
+        } else if (due) {
+            note(LogLevel.Warn, index, "the access point does not answer", 0);
+            end(index, -ETIMEDOUT, false, true);
+        }
+    } else if (state == S_KEYS) {
+        if (repeats >= REPEATS || (due && sentSecond)) {
+            note(LogLevel.Warn, index, "the access point does not take the handshake's answer: the passphrase is probably not this network's", 0);
+            end(index, -EKEYREJECTED, true, true);
+        } else if (due) {
+            note(LogLevel.Warn, index, "the access point began no handshake", 0);
+            end(index, -ETIMEDOUT, false, true);
+        }
+    } else if (state == S_RUN) {
+        if (silent) {
+            note(LogLevel.Warn, index, "the access point is not heard any more", 0);
+            end(index, -EHOSTUNREACH, false, false);
+        }
+    } else if (wanted && due) {
+        let rc = begin(index);
+        if (rc != 0) {
+            var guard = STA.lock();
+            guard.data().s[index].retry_ns = now + RETRY_NS;
+        } else {
+            next = ASK_NS;
+        }
+    }
+    return if (next < 10 * MS) 10 * MS else next;
+}
+
+/// wlansta.h's wlan_sta_work: the worker's body, once through: every frame that waits, then what time does. The
+/// nanoseconds after which it wants to run again when nothing wakes it sooner.
+/// Safety: thread context; not under CALLS.
+@export("wlan_sta_work")
+unsafe fn work() -> u64 {
+    PENDING.storeWith(false, StoreOrdering.Release);
+    var next: u64 = IDLE_NS;
+    for (index in 0..DEVS) {
+        while (true) {
+            var tag: u32 = 0;
+            let m = pop(index, mut tag);
+            if (m == 0) {
+                break;
+            }
+            var turn = TURN.lock();
+            let turns = turn.data();
+            *turns = (*turns).wrappingAdd(1);
+            handle(index, m as *mut mbuf, tag);
+        }
+        var turn = TURN.lock();
+        let turns = turn.data();
+        *turns = (*turns).wrappingAdd(1);
+        let t = timers(index, clock_now_ns());
+        if (t < next) {
+            next = t;
+        }
+    }
+    return next;
+}
+
+/// Safety: the worker's wait calls it with no argument.
+@callback
+unsafe fn pending(arg: *mut void) -> bool {
+    let _ = arg;
+    return PENDING.loadWith(LoadOrdering.Acquire);
+}
+
+/// The worker: a kernel thread for as long as the kernel runs.
+/// Safety: thread_create's entry.
+@callback
+unsafe fn worker(arg: *mut void) {
+    let _ = arg;
+    while (true) {
+        let ns = work();
+        let _ = wait_floor_until_killable_timeout(workQueue(), pending, 0 as *mut void, ns);
+    }
+}
+
+/// wlansta.h's wlan_sta_init: the worker, at boot. 0, or -ENOMEM without a thread.
+/// Safety: boot, once.
+@export("wlan_sta_init")
+unsafe fn init() -> i32 {
+    if (STARTED.loadWith(LoadOrdering.Acquire)) {
+        return 0;
+    }
+    waitqueue_init(workQueue(), "wlansta\0".ptr as *CChar);
+    STARTED.storeWith(true, StoreOrdering.Release);
+    // The default priority, as the network's other workers have (docs/kernel-services/network/design.md, "The
+    // worker's priority"): nothing here is worth a place before anyone else's thread.
+    let t = thread_create(worker, 0 as *mut void, "wlan\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    return if (t == (0 as *mut thread)) -ENOMEM else 0;
+}
+
+// ---- The stack's frames out ----
+
+/// wlansta.h's wlan_sta_output: an Ethernet frame from the stack for the joined network. Takes `m`. 0, -ENETUNREACH
+/// without a network, -EMSGSIZE for a frame longer than the interface's, -ENOBUFS, or the driver's errno.
+/// Safety: netif.h's transmit: any thread, inside a read-side section, so nothing here sleeps.
+@export("wlan_sta_output")
+@effects()
+unsafe fn output(index: u32, m: *mut mbuf) -> i32 {
+    let total = Ptr.toBorrow(m as *mbuf).pkt.len as usize;
+    var ether = [0u8; 14];
+    if (index as usize >= DEVS || total < 14 || total > 14 + 1500 || !m_copydata(m as *mbuf, 0, 14, (borrow mut ether as *mut [u8; 14]) as *mut void)) {
+        m_freem(m);
+        return -EMSGSIZE;
+    }
+    let o = outState(index as usize, false);
+    if (!o.ok) {
+        m_freem(m);
+        return -ENETUNREACH;
+    }
+    let out = m_getcl();
+    if (out == (0 as *mut mbuf)) {
+        m_freem(m);
+        return -ENOBUFS;
+    }
+    // The buffer of `out` is used as plain memory for the frame; it is freed below, never queued.
+    let f = SliceMut.fromRaw(Ptr.toBorrow(out as *mbuf).data, FRAME_MAX);
+    var dst: [u8; 6] = [0; 6];
+    dst[..].copyFrom(ether[0..6]);
+    let ethertype = ((ether[12] as u16) << 8) | (ether[13] as u16);
+    let at = dataHeader(f, borrow o, borrow dst, ethertype);
+    let payload = total - 14;
+    var rc: i32 = 0;
+    if (payload != 0 && !m_copydata(m as *mbuf, 14, truncate<u32>(payload), (f.ptr as usize + at) as *mut void)) {
+        rc = -EMSGSIZE;
+    } else {
+        let n = sealFrame(f, borrow o, at + payload);
+        rc = wlan_drv_transmit(index, f.ptr as *u8, truncate<u32>(n));
+    }
+    m_freem(out);
+    m_freem(m);
+    if (rc == 0) {
+        var guard = STA.lock();
+        guard.data().s[index as usize].tx += 1;
+    }
+    return rc;
+}
