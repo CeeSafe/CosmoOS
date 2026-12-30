@@ -5835,3 +5835,16 @@ See the [history index](README.md).
   - `test_iwm` (11 tests) against a simulated chip that runs a made firmware file, and with Intel's own file when
     `COSMO_IWM_FIRMWARE` names it. QEMU has no such adapter, and the laptop's has not run it yet.
   - Report: `docs/audit/2026-12-29-wifi-iwm-report.md`.
+- **Wi-Fi: joining a network** (2026-12-29, `wifi-join`):
+  - The fourth unit of DRV-48: the layer joins an open network or one with a passphrase (WPA2, CCMP) and carries the
+    interface's frames. No driver joins yet; `iwm` answers `-ENOTSUP`.
+  - `wlansta.cee` is a station for each adapter, served by one worker thread: authentication, association, the
+    handshake, the data path, and what time does (requests again, a try given up, a silent access point, the next try).
+    `wpa.cee` is the arithmetic: the pairwise keys, the EAPOL-Key frame, CCMP.
+  - A key in use is never installed again and no packet number is used twice; the beacon's RSN element must be the
+    third message's; once there are keys nothing is taken without them (invariant N38).
+  - `wlan_ops` has `join`, `assoc`, `leave` and `tx` beside `scan`. `/dev/net/wlan` takes `join` and `leave` and shows
+    the station's line.
+  - `test_wlansta` (9 tests) with the test as access point, one of them byte for byte against a model in Python that
+    shares no code with the tree; `test_wpa` (6); `fuzz_wpa`. No real access point has been joined.
+  - Report: `docs/audit/2026-12-29-wifi-join-report.md`.

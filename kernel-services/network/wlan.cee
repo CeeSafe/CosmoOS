@@ -82,6 +82,12 @@ extern "C" {
     const ENETUNREACH: i32 = 101;
     @cvalue("ERANGE")
     const ERANGE: i32 = 34;
+    @cvalue("ENOENT")
+    const ENOENT: i32 = 2;
+    @cvalue("ENOKEY")
+    const ENOKEY: i32 = 126;
+    @cvalue("ENOTSUP")
+    const ENOTSUP: i32 = 95;
 
     @effects(sleep)
     fn netif_register(nif: *mut netif) -> i32;
@@ -158,6 +164,30 @@ extern "C" {
     /// wlanparse.cee's (kernel/net/wlanparse.h, which includes this file's header for the struct).
     @effects()
     fn wlan_parse_beacon(frame: *u8, len: u32, heard: u8, out: *mut wlan_bss) -> bool;
+
+    /// wlansta.cee's (kernel/net/wlansta.h, likewise): the station that joins one of the networks.
+    @effects(sleep)
+    fn wlan_sta_join(index: u32, bss: *wlan_bss, mac: *u8, pmk: *u8) -> i32;
+    @effects(sleep)
+    fn wlan_sta_leave(index: u32);
+    @effects()
+    fn wlan_sta_gone(index: u32);
+    @effects()
+    fn wlan_sta_settled(index: u32) -> i32;
+    @effects()
+    fn wlan_sta_report(index: u32, buf: *mut u8, max: usize) -> usize;
+    @effects()
+    fn wlan_sta_input(index: u32, frame: *u8, len: u32, rssi: i32);
+    @effects()
+    fn wlan_sta_output(index: u32, m: *mut mbuf) -> i32;
+    fn wlan_sta_init() -> i32;
+
+    /// sha1.cee's: a passphrase and a network's name into the network's key (IEEE 802.11-2020 J.4).
+    @effects()
+    fn pbkdf2_hmac_sha1(
+        password: *void, passwordLen: usize, salt: *void, saltLen: usize, iterations: u32, out: *mut u8,
+        outlen: usize,
+    );
 }
 
 /// A scan a driver is asked for. `id` comes back in wlan_scan_done. A name of `ssid_len` bytes asks for that
@@ -199,15 +229,50 @@ fn rateElements(rates: Slice<u8>, out: SliceMut<u8>) -> u8 {
     return truncate<u8>(need);
 }
 
-/// A driver's functions; `arg` is wlan_register's. Each is called in thread context and may sleep, and none is called
-/// after wlan_unregister has returned.
+/// The network to join, for a driver's `join`: the access point's address, its channel and band (0 is 2.4 GHz, 1 is
+/// 5 GHz), its beacons' interval in units of 1.024 ms, the capabilities it announces, and its rates (9.4.2.3: units
+/// of 500 kb/s, bit 7 on those every station must know).
+@repr(C)
+public struct wlan_join {
+    bssid: [u8; 6];
+    channel: u8;
+    band: u8;
+    interval: u16;
+    capability: u16;
+    nrates: u8;
+    rates: [u8; 16];
+}
+
+/// The access point took the station, for a driver's `assoc`: the association's number, which a chip that sleeps
+/// between beacons needs.
+@repr(C)
+public struct wlan_assoc {
+    aid: u16;
+}
+
+/// A driver's functions; `arg` is wlan_register's. None is called after wlan_unregister has returned. `scan`,
+/// `join`, `assoc` and `leave` are called in thread context and may sleep; `tx` is called from any context and may
+/// not.
 ///
 /// `scan` has the chip listen on every channel it may use, and ask on those where asking is allowed; 0 when the scan
 /// has begun, or an errno (-ENOENT without the firmware's file). It may start the chip first, which takes its time.
 /// The driver calls wlan_scan_done when the chip is through, with the request's id, and wlan_rx for what it hears.
+///
+/// `join` tunes the chip to a network and makes it ready to send to its access point and to hear it; 0, or an errno
+/// (-ENOTSUP from a driver that only scans). From then on the driver hands wlan_rx every frame the chip receives
+/// from that access point, data too. `assoc` tells it that the access point took the station. `leave` ends what
+/// `join` began; it is called after a `join` that failed, too.
+///
+/// `tx` sends one 802.11 frame, whole from its frame control on, without the checksum at its end, which the chip
+/// adds; the frame is the caller's again when `tx` returns. Its sequence number is the driver's or the chip's to
+/// set. 0 when the frame is on its way, -ENOBUFS when the chip has no room.
 @repr(C)
 public struct wlan_ops {
     scan: extern "C" fn(*mut void, *wlan_scan) -> i32;
+    join: extern "C" fn(*mut void, *wlan_join) -> i32;
+    assoc: extern "C" fn(*mut void, *wlan_assoc) -> i32;
+    leave: extern "C" fn(*mut void);
+    tx: extern "C" fn(*mut void, *u8, u32) -> i32;
 }
 
 // ---- The adapters ----
@@ -226,7 +291,7 @@ const SCAN_NS: u64 = 20 * 1000000000;
 struct Dev {
     used: bool;
     arg: usize;
-    scan: extern "C" fn(*mut void, *wlan_scan) -> i32;
+    ops: usize; // the driver's wlan_ops, good until wlan_unregister returns
     nif: usize;
     mac: [u8; 6];
     scanning: bool;
@@ -240,14 +305,6 @@ struct Dev {
     bss: [wlan_bss; 32];
 }
 
-/// Safety: never called: a slot that is not used has no driver.
-@callback
-unsafe fn noScan(arg: *mut void, req: *wlan_scan) -> i32 {
-    let _ = arg;
-    let _ = req;
-    return -ENODEV;
-}
-
 @constant
 fn noBss() -> wlan_bss => wlan_bss {
     bssid: [0; 6], ssid_len: 0, ssid: [0; 32], channel: 0, band: 0, security: 0, flags: 0, group: 0, pairwise: 0, akm: 0,
@@ -256,7 +313,7 @@ fn noBss() -> wlan_bss => wlan_bss {
 
 @constant
 fn noDev() -> Dev => Dev {
-    used: false, arg: 0, scan: noScan, nif: 0, mac: [0; 6], scanning: false, id: 0, since_ns: 0, scans: 0, error: 0,
+    used: false, arg: 0, ops: 0, nif: 0, mac: [0; 6], scanning: false, id: 0, since_ns: 0, scans: 0, error: 0,
     heard: 0, refused: 0, count: 0, bss: [noBss(); 32],
 };
 
@@ -265,7 +322,7 @@ fn noDev() -> Dev => Dev {
 fn clearDev(d: borrow mut Dev) {
     d.used = false;
     d.arg = 0;
-    d.scan = noScan;
+    d.ops = 0;
     d.nif = 0;
     d.mac = [0; 6];
     d.scanning = false;
@@ -311,15 +368,12 @@ struct Wnif {
     index: usize;
 }
 
-/// The interface's transmit, until a network is joined: there is nowhere to send. The stack does not call it for an
-/// interface without a link; a caller that does is told what it would be told.
-/// Safety: netif.h's contract: `m` is the caller's packet, which this takes.
+/// The interface's transmit: the frame goes to the joined network (wlansta.cee), which says -ENETUNREACH when
+/// there is none. The stack does not call it for an interface without a link.
+/// Safety: netif.h's contract: `m` is the caller's packet, which this takes; `nif` is a Wnif's (makeNif).
 @callback
-unsafe fn nifTransmit(nif: *mut netif, m: *mut mbuf) -> i32 {
-    let _ = nif;
-    m_freem(m);
-    return -ENETUNREACH;
-}
+unsafe fn nifTransmit(nif: *mut netif, m: *mut mbuf) -> i32 =>
+    wlan_sta_output(truncate<u32>(Ptr.toBorrow(nif as *Wnif).index), m);
 
 /// The interface's release: the last reference is gone, so its memory goes.
 /// Safety: netif.h calls it once, after netif_unregister, with an interface made by wlan_register.
@@ -424,7 +478,7 @@ unsafe fn register(arg: *mut void, ops: *wlan_ops, mac: *u8) -> i32 {
         clearDev(mut w.devs[index]);
         w.devs[index].used = true;
         w.devs[index].arg = arg as usize;
-        w.devs[index].scan = Ptr.toBorrow(ops).scan;
+        w.devs[index].ops = ops as usize;
         w.devs[index].nif = nif;
         w.devs[index].mac = address;
     }
@@ -491,6 +545,7 @@ unsafe fn unregister(index: u32) {
         address = w.devs[index as usize].mac;
         clearDev(mut w.devs[index as usize]);
     }
+    wlan_sta_gone(index);
     waitqueue_wake_all(changed());
     if (nif != 0) {
         netif_unregister(nif as *mut netif);
@@ -514,14 +569,23 @@ fn place(d: borrow Dev, b: borrow wlan_bss) -> usize {
     return if (d.count < BSS_MAX) d.count else oldest;
 }
 
-/// wlan.h's wlan_rx: a management frame the adapter received, `len` bytes from its frame control on, without the
-/// checksum at its end; `channel` is the one the chip was listening on (0 when it does not say) and `rssi` the
-/// frame's strength in dBm. A beacon or a probe response makes or refreshes a network; anything else is counted and
-/// dropped.
+/// wlan.h's wlan_rx: a frame the adapter received, `len` bytes from its frame control on, without the checksum at
+/// its end; `channel` is the one the chip was listening on (0 when it does not say) and `rssi` the frame's strength
+/// in dBm. A beacon or a probe response makes or refreshes a network. Every frame is shown to the station
+/// (wlan_sta_input), which takes those of the network it joined.
 /// Safety: `frame` points to `len` readable bytes. Any context.
 @export("wlan_rx")
 @effects()
 unsafe fn rx(index: u32, frame: *u8, len: u32, channel: u8, rssi: i32) {
+    wlan_sta_input(index, frame, len, rssi);
+    // Of everything else, only what announces a network is this file's: a beacon (subtype 8) or a probe response
+    // (5), which are management frames. A frame too short to say what it is counts as one that said nothing.
+    if (len >= 1) {
+        let fc = frame.read();
+        if (fc != 0x80 && fc != 0x50) {
+            return;
+        }
+    }
     var b = noBss();
     let good = wlan_parse_beacon(frame, len, channel, borrow mut b as *mut wlan_bss);
     b.rssi = rssi;
@@ -574,6 +638,123 @@ unsafe fn scanDone(index: u32, id: u32, status: i32) {
     waitqueue_wake_all(changed());
 }
 
+// ---- What the station asks of an adapter's driver (kernel-internal; wlansta.cee) ----
+
+/// The driver's functions and its argument for adapter `index`, when it is there.
+fn driver(index: u32, arg: borrow mut usize) -> usize {
+    var guard = WLAN.lock();
+    let w = guard.data();
+    if (index as usize >= DEVS || !w.devs[index as usize].used) {
+        return 0;
+    }
+    *arg = w.devs[index as usize].arg;
+    return w.devs[index as usize].ops;
+}
+
+/// The driver's `join` for adapter `index`, with the network's facts as a wlan_join. 0, -ENODEV without the adapter,
+/// or the driver's errno.
+/// Safety: `bssid` points to six bytes, `rates` to sixteen. Thread context, not under CALLS.
+@export("wlan_drv_join")
+unsafe fn drvJoin(index: u32, bssid: *u8, channel: u8, band: u8, interval: u16, capability: u16, nrates: u8, rates: *u8) -> i32 {
+    var calls = CALLS.lock();
+    var arg: usize = 0;
+    let ops = driver(index, mut arg);
+    if (ops == 0) {
+        return -ENODEV;
+    }
+    let req = wlan_join {
+        bssid: *Ptr.toBorrow(bssid as *[u8; 6]), channel: channel, band: band, interval: interval, capability: capability,
+        nrates: nrates, rates: *Ptr.toBorrow(rates as *[u8; 16]),
+    };
+    return Ptr.toBorrow(ops as *wlan_ops).join(arg as *mut void, borrow req as *wlan_join);
+}
+
+/// The driver's `assoc`.
+/// Safety: thread context, not under CALLS.
+@export("wlan_drv_assoc")
+unsafe fn drvAssoc(index: u32, aid: u16) -> i32 {
+    var calls = CALLS.lock();
+    var arg: usize = 0;
+    let ops = driver(index, mut arg);
+    if (ops == 0) {
+        return -ENODEV;
+    }
+    let req = wlan_assoc { aid: aid };
+    return Ptr.toBorrow(ops as *wlan_ops).assoc(arg as *mut void, borrow req as *wlan_assoc);
+}
+
+/// The driver's `leave`.
+/// Safety: thread context, not under CALLS.
+@export("wlan_drv_leave")
+unsafe fn drvLeave(index: u32) {
+    var calls = CALLS.lock();
+    var arg: usize = 0;
+    let ops = driver(index, mut arg);
+    if (ops != 0) {
+        Ptr.toBorrow(ops as *wlan_ops).leave(arg as *mut void);
+    }
+}
+
+/// The driver's `tx` for a frame of the station's own (a request, a handshake's message), from a thread: under
+/// CALLS, so that it is not called after the adapter was unregistered.
+/// Safety: `frame` points to `len` readable bytes. Thread context, not under CALLS.
+@export("wlan_drv_send")
+unsafe fn drvSend(index: u32, frame: *u8, len: u32) -> i32 {
+    var calls = CALLS.lock();
+    var arg: usize = 0;
+    let ops = driver(index, mut arg);
+    if (ops == 0) {
+        return -ENODEV;
+    }
+    return Ptr.toBorrow(ops as *wlan_ops).tx(arg as *mut void, frame, len);
+}
+
+/// The driver's `tx` for a frame of the stack's, from the interface's transmit, which may not sleep and so takes
+/// no CALLS: the stack calls a transmit inside a read-side section, and netif_unregister, which wlan_unregister
+/// calls before it returns, waits for every one of them. A call that starts after the adapter was forgotten finds
+/// no driver.
+/// Safety: `frame` points to `len` readable bytes. Only from the interface's transmit (netif.h's contract).
+@export("wlan_drv_transmit")
+unsafe fn drvTransmit(index: u32, frame: *u8, len: u32) -> i32 {
+    var arg: usize = 0;
+    let ops = driver(index, mut arg);
+    if (ops == 0) {
+        return -ENODEV;
+    }
+    return Ptr.toBorrow(ops as *wlan_ops).tx(arg as *mut void, frame, len);
+}
+
+/// Adapter `index`'s interface with a reference taken, or null when it has none; wlan_nif_put gives it back.
+/// Safety: any context.
+@export("wlan_nif_get")
+@effects()
+unsafe fn nifGet(index: u32) -> *mut netif {
+    var guard = WLAN.lock();
+    let w = guard.data();
+    if (index as usize >= DEVS || !w.devs[index as usize].used || w.devs[index as usize].nif == 0) {
+        return 0 as *mut netif;
+    }
+    let nif = w.devs[index as usize].nif as *mut netif;
+    kobject_get(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
+    return nif;
+}
+
+/// Safety: `nif` is wlan_nif_get's. Thread context: the last reference frees the interface.
+@export("wlan_nif_put")
+unsafe fn nifPut(nif: *mut netif) {
+    kobject_put(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
+}
+
+/// Whoever waits for a scan's end or a joining's is told to look again.
+/// Safety: any context.
+@export("wlan_changed")
+@effects()
+unsafe fn changedNow() {
+    if (READY.loadWith(LoadOrdering.Acquire)) {
+        waitqueue_wake_all(changed());
+    }
+}
+
 // ---- Commands ----
 
 /// A scan that ran too long is over (SCAN_NS), whatever its driver says later. Under WLAN.
@@ -596,7 +777,7 @@ unsafe fn startScan(index: usize, id: borrow mut u32) -> i32 {
     req.low_len = rateElements(RATES_LOW[..], mut req.low[..]);
     req.high_len = rateElements(RATES_HIGH[..], mut req.high[..]);
     var arg: usize = 0;
-    var scan: extern "C" fn(*mut void, *wlan_scan) -> i32 = noScan;
+    var ops: usize = 0;
     {
         var guard = WLAN.lock();
         let w = guard.data();
@@ -614,11 +795,11 @@ unsafe fn startScan(index: usize, id: borrow mut u32) -> i32 {
         w.devs[index].id = req.id;
         w.devs[index].since_ns = now;
         arg = w.devs[index].arg;
-        scan = w.devs[index].scan;
+        ops = w.devs[index].ops;
     }
     *id = req.id;
     // The scan is marked as running before the driver hears of it: its end may come before its call returns.
-    let rc = scan(arg as *mut void, borrow req as *wlan_scan);
+    let rc = Ptr.toBorrow(ops as *wlan_ops).scan(arg as *mut void, borrow req as *wlan_scan);
     if (rc != 0) {
         var guard = WLAN.lock();
         let w = guard.data();
@@ -684,25 +865,11 @@ fn named(name: Slice<u8>) -> usize? {
 
 fn is(text: Slice<u8>, what: StringView) -> bool => text == what.bytes();
 
-/// wlan.h's wlan_command: one command, as /dev/net/wlan's write takes it; `wait` for one that returns when what it
-/// asked for is over. 0, or -EINVAL for what is no command, -ENODEV for an adapter that is not there, -EBUSY for a scan
-/// while one runs, the driver's errno, or -EINTR when the wait was ended by a signal. A scan that was waited for and
-/// failed gives its errno.
-/// Safety: `line` points to `len` readable bytes. Thread context.
-@export("wlan_command")
-unsafe fn command(line: *u8, len: usize, wait: bool) -> i32 {
-    if (len > 128) {
-        return -EINVAL;
-    }
-    let text = Slice.fromRaw(line, len);
-    var at = 0usize;
-    let verb = word(text, mut at);
-    let name = word(text, mut at);
-    let rest = word(text, mut at);
-    if (!is(verb, "scan") || rest.length != 0) {
-        return -EINVAL;
-    }
-    let index = named(name) ?? { return -EINVAL; };
+/// Starts a scan on adapter `index` and waits for its end: the scan's errno, -ENODEV when the adapter went meanwhile,
+/// or -EINTR when a signal ended the wait, which leaves the scan running. Without `wait` it returns once the scan has
+/// begun.
+/// Safety: thread context.
+unsafe fn scanNow(index: usize, wait: bool) -> i32 {
     var who = Waiter { index: index, id: 0 };
     let rc = startScan(index, mut who.id);
     if (rc != 0 || !wait) {
@@ -724,6 +891,213 @@ unsafe fn command(line: *u8, len: usize, wait: bool) -> i32 {
         d.error = -ETIMEDOUT;
     }
     return if (d.id == who.id) d.error else 0;
+}
+
+/// A hexadecimal digit's value.
+fn nibble(c: u8) -> u8? {
+    if (c >= 0x30 && c <= 0x39) {
+        return c - 0x30;
+    }
+    if (c >= 0x61 && c <= 0x66) {
+        return c - 0x61 + 10;
+    }
+    if (c >= 0x41 && c <= 0x46) {
+        return c - 0x41 + 10;
+    }
+    return null;
+}
+
+/// `text` as the bytes it writes in hexadecimal, into `out`: how many, or null for what is no such text or does not
+/// fit.
+fn unhex(text: Slice<u8>, out: SliceMut<u8>) -> usize? {
+    if (text.length % 2 != 0 || text.length / 2 > out.length) {
+        return null;
+    }
+    for (i in 0..text.length / 2) {
+        let hi = nibble(text[2 * i]) ?? { return null; };
+        let lo = nibble(text[2 * i + 1]) ?? { return null; };
+        out[i] = (hi << 4) | lo;
+    }
+    return text.length / 2;
+}
+
+/// The network named `ssid` among those adapter `index` hears, into `out`: one that can be joined before one that
+/// cannot, and of those the strongest. Also the adapter's address, which a station needs. False when none is heard.
+/// Safety: the clock is read, which any context may.
+fn findBss(index: usize, ssid: Slice<u8>, out: borrow mut wlan_bss, mac: borrow mut [u8; 6]) -> bool {
+    let now = unsafe { clock_now_ns() };
+    var guard = WLAN.lock();
+    let w = guard.data();
+    let d = borrow w.devs[index];
+    if (!d.used) {
+        return false;
+    }
+    *mac = d.mac;
+    var found = false;
+    for (k in 0..d.count) {
+        let b = borrow d.bss[k];
+        if (now - b.seen_ns > BSS_AGE_NS || b.ssid[..b.ssid_len as usize] != ssid) {
+            continue;
+        }
+        let joinable = (b.flags & WLAN_BSS_JOINABLE) != 0;
+        let better = !found || (joinable && (out.flags & WLAN_BSS_JOINABLE) == 0) ||
+            (joinable == ((out.flags & WLAN_BSS_JOINABLE) != 0) && b.rssi > out.rssi);
+        if (better) {
+            *out = *b;
+            found = true;
+        }
+    }
+    return found;
+}
+
+/// Whether adapter `index` has an interface, which it gets with its address.
+fn hasNif(index: usize) -> bool {
+    var guard = WLAN.lock();
+    let w = guard.data();
+    return w.devs[index].used && w.devs[index].nif != 0;
+}
+
+/// Whether a waiter's joining is settled: joined, or given up.
+/// Safety: `arg` is the adapter's number, as a pointer's bits.
+@callback
+unsafe fn joined(arg: *mut void) -> bool => wlan_sta_settled(truncate<u32>(arg as usize)) != 0;
+
+/// How long a `join` that is waited for waits: the requests' tries and the handshake's time, and a little.
+const JOIN_NS: u64 = 12 * 1000000000;
+
+/// `join`: adapter `index` joins the network whose name is `ssid`'s bytes in hexadecimal, with the passphrase that
+/// `pass` is in hexadecimal (empty for an open network). The network is looked for among those heard, and a caller
+/// that waits gets a scan first when it is not there. 0 when it is joined (or, without `wait`, asked); -ENOENT when
+/// no such network is heard;
+/// -ENOTSUP for one this version cannot join; -ENOKEY when it wants a passphrase and none was given, -EKEYREJECTED
+/// when it does not take the one given; -ETIMEDOUT when the access point does not answer; -EINVAL for a name or a
+/// passphrase that is none (a name has 1 to 32 bytes, a passphrase 8 to 63).
+/// Safety: thread context.
+unsafe fn joinCommand(index: usize, ssidHex: Slice<u8>, passHex: Slice<u8>, wait: bool) -> i32 {
+    var ssid = [0u8; 32];
+    var pass = [0u8; 64];
+    let ssidLen = unhex(ssidHex, mut ssid[..]) ?? { return -EINVAL; };
+    let passLen = unhex(passHex, mut pass[..63]) ?? { return -EINVAL; };
+    if (ssidLen == 0 || (passLen != 0 && passLen < 8)) {
+        return -EINVAL;
+    }
+    var bss = noBss();
+    var mac: [u8; 6] = [0; 6];
+    if (!findBss(index, ssid[..ssidLen], mut bss, mut mac) || !hasNif(index)) {
+        // Not heard, or the adapter's chip was never started: a scan does both, for a caller that waits.
+        if (!wait) {
+            return -ENOENT;
+        }
+        let rc = scanNow(index, true);
+        if (rc != 0 && rc != -EBUSY) {
+            return rc;
+        }
+        if (!findBss(index, ssid[..ssidLen], mut bss, mut mac)) {
+            return -ENOENT;
+        }
+        if (!hasNif(index)) {
+            return -ENODEV;
+        }
+    }
+    if ((bss.flags & WLAN_BSS_JOINABLE) == 0) {
+        return -ENOTSUP;
+    }
+    var rc: i32 = 0;
+    if (bss.security == 0) {
+        rc = wlan_sta_join(truncate<u32>(index), borrow bss as *wlan_bss, (borrow mac as *[u8; 6]) as *u8, 0 as *u8);
+    } else if (passLen == 0) {
+        return -ENOKEY;
+    } else {
+        // IEEE 802.11-2020 J.4: the network's key is PBKDF2 of the passphrase with the name as salt, 4096 rounds.
+        var pmk = [0u8; 32];
+        pbkdf2_hmac_sha1(
+            (borrow pass as *[u8; 64]) as *void, passLen, (borrow ssid as *[u8; 32]) as *void, ssidLen, 4096,
+            (borrow mut pmk as *mut [u8; 32]) as *mut u8, 32,
+        );
+        rc = wlan_sta_join(
+            truncate<u32>(index), borrow bss as *wlan_bss, (borrow mac as *[u8; 6]) as *u8, (borrow pmk as *[u8; 32]) as *u8,
+        );
+        pmk = [0; 32];
+    }
+    pass = [0; 64];
+    if (rc != 0 || !wait) {
+        return rc;
+    }
+    let woken = wait_floor_until_killable_timeout(changed(), joined, index as *mut void, JOIN_NS);
+    let settled = wlan_sta_settled(truncate<u32>(index));
+    if (settled == 1) {
+        return 0;
+    }
+    if (settled < 0) {
+        return settled;
+    }
+    return if (woken != 0 && woken != -ETIMEDOUT) woken else -ETIMEDOUT; // it goes on trying; the state says how it ends
+}
+
+/// wlan.h's wlan_command: one command, as /dev/net/wlan's write takes it; `wait` for one that returns when what it
+/// asked for is over:
+///
+///     scan [wlanN]
+///     join [wlanN] <the network's name in hexadecimal> [<the passphrase in hexadecimal>]
+///     leave [wlanN]
+///
+/// 0, or -EINVAL for what is no command, -ENODEV for an adapter that is not there, -EBUSY for a scan while one runs,
+/// the driver's errno, or -EINTR when the wait was ended by a signal; and what scanNow and joinCommand say.
+/// Safety: `line` points to `len` readable bytes. Thread context.
+@export("wlan_command")
+unsafe fn command(line: *u8, len: usize, wait: bool) -> i32 {
+    if (len > 256) {
+        return -EINVAL;
+    }
+    let text = Slice.fromRaw(line, len);
+    var at = 0usize;
+    let verb = word(text, mut at);
+    var first = word(text, mut at);
+    var index: usize = 0;
+    // An adapter's name is no hexadecimal text, so a first word that is one is the adapter's.
+    if (first.length == 5 && first[0] == 0x77) {
+        index = named(first) ?? { return -EINVAL; };
+        first = word(text, mut at);
+    } else {
+        index = named(text[0..0]) ?? { return -EINVAL; };
+    }
+    let second = word(text, mut at);
+    let rest = word(text, mut at);
+    if (rest.length != 0) {
+        return -EINVAL;
+    }
+    if (is(verb, "scan")) {
+        if (first.length != 0) {
+            return -EINVAL;
+        }
+        return scanNow(index, wait);
+    }
+    if (is(verb, "join")) {
+        if (first.length == 0) {
+            return -EINVAL;
+        }
+        {
+            var guard = WLAN.lock();
+            if (!guard.data().devs[index].used) {
+                return -ENODEV;
+            }
+        }
+        return joinCommand(index, first, second, wait);
+    }
+    if (is(verb, "leave")) {
+        if (first.length != 0) {
+            return -EINVAL;
+        }
+        {
+            var guard = WLAN.lock();
+            if (!guard.data().devs[index].used) {
+                return -ENODEV;
+            }
+        }
+        wlan_sta_leave(truncate<u32>(index));
+        return 0;
+    }
+    return -EINVAL;
 }
 
 // ---- The state, as text ----
@@ -813,6 +1187,17 @@ unsafe fn report(buf: *mut u8, max: usize) -> usize {
             }
             whole = out.length();
         }
+        if (out.truncated()) {
+            break;
+        }
+        // The adapter's link, when it has or wants a network (wlansta.cee writes its line).
+        var line = [0u8; 200];
+        let n = wlan_sta_report(truncate<u32>(i), (borrow mut line as *mut [u8; 200]) as *mut u8, 200);
+        out.bytes(line[..n]);
+        if (out.truncated()) {
+            break;
+        }
+        whole = out.length();
     }
     return whole;
 }
@@ -878,6 +1263,10 @@ static mut OPS: chrdev_ops = chrdev_ops {
 @export("wlan_dev_init")
 unsafe fn devInit() -> i32 {
     ready();
+    let rc = wlan_sta_init();
+    if (rc != 0) {
+        return rc;
+    }
     var node = 0 as *mut vnode;
     return ramfs_mkchr(
         "/dev/net/wlan\0".ptr as *CChar, 0x180, borrow OPS as *chrdev_ops, 0 as *mut void,

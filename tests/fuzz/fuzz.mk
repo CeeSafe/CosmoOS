@@ -47,6 +47,8 @@ FUZZ_VIRTQ_SRCS   := tests/fuzz/fuzz_virtq.c drivers/virtio/virtqueue.c drivers/
 FUZZ_LZ4_SRCS     := tests/fuzz/fuzz_lz4.c kernel/core/lz4.c kernel/core/lz4_decode.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c $(FUZZ_DRIVER)
 FUZZ_WLAN_SRCS    := tests/fuzz/fuzz_wlan.c kernel-services/network/wlanparse.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
+FUZZ_WPA_SRCS     := tests/fuzz/fuzz_wpa.c kernel-services/network/wpa.c kernel-services/network/wlanparse.c kernel/security/sha1.c kernel/security/aes.c \
+	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
 FUZZ_USB_DESC_SRCS := tests/fuzz/fuzz_usb_desc.c drivers/usb/usb_desc.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
 FUZZ_SMBIOS_SRCS := tests/fuzz/fuzz_smbios.c drivers/acpi/smbios.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
 FUZZ_FBVALID_SRCS := tests/fuzz/fuzz_fbvalid.c kernel/core/fbvalid.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
@@ -102,12 +104,17 @@ FUZZ_NET_FRAME_CORPUS := $(ROOT)/tests/fuzz/corpus/net_frame
 
 FUZZ_TARGETS := $(FUZZ_OUT)/fuzz_aml $(FUZZ_OUT)/fuzz_modelf $(FUZZ_OUT)/fuzz_elf $(FUZZ_OUT)/fuzz_kernel_elf $(FUZZ_OUT)/fuzz_seccomp $(FUZZ_OUT)/fuzz_pkg $(FUZZ_OUT)/fuzz_linux \
 	$(FUZZ_OUT)/fuzz_virtq $(FUZZ_OUT)/fuzz_cosmofs $(FUZZ_OUT)/fuzz_fat $(FUZZ_OUT)/fuzz_ext $(FUZZ_OUT)/fuzz_lz4 $(FUZZ_OUT)/fuzz_usb_desc $(FUZZ_OUT)/fuzz_smbios $(FUZZ_OUT)/fuzz_fbvalid $(FUZZ_OUT)/fuzz_gpt $(FUZZ_OUT)/fuzz_cputime \
-	$(FUZZ_OUT)/fuzz_net_frame $(FUZZ_OUT)/fuzz_tcp_segments $(FUZZ_OUT)/fuzz_dhcp_dns $(FUZZ_OUT)/fuzz_net_config $(FUZZ_OUT)/fuzz_wlan
+	$(FUZZ_OUT)/fuzz_net_frame $(FUZZ_OUT)/fuzz_tcp_segments $(FUZZ_OUT)/fuzz_dhcp_dns $(FUZZ_OUT)/fuzz_net_config $(FUZZ_OUT)/fuzz_wlan $(FUZZ_OUT)/fuzz_wpa
 
 $(FUZZ_OUT)/fuzz_wlan: $(call src_paths,$(FUZZ_WLAN_SRCS)) | $(CEE_STAMP)
 	$(call log,FUZZCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) $(call src_paths,$(FUZZ_WLAN_SRCS)) $(FUZZ_LDFLAGS) -o $@
+
+$(FUZZ_OUT)/fuzz_wpa: $(call src_paths,$(FUZZ_WPA_SRCS)) $(ROOT)/tests/host/wpa_vectors.h | $(CEE_STAMP)
+	$(call log,FUZZCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) $(call src_paths,$(FUZZ_WPA_SRCS)) $(FUZZ_LDFLAGS) -o $@
 
 $(FUZZ_OUT)/fuzz_gpt: $(call src_paths,$(FUZZ_GPT_SRCS)) | $(CEE_STAMP)
 	$(call log,FUZZCC,$@)

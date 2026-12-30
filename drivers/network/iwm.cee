@@ -64,8 +64,24 @@ extern "C" {
         high_len: u8;
         high: [u8; 24];
     }
+    struct wlan_join {
+        bssid: [u8; 6];
+        channel: u8;
+        band: u8;
+        interval: u16;
+        capability: u16;
+        nrates: u8;
+        rates: [u8; 16];
+    }
+    struct wlan_assoc {
+        aid: u16;
+    }
     struct wlan_ops {
         scan: extern "C" fn(*mut void, *wlan_scan) -> i32;
+        join: extern "C" fn(*mut void, *wlan_join) -> i32;
+        assoc: extern "C" fn(*mut void, *wlan_assoc) -> i32;
+        leave: extern "C" fn(*mut void);
+        tx: extern "C" fn(*mut void, *u8, u32) -> i32;
     }
     @effects(sleep)
     fn wlan_register(arg: *mut void, ops: *wlan_ops, mac: *u8) -> i32;
@@ -87,6 +103,7 @@ const EBUSY: i32 = 16;
 const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
 const EFBIG: i32 = 27;
+const ENOTSUP: i32 = 95;
 const ETIMEDOUT: i32 = 110;
 
 const VENDOR_INTEL: u16 = 0x8086;
@@ -2861,7 +2878,40 @@ fn iwmIrq(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
 
 // ---- Probe and remove ----
 
-static OPS: wlan_ops = wlan_ops { scan: iwmScan };
+/// The Wi-Fi layer's `join`, `assoc`, `leave` and `tx` (wlan.h): this version of the driver scans, and says so to
+/// a station that wants to join. Joining is the unit that follows (backlog DRV-48).
+/// Safety: nothing is touched.
+@callback
+unsafe fn iwmJoin(arg: *mut void, req: *wlan_join) -> i32 {
+    let _ = arg;
+    let _ = req;
+    return -ENOTSUP;
+}
+
+/// Safety: nothing is touched.
+@callback
+unsafe fn iwmAssoc(arg: *mut void, req: *wlan_assoc) -> i32 {
+    let _ = arg;
+    let _ = req;
+    return -ENOTSUP;
+}
+
+/// Safety: nothing is touched.
+@callback
+unsafe fn iwmLeave(arg: *mut void) {
+    let _ = arg;
+}
+
+/// Safety: nothing is touched.
+@callback
+unsafe fn iwmTx(arg: *mut void, frame: *u8, len: u32) -> i32 {
+    let _ = arg;
+    let _ = frame;
+    let _ = len;
+    return -ENOTSUP;
+}
+
+static OPS: wlan_ops = wlan_ops { scan: iwmScan, join: iwmJoin, assoc: iwmAssoc, leave: iwmLeave, tx: iwmTx };
 
 @constant
 fn noShared() -> Shared => Shared {
