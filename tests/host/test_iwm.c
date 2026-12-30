@@ -113,7 +113,16 @@ void iwm_module_shutdown(void);
 #define CMD_INIT_COMPLETE_NOTIF 0x04
 #define CMD_PHY_CONTEXT 0x08
 #define CMD_ADD_STA 0x18
+#define CMD_REMOVE_STA 0x19
+#define CMD_TX 0x1c
 #define CMD_SCD_QUEUE_CFG 0x1d
+#define CMD_TXPATH_FLUSH 0x1e
+#define CMD_MAC_CONTEXT 0x28
+#define CMD_TIME_EVENT 0x29
+#define CMD_TIME_EVENT_NOTIFICATION 0x2a
+#define CMD_BINDING_CONTEXT 0x2b
+#define CMD_TIME_QUOTA 0x2c
+#define CMD_LQ 0x4e
 #define CMD_SCAN_OFFLOAD_REQUEST 0x51
 #define CMD_PHY_CONFIGURATION 0x6a
 #define CMD_CALIB_RES_NOTIF_PHY_DB 0x6b
@@ -121,10 +130,12 @@ void iwm_module_shutdown(void);
 #define CMD_POWER_TABLE 0x77
 #define CMD_THERMAL_MNG_BACKOFF 0x7e
 #define CMD_NVM_ACCESS 0x88
+#define CMD_MAC_PM_POWER_TABLE 0xa9
 #define CMD_TX_ANT_CONFIGURATION 0x98
 #define CMD_BT_CONFIG 0x9b
 #define CMD_REPLY_RX_PHY 0xc0
 #define CMD_REPLY_RX_MPDU 0xc1
+#define CMD_MCAST_FILTER 0xd0
 #define CMD_SF_CFG 0xd1
 #define CMD_BEACON_FILTERING 0xd2
 #define CMD_SCAN_ITERATION_COMPLETE 0xe7
@@ -272,7 +283,7 @@ static uint16_t r16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; 
 
 /* What the made file is made from; a test changes a field and makes it again. */
 static struct file_spec {
-    uint32_t magic, flags, api0, capa0, capa1, capa2, phy_sku, scan_channels, probe_max, cpus;
+    uint32_t magic, flags, api0, api1, capa0, capa1, capa2, phy_sku, scan_channels, probe_max, cpus;
     bool has_flags, paging, no_init, no_regular, cut, second_cpu, old_version;
     uint32_t init_len[2], regular_len[2];
 } F;
@@ -342,7 +353,7 @@ static void file_make(void)
     if (F.has_flags)
         at += tlv32(p + at, TLV_FLAGS, F.flags);
     at += tlv_pair(p + at, TLV_API_CHANGES_SET, 0, F.api0);
-    at += tlv_pair(p + at, TLV_API_CHANGES_SET, 1, 0);
+    at += tlv_pair(p + at, TLV_API_CHANGES_SET, 1, F.api1);
     at += tlv_pair(p + at, TLV_ENABLED_CAPABILITIES, 0, F.capa0);
     at += tlv_pair(p + at, TLV_ENABLED_CAPABILITIES, 1, F.capa1);
     at += tlv_pair(p + at, TLV_ENABLED_CAPABILITIES, 2, F.capa2);
@@ -419,7 +430,7 @@ static void file_view(void)
 /* ---- the chip ---- */
 
 #define SCHED_BASE 0x00a02800u   /* where the firmware says its scheduler's memory is */
-#define OUT_MAX 128
+#define OUT_MAX 300
 #define LOG_MAX 128
 
 static struct sim {
@@ -467,6 +478,7 @@ static struct sim {
     unsigned nlog;
     unsigned ncommands;                 /* since the test began */
     uint16_t lose_cmd;                  /* this command is never answered (0: none) */
+    unsigned lose_after, lose_seen;     /* ... from its nth occurrence on (0: the first) */
     uint16_t fail_cmd;                  /* this one is answered as failed */
     unsigned fail_after;                /* ... from its nth occurrence on (0: the first) */
     uint16_t mark_cmd;                  /* a command done as asked whose answer is marked as failed all the same */
@@ -489,6 +501,32 @@ static struct sim {
     unsigned scans;
     uint8_t scan_req[2048];
     uint32_t scan_len;
+    /* a network: what the firmware was told of one, gone with every reset */
+    struct net {
+        bool mac, assoc, bound, sta, draining, mcast, te;
+        uint8_t channel, band;          /* radio context 0's: where the radio is */
+        uint8_t mac_cmd[148];           /* this station on the network, as last told */
+        uint8_t sta_addr[6];
+        uint32_t lq[16];                /* the rates of a data frame, in the order tried */
+        unsigned lqs;
+        uint32_t quota, sf_state, te_uid, te_delay, te_duration;
+        uint16_t keep_alive;
+        unsigned te_adds, te_removes, flushes, removes, mac_cmds;
+        unsigned tx_read;               /* the data queue's place the firmware is at */
+        unsigned held;                  /* frames it has and has not reported yet */
+        uint16_t ssn;                   /* the scheduler's count of frames it is through with */
+    } net;
+    /* frames out: the last, and what a test wants done with the next */
+    struct { uint8_t frame[1700]; uint32_t len, flags, rate; uint16_t pm; uint8_t tid, retries; } sent;
+    unsigned nsent;
+    bool tx_hold;                       /* frames stay in the chip until tx_release() */
+    unsigned tx_fail_nth;               /* the nth frame from now is given up (0: none) */
+    unsigned tx_quiet_nth;              /* the nth frame from now is sent and never reported (0: none) */
+    uint32_t binding_status;            /* what the firmware answers a binding with */
+    uint32_t sta_status;                /* ... and a station (0: taken) */
+    uint32_t te_status;                 /* ... and a time asked for */
+    uint32_t te_next;
+    bool flush_keeps;                   /* a flush is answered and no frame given up */
 } S;
 
 static unsigned g_bad;
@@ -563,6 +601,7 @@ static void sw_reset(void)
     S.dqa = S.aux_sta = S.power = S.beacon_filter_off = S.bt = S.sf = S.tx_ant = S.phy_cfg = S.backoff = S.ltr = false;
     S.phy_contexts = 0;
     S.calib_got = 0;
+    memset(&S.net, 0, sizeof(S.net));
     S.sw_resets++;
 }
 
@@ -777,11 +816,14 @@ static void check_scan(const uint8_t *p, uint32_t len)
     /* Receive on the chip's one antenna (A), forced. */
     if (r16(p + 10) != ((1 << 1) | (1 << 7) | (1 << 4) | 1))
         sim_bad("a scan request's receive chains", r16(p + 10));
+    /* With a network joined the chip leaves it for 120 time units at most, and asks on no channel by itself. */
+    uint32_t out = S.net.sta ? 120 : 0;
+    bool asks = named && !S.net.sta;
     if ((flags & ~0x40u) != (0x1u | 0x8u | 0x80u | (named ? 0x4u : 0x2u)))
         sim_bad("a scan request's flags", flags);
     if (((flags & 0x40) != 0) != ((V.capa0 & 0x600) == 0x600))
         sim_bad("a scan request's radio measurement flag", flags);
-    if (r32(p + 16) != 0 || r32(p + 20) != 0 || r32(p + 24) != 1 || r32(p + 28) != (0x4 | 0x40))
+    if (r32(p + 16) != out || r32(p + 20) != out || r32(p + 24) != 1 || r32(p + 28) != (0x4 | 0x40))
         sim_bad("a scan request's times, bands or filter", r32(p + 28));
     for (unsigned band = 0; band < 2; band++) {
         const uint8_t *t = p + 32 + band * 12;
@@ -799,7 +841,7 @@ static void check_scan(const uint8_t *p, uint32_t len)
         const uint8_t *c = p + 764 + i * 12;
         if (i < g_nallowed) {
             if (r16(c + 4) != g_allowed[i] || r16(c + 6) != 1 || r32(c + 8) != 0 ||
-                r32(c) != (0x10000000u | (named ? 2u : 0u)))
+                r32(c) != (0x10000000u | (asks ? 2u : 0u)))
                 sim_bad("a scan request's channel", r16(c + 4));
         } else if (r32(c) != 0 || r32(c + 4) != 0 || r32(c + 8) != 0)
             sim_bad("a scan request's unused channel place", i);
@@ -825,6 +867,121 @@ static void check_scan(const uint8_t *p, uint32_t len)
         sim_bad("a probe request's high band, which the radio has not", r16(q + 10));
 }
 
+/* The firmware is through with a frame of the data queue: its report, with how far the queue has come. */
+static void tx_report(unsigned idx, uint16_t status, bool said)
+{
+    S.net.ssn = (uint16_t)((S.net.ssn + 1) & 0xfff);
+    if (!said)
+        return;
+    uint8_t *r = say(CMD_TX, 5, (uint8_t)idx, 48);
+    r[0] = 1;                       /* one frame */
+    r[3] = status == 1 ? 0 : 7;     /* the tries that failed */
+    w16(r + 36, status);
+    w32(r + 40, S.net.ssn);
+}
+
+/* The frames the chip still holds are reported, the oldest first, `most` of them at most. */
+static void tx_reports_some(uint16_t status, unsigned most)
+{
+    while (S.net.held != 0 && most-- != 0) {
+        tx_report((S.net.tx_read - S.net.held) & 255, status, true);
+        S.net.held--;
+    }
+}
+static void tx_reports(uint16_t status)
+{
+    if (!S.flush_keeps)
+        tx_reports_some(status, 256);
+}
+
+/* The data queue's write pointer moved: each new place holds a transmit command and its frame, in two or three
+ * buffers, as iwm_tx lays them out. */
+static void tx_take(unsigned to)
+{
+    while (S.net.tx_read != to) {
+        unsigned idx = S.net.tx_read;
+        S.net.tx_read = (idx + 1) & 255;
+        uint64_t ring = (uint64_t)S.reg[(0x19d0 + 5 * 4) / 4] << 8;   /* IWM_FH_MEM_CBBC_QUEUE(5) */
+        const uint8_t *tfd = bus(ring + idx * 128, 128);
+        if (tfd == NULL)
+            return;
+        unsigned n = tfd[3];
+        uint8_t all[4096];
+        uint32_t at = 0, lens[3] = { 0, 0, 0 };
+        uint64_t first = 0;
+        if (n != 2 && n != 3) {
+            sim_bad("a frame's descriptor", n);
+            continue;
+        }
+        for (unsigned i = 0; i < n; i++) {
+            const uint8_t *tb = tfd + 4 + 6 * i;
+            uint32_t len = r16(tb + 4) >> 4;
+            uint64_t pa = r32(tb) | (uint64_t)(r16(tb + 4) & 0xf) << 32;
+            const uint8_t *src = bus(pa, len);
+            if (src == NULL || len == 0 || at + len > sizeof(all)) {
+                sim_bad("a frame's buffer", i);
+                return;
+            }
+            if (i == 0)
+                first = pa;
+            memcpy(all + at, src, len);
+            at += len;
+            lens[i] = len;
+        }
+        const uint8_t *t = all + 4, *f = all + 60;
+        if (lens[0] != 16 || at < 60 + 24 || all[0] != CMD_TX || all[1] != 0 || all[2] != idx || all[3] != 5) {
+            sim_bad("a frame's command header", all[0]);
+            continue;
+        }
+        uint32_t len = r16(t), flags = r32(t + 4);
+        bool data = (f[0] & 0x0c) == 0x08, qos = data && (f[0] & 0x80) != 0, group = (f[4] & 1) != 0;
+        unsigned hdr = 24 + (data && (f[1] & 3) == 3 ? 6 : 0) + (qos ? 2 : 0), pad = (4 - hdr % 4) % 4;
+        unsigned sub = f[0] & 0xf0;
+        if ((f[0] & 0x0c) != 0 && !data)
+            sim_bad("a frame that is neither the station's own nor data", f[0]);
+        if (len < hdr || at != 60 + len + pad || lens[1] != 44 + hdr + pad || (n == 3) != (len > hdr) || len > 1600)
+            sim_bad("a frame's length", at);
+        if (flags != (0x1000u | (group ? 0 : 0x8u) | (qos ? 0 : 0x2000u) | (pad != 0 ? 0x100000u : 0) | (data && !group ? 0x10u : 0)))
+            sim_bad("a frame's flags", flags);
+        /* No key, no rate of its own with the table's, the firmware's scratch in the command itself, no end. */
+        static const uint8_t zero[20];
+        if (r16(t + 2) != (pad != 0 ? 0x2000 : 0) || r32(t + 8) != 0 || t[16] != 0 || t[17] != 0 || t[18] != 0 || t[19] != 0 ||
+            memcmp(t + 20, zero, 20) != 0 || r32(t + 40) != 0xffffffffu || r32(t + 44) != (uint32_t)(first + 12) ||
+            t[48] != ((first + 12) >> 32 & 0xf) || t[49] != 3 || t[50] != (data && !group ? 7 : 3) || t[51] != (data ? 0 : 8) ||
+            r16(t + 52) != (data ? 0 : sub == 0x00 || sub == 0x20 ? 3 : 2) || r16(t + 54) != 0)
+            sim_bad("a frame's transmit command", t[50]);
+        if ((data && !group) ? r32(t + 12) != 0 : r32(t + 12) != S.net.lq[15] || S.net.lqs == 0)
+            sim_bad("a frame's rate", r32(t + 12));
+        for (unsigned i = 0; i < pad; i++)
+            if (f[hdr + i] != 0)
+                sim_bad("what pads a frame's header", f[hdr + i]);
+        /* The scheduler's count for the place: the frame with its checksum and delimiter, for station 0. */
+        const uint8_t *bc = bus((uint64_t)*prph(SCD_DRAM_BASE_ADDR) << 10, 31 * 640);
+        uint16_t want = (uint16_t)((V.flags & 0x10) != 0 ? (len + 8 + 3) / 4 : len + 8);
+        if (bc != NULL && (r16(bc + 5 * 640 + idx * 2) != want || (idx < 64 && r16(bc + 5 * 640 + (256 + idx) * 2) != want)))
+            sim_bad("the scheduler's byte count for a frame", r16(bc + 5 * 640 + idx * 2));
+        if (!S.net.sta || S.program != 2 || !S.queue_enabled[5])
+            sim_bad("a frame and no station to send it to", idx);
+        memcpy(S.sent.frame, f, hdr);
+        memcpy(S.sent.frame + hdr, f + hdr + pad, len - hdr);
+        S.sent.len = len;
+        S.sent.flags = flags;
+        S.sent.rate = r32(t + 12);
+        S.sent.pm = r16(t + 52);
+        S.sent.tid = t[51];
+        S.sent.retries = t[50];
+        S.nsent++;
+        S.net.held++;
+        bool fail = S.tx_fail_nth != 0 && --S.tx_fail_nth == 0, quiet = S.tx_quiet_nth != 0 && --S.tx_quiet_nth == 0;
+        if (S.tx_hold)
+            continue;
+        if (S.net.held != 1)
+            sim_bad("the test let go of frames out of order", S.net.held);
+        S.net.held = 0;
+        tx_report(idx, fail ? 0x83 : 1, !quiet);   /* IWM_TX_STATUS_FAIL_LONG_LIMIT */
+    }
+}
+
 /* One command: checked against what the running program expects, and answered. */
 static void command(const uint8_t *cmd, uint32_t total, unsigned idx)
 {
@@ -841,7 +998,7 @@ static void command(const uint8_t *cmd, uint32_t total, unsigned idx)
         return;
     }
     logcmd(code);
-    if (code == S.lose_cmd)
+    if (code == S.lose_cmd && ++S.lose_seen > S.lose_after)
         return;
     if (code == S.fail_cmd && ++S.fail_seen > S.fail_after) {
         uint8_t *r = say(code, 0, (uint8_t)idx, 4);
@@ -875,10 +1032,22 @@ static void command(const uint8_t *cmd, uint32_t total, unsigned idx)
         return;
     }
     case CMD_SF_CFG:
+        if (len == 92 && r32(p) == 1) {
+            /* With a station associated: the mark of a station without HT, and the timeouts of iwm_sf_full_timeout. */
+            static const uint32_t full[10] = { 2016, 320, 2016, 320, 10016, 2016, 2016, 320, 2016, 320 };
+            bool same = r32(p + 4) == 0x1000 && r32(p + 8) == 0x1000 && r32(p + 12) == 1000000 && r32(p + 48) == 1000000;
+            for (unsigned i = 0; i < 10; i++)
+                same = same && r32(p + 52 + 4 * i) == full[i];
+            if (!same || !S.net.assoc)
+                sim_bad("the smart FIFO command of a station that is associated", r32(p + 8));
+            S.net.sf_state = 1;
+            break;
+        }
         if (len != 92 || r32(p) != 3 || r32(p + 4) != 0x1000 || r32(p + 8) != 0x2000 || r32(p + 12) != 1000000 ||
             r32(p + 12 + 36) != 1000000 || r32(p + 52) != 400 || r32(p + 56) != 160 || r32(p + 88) != 160)
             sim_bad("the smart FIFO command", r32(p));
         S.sf = true;
+        S.net.sf_state = 3;
         break;
     case CMD_TX_ANT_CONFIGURATION:
         if (len != 4 || r32(p) != ((prog_phy >> 16) & 0xf))
@@ -935,20 +1104,213 @@ static void command(const uint8_t *cmd, uint32_t total, unsigned idx)
         break;
     }
     case CMD_ADD_STA: {
+        uint8_t *r;
+        if (len == 44 && p[16] == 0) {
+            /* Station 0: the access point of the network joined. */
+            static const uint8_t zero[44];
+            uint8_t want[44];
+            memset(want, 0, sizeof(want));
+            if (p[0] == 0) {
+                /* added: on this station's context, its address, the four queues, no aggregation yet */
+                w16(want + 2, 0xffff);
+                memcpy(want + 8, S.net.mac_cmd + 24, 6);
+                w32(want + 24, 0x0c000000u | 0x30000000u);
+                w32(want + 40, 0xfu << 5);
+                if (memcmp(p, want, 44) != 0 || !S.net.bound || S.net.sta || memcmp(want + 8, zero, 6) == 0)
+                    sim_bad("the access point as a station", p[0]);
+                S.net.sta = S.sta_status == 0;
+                memcpy(S.net.sta_addr, p + 8, 6);
+            } else if (p[17] != 0) {
+                /* told again once it took this station: the queues and the aggregation switches, nothing else */
+                want[0] = 1;
+                w16(want + 2, 0xffff);
+                want[17] = 0x80 | 0x02;
+                w32(want + 24, 0x0c000000u | 0x30000000u);
+                w32(want + 40, 0xfu << 5);
+                if (memcmp(p, want, 44) != 0 || !S.net.sta || S.net.draining)
+                    sim_bad("the access point as a station, told again", p[17]);
+            } else {
+                /* what waits for it is thrown away from now on, or no longer */
+                want[0] = 1;
+                w32(want + 20, r32(p + 20) & 0x1000);
+                w32(want + 24, 0x1000);
+                if (memcmp(p, want, 44) != 0 || !S.net.sta || S.net.draining == (r32(p + 20) != 0))
+                    sim_bad("the access point's station drained", r32(p + 20));
+                S.net.draining = r32(p + 20) != 0;
+            }
+            r = say(code, 0, (uint8_t)idx, 4);
+            w32(r, S.sta_status != 0 ? S.sta_status : 1);
+            return;
+        }
         if (len != 44 || p[16] != 1 || r32(p + 4) != 4 || r32(p + 40) != (1u << 1) || r16(p + 2) != 0xffff ||
             !S.queue_enabled[1])
             sim_bad("the station that scans", p[16]);
         S.aux_sta = true;
-        uint8_t *r = say(code, 0, (uint8_t)idx, 4);
+        r = say(code, 0, (uint8_t)idx, 4);
         w32(r, 1);   /* IWM_ADD_STA_SUCCESS */
         return;
     }
     case CMD_PHY_CONTEXT:
+        if (len == 36 && r32(p + 4) == 2) {
+            /* The first radio context moved: to a network's channel, or back. One chain, 20 MHz. */
+            if (r32(p) != 0 || r32(p + 8) != 0 || p[16] > 1 || p[17] == 0 || p[18] != 0 || p[19] != 0 || r32(p + 20) != 1 ||
+                r32(p + 24) != ((1u << 1) | (1u << 10) | (1u << 12)) || S.phy_contexts != 3 || !S.beacon_filter_off ||
+                (p[16] == 1) != (p[17] <= 14) || S.net.bound)
+                sim_bad("the radio context moved", p[17]);
+            S.net.band = p[16];
+            S.net.channel = p[17];
+            break;
+        }
         if (len != 36 || r32(p) != S.phy_contexts || r32(p + 4) != 1 || r32(p + 8) != 0 || p[16] != 1 || p[17] != 1 ||
             p[18] != 0 || p[19] != 0 || r32(p + 20) != 1 || r32(p + 24) != ((1u << 1) | (1u << 10) | (1u << 12)) ||
             !S.aux_sta)
             sim_bad("a radio context", r32(p));
         S.phy_contexts++;
+        if (r32(p) == 0) {
+            S.net.band = 1;
+            S.net.channel = 1;
+        }
+        break;
+    case CMD_MAC_CONTEXT: {
+        /* This station on a network (struct iwm_mac_ctx_cmd): added before anything else of the network, changed
+         * while it is there, removed last. */
+        static const uint16_t cw_min[4] = { 15, 15, 7, 3 }, cw_max[4] = { 1023, 1023, 15, 7 }, txop[4] = { 0, 0, 3008, 1504 };
+        static const uint8_t aifsn[4] = { 7, 3, 2, 2 }, zero[48];
+        uint32_t action = len == 148 ? r32(p + 4) : 0;
+        bool ok = len == 148 && r32(p) == 0 && action >= 1 && action <= 3 && r32(p + 8) == 5 && r32(p + 12) == 0 &&
+                  memcmp(p + 16, g_mac, 6) == 0 && p[22] == 0 && p[23] == 0 && p[30] == 0 && p[31] == 0 &&
+                  (r32(p + 32) & 1) != 0 && (r32(p + 32) & ~0xfu) == 0 && (r32(p + 36) & 1) != 0 && (r32(p + 36) & ~0xffu) == 0 &&
+                  r32(p + 40) == 0 && (r32(p + 44) & ~0x20u) == 0 && (r32(p + 48) & ~0x10u) == 0 && r32(p + 56) == 0 &&
+                  memcmp(p + 92, zero, 8) == 0 && S.phy_contexts == 3;
+        for (unsigned f = 0; ok && f < 4; f++) {
+            const uint8_t *e = p + 60 + 8 * f;
+            ok = r16(e) == cw_min[f] && r16(e + 2) == cw_max[f] && e[4] == aifsn[f] && e[5] == 1u << f && r16(e + 6) == txop[f];
+        }
+        if (ok && r32(p + 100) != 0) {
+            /* associated: when the access point's next DTIM is, how its beacons come, and this station's number */
+            uint32_t bi = r32(p + 116), dtim = r32(p + 124);
+            ok = r32(p + 100) == 1 && r32(p + 52) == 0x4 && S.net.sta && action == 2 && bi >= 16 && dtim != 0 && dtim % bi == 0 &&
+                 r32(p + 120) == 0xffffffffu / bi && r32(p + 128) == 0xffffffffu / dtim && r32(p + 132) == 10 &&
+                 r32(p + 136) != 0 && r32(p + 136) <= 2007 && r32(p + 144) == 0;
+        } else if (ok)
+            ok = r32(p + 52) == (0x4 | 0x40) && memcmp(p + 100, zero, 48) == 0;
+        if (ok && action == 1)
+            ok = !S.net.mac && !S.net.bound && !S.net.sta;
+        else if (ok && action == 2)
+            ok = S.net.mac && memcmp(p + 24, S.net.mac_cmd + 24, 6) == 0;
+        else if (ok)
+            ok = S.net.mac && !S.net.bound && !S.net.sta;
+        if (!ok)
+            sim_bad("this station's context on a network", action);
+        if (len == 148)
+            memcpy(S.net.mac_cmd, p, 148);
+        S.net.mac_cmds++;
+        S.net.mac = action != 3;
+        S.net.assoc = action == 2 && r32(p + 100) == 1;
+        break;
+    }
+    case CMD_BINDING_CONTEXT: {
+        /* The station's context bound to the first radio context, or unbound. */
+        uint32_t action = len == 24 ? r32(p + 4) : 0;
+        if (len != 24 || r32(p) != 0 || (action != 1 && action != 3) || r32(p + 8) != 0 || r32(p + 12) != 0xffffffffu ||
+            r32(p + 16) != 0xffffffffu || r32(p + 20) != 0 || !S.net.mac || S.net.sta || S.net.bound == (action == 1))
+            sim_bad("the binding", action);
+        if (S.binding_status == 0)
+            S.net.bound = action == 1;
+        uint8_t *r = say(code, 0, (uint8_t)idx, 4);
+        w32(r, S.binding_status);
+        return;
+    }
+    case CMD_LQ: {
+        /* The rates of a data frame to the access point: sixteen tries, one antenna, and never a faster rate after a
+         * slower one (which a walk down iwm_rates' places is not: 11 Mb/s has its place before 6). */
+        bool ok = len == 88 && p[0] == 0 && p[1] == 0 && r16(p + 2) == 0 && p[4] == 0 && p[5] == 0 && r32(p + 8) == 0 &&
+                  p[6] == 1 && p[7] == 3 && r16(p + 12) == 4000 && p[14] == 3 && p[15] == 0x3f && r32(p + 16) == 0 &&
+                  r32(p + 84) == 0 && S.net.sta;
+        static const uint8_t plcp[12] = { 10, 20, 55, 110, 13, 15, 5, 7, 9, 11, 1, 3 };
+        static const uint8_t speed[12] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };   /* in 500 kb/s */
+        unsigned last = 255;
+        for (unsigned i = 0; ok && i < 16; i++) {
+            uint32_t w = r32(p + 20 + 4 * i);
+            unsigned k = 0;
+            while (k < 12 && plcp[k] != (w & 0xff))
+                k++;
+            ok = k < 12 && w == (plcp[k] | 0x4000u | (k < 4 ? 0x200u : 0u)) && speed[k] <= last;
+            if (ok)
+                last = speed[k];
+        }
+        if (!ok)
+            sim_bad("the table of rates", len >= 24 ? r32(p + 20) : len);
+        for (unsigned i = 0; len == 88 && i < 16; i++)
+            S.net.lq[i] = r32(p + 20 + 4 * i);
+        S.net.lqs++;
+        break;
+    }
+    case CMD_TIME_EVENT: {
+        /* The radio's time asked for to join in, or given back. */
+        uint32_t action = len == 36 ? r32(p + 4) : 0;
+        if (action == 1) {
+            if (r32(p) != 0 || r32(p + 8) != 0 || r32(p + 12) != 0 || r32(p + 24) != 1 || p[32] != 1 || p[33] != 0 ||
+                r16(p + 34) != (0x1 | 0x2 | 0x800) || !S.net.sta || S.net.te || r32(p + 16) != r32(p + 28) / 4 ||
+                r32(p + 20) != 0)
+                sim_bad("the time to join in", r32(p + 28));
+            S.net.te_delay = r32(p + 16);
+            S.net.te_duration = r32(p + 28);
+            S.net.te_adds++;
+            if (S.te_status == 0) {
+                S.net.te = true;
+                S.net.te_uid = ++S.te_next + 0x5000;
+            }
+        } else if (action == 3) {
+            static const uint8_t zero[24];
+            if (r32(p) != 0 || !S.net.te || r32(p + 8) != S.net.te_uid || memcmp(p + 12, zero, 24) != 0)
+                sim_bad("the time to join in, given back", r32(p + 8));
+            S.net.te = false;
+            S.net.te_removes++;
+        } else
+            sim_bad("a time event", action);
+        uint8_t *r = say(code, 0, (uint8_t)idx, 16);
+        w32(r, S.te_status);
+        w32(r + 4, r32(p + 8));
+        w32(r + 8, S.net.te_uid);
+        return;
+    }
+    case CMD_MCAST_FILTER:
+        if (len != 12 || p[0] != 1 || p[1] != 0 || p[2] != 0 || p[3] != 1 || memcmp(p + 4, S.net.mac_cmd + 24, 6) != 0 ||
+            p[10] != 0 || p[11] != 0 || !S.net.assoc)
+            sim_bad("the groups' filter", p[3]);
+        S.net.mcast = true;
+        break;
+    case CMD_MAC_PM_POWER_TABLE: {
+        static const uint8_t zero[32];
+        if (len != 40 || r32(p) != 0 || r16(p + 4) != 1 || r16(p + 6) < 25 || memcmp(p + 8, zero, 32) != 0 || !S.net.assoc)
+            sim_bad("the station's power command", r16(p + 6));
+        S.net.keep_alive = r16(p + 6);
+        break;
+    }
+    case CMD_TIME_QUOTA: {
+        bool ok = len == 48 && r32(p) == 0 && (r32(p + 4) == 128 || r32(p + 4) == 0) && r32(p + 8) == 0 && S.net.bound &&
+                  (r32(p + 4) == 0 || S.net.assoc);
+        for (unsigned i = 1; ok && i < 4; i++)
+            ok = r32(p + 12 * i) == 0xffffffffu && r32(p + 12 * i + 4) == 0 && r32(p + 12 * i + 8) == 0;
+        if (!ok)
+            sim_bad("the radio's time among the networks", len >= 8 ? r32(p + 4) : len);
+        S.net.quota = r32(p + 4);
+        break;
+    }
+    case CMD_TXPATH_FLUSH:
+        /* Every frame still in the chip for the four queues is given up, each with its report. */
+        if (len != 8 || r32(p) != (0xfu << 5) || r16(p + 4) != 2 || r16(p + 6) != 0 || !S.net.draining)
+            sim_bad("the flush", r32(p));
+        S.net.flushes++;
+        say(code, 0, (uint8_t)idx, 0);
+        tx_reports(0x8e);   /* IWM_TX_STATUS_FAIL_FIFO_FLUSHED */
+        return;
+    case CMD_REMOVE_STA:
+        if (len != 4 || r32(p) != 0 || !S.net.sta || S.net.draining || S.net.held != 0 || S.net.te)
+            sim_bad("the access point's station removed", S.net.held);
+        S.net.sta = false;
+        S.net.removes++;
         break;
     case CMD_THERMAL_MNG_BACKOFF:
         if (len != 4 || r32(p) != 0 || S.phy_contexts != 3)
@@ -974,6 +1336,8 @@ static void command(const uint8_t *cmd, uint32_t total, unsigned idx)
         break;
     }
     case CMD_SCAN_OFFLOAD_REQUEST:
+        if (S.net.mac && !S.net.sta)
+            sim_bad("a scan in the middle of a join", code);
         if (S.program != 2 || !S.beacon_filter_off || S.scanning)
             sim_bad("a scan before the firmware is set up, or during one", code);
         check_scan(p, len);
@@ -1191,6 +1555,12 @@ void sim_wr32(const void *a, uint64_t off, uint32_t v)
             S.kicked = true;
             S.kick_to = v & 0xff;
         }
+        if ((v >> 8) == 5 && S.program != 0 && (v & 0xff) != S.net.tx_read) {
+            bell("a frame", v);
+            if (*prph(SCD_TXFACT) != 0xff || !S.queue_enabled[5])
+                sim_bad("a frame sent with the scheduler or its queue off", *prph(SCD_TXFACT));
+            tx_take(v & 0xff);
+        }
         return;
     default:
         if (off >= 0x2000 || off % 4 != 0) {
@@ -1361,6 +1731,8 @@ void wlan_scan_done(uint32_t index, uint32_t id, int32_t status)
 
 /* ---- the log ---- */
 
+static uint32_t g_stamp;   /* the chip's clock at a frame heard */
+
 static char g_log[16384];
 static void log_hook(int level, const char *line)
 {
@@ -1399,6 +1771,7 @@ static void setup(void)
     g_file_loads = 0;
     g_register_rc = g_address_rc = 0;
     g_registered = g_unregistered = g_addressed = g_frames = g_dones = 0;
+    g_stamp = 0;
     memset(g_address, 0, 6);
     g_ops = NULL;
     g_bad = 0;
@@ -1465,6 +1838,7 @@ static void hear_status(const uint8_t *frame, uint16_t len, uint16_t channel, ui
 {
     uint8_t *p = say(CMD_REPLY_RX_PHY, 0x80, 0, 68);
     p[1] = cfg_cnt;
+    w32(p + 4, g_stamp);
     w16(p + 22, channel);
     w32(p + 24 + 4, energy_a | (uint32_t)energy_b << 8);
     p = say(CMD_REPLY_RX_MPDU, 0x80, 0, 4 + len + 4u);
@@ -1597,9 +1971,9 @@ static void test_first_scan(void)
     run();
     EXPECT(g_frames == 1 && g_frame_len == 64 && memcmp(g_frame, f, 64) == 0);
     EXPECT(g_frame_channel == 6 && g_frame_rssi == -48);
-    /* A data frame of somebody's does not, nor a frame with a bad checksum, nor one that overran, nor one whose
-     * radio report is no report, nor one cut short. */
-    f[0] = 0x08;
+    /* A control frame does not, nor a frame with a bad checksum, nor one that overran, nor one whose radio report is
+     * no report, nor one cut short. */
+    f[0] = 0xb4;
     hear(f, n, 6, 40);
     f[0] = 0x80;
     hear_status(f, n, 6, 40, 0, 2, 0);
@@ -1737,7 +2111,9 @@ static void test_refused_files(void)
         { 11, "its commands have another layout" }, { 12, "its scan request has another size" },
         { 13, "its scan request has another size" }, { 14, "it does not say which radio it is for" },
         { 15, "a program of it is missing or malformed" }, { 16, "it expects set-up commands this driver does not send" },
-        { 17, "its scan request has another size" },
+        { 17, "its scan request has another size" }, { 18, "it expects of a join what this driver does not send" },
+        { 19, "it expects of a join what this driver does not send" }, { 20, "it expects of a join what this driver does not send" },
+        { 21, "it expects of a join what this driver does not send" },
     };
     if (g_real_file)
         return;
@@ -1761,7 +2137,11 @@ static void test_refused_files(void)
         case 14: F.phy_sku = 0; break;
         case 15: F.regular_len[1] = 196609; break;   /* a section larger than any piece of this chip's memory */
         case 16: F.capa1 |= 1u << (48 - 32); break;
-        default: F.probe_max = 0x201; break;
+        case 17: F.probe_max = 0x201; break;
+        case 18: F.capa1 |= 1u << (39 - 32); break;
+        case 19: F.capa1 |= 1u << (40 - 32); break;
+        case 20: F.capa1 |= 1u << (44 - 32); break;
+        default: F.api1 |= 1u << (38 - 32); break;
         }
         file_make();
         file_view();
@@ -1863,9 +2243,9 @@ static void test_start_failures(void)
 static void test_death(void)
 {
     static const struct { uint32_t bit; const char *line; } cases[] = {
-        { INT_BIT_SW_ERR, "the firmware reports an error; the next scan starts the chip again" },
-        { INT_BIT_HW_ERR, "the chip reports a hardware error; the next scan starts the chip again" },
-        { INT_BIT_RF_KILL, "the radio was switched off; the next scan starts the chip again" },
+        { INT_BIT_SW_ERR, "the firmware reports an error; the next scan or join starts the chip again" },
+        { INT_BIT_HW_ERR, "the chip reports a hardware error; the next scan or join starts the chip again" },
+        { INT_BIT_RF_KILL, "the radio was switched off; the next scan or join starts the chip again" },
     };
     for (unsigned i = 0; i < 3; i++) {
         setup();
@@ -1922,13 +2302,13 @@ static void test_death(void)
  * with the errno, and nothing is left. */
 static void test_probe_failures(void)
 {
-    for (long at = 1; at <= 56; at++) {
+    for (long at = 1; at <= 58; at++) {
         setup();
         g_alloc_fail_at = at;
         int rc = probe();
-        EXPECT(rc == (at <= 55 ? -ENOMEM : 0));
+        EXPECT(rc == (at <= 57 ? -ENOMEM : 0));
         if (rc == 0) {
-            EXPECT(g_dma_allocs == 55);   /* 8 pieces, 16 of receive buffers, 31 rings */
+            EXPECT(g_dma_allocs == 57);   /* 8 pieces, 16 of receive buffers, 31 rings, 2 of frames out */
             teardown();
             continue;
         }
@@ -2082,9 +2462,662 @@ static void test_remove(void)
     keep_state();
     g_driver->remove(&g_pdev);
     EXPECT(g_unregistered == 1 && g_dma_retained && logged("retaining DMA memory"));
-    EXPECT(g_dma_live == 55 && !S.msi_enabled && g_pdev.dev.drvdata == NULL && g_bad == 0);
+    EXPECT(g_dma_live == 57 && !S.msi_enabled && g_pdev.dev.drvdata == NULL && g_bad == 0);
     release_kept();
     iwm_module_shutdown();
+}
+
+
+/* ---- a network ---- */
+
+static const uint8_t AP[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+static struct wlan_join g_join;
+
+/* A network of the low band: channel 6, 802.11b's rates basic, short preamble and short slot. */
+static void net_low(void)
+{
+    static const uint8_t rates[12] = { 0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36, 48, 72, 96, 108 };
+    memset(&g_join, 0, sizeof(g_join));
+    memcpy(g_join.bssid, AP, 6);
+    g_join.channel = 6;
+    g_join.interval = 100;
+    g_join.capability = 0x0431;
+    g_join.nrates = 12;
+    memcpy(g_join.rates, rates, 12);
+}
+/* One of the high band: channel 36, 6, 12 and 24 Mb/s basic, and one rate (1 Mb/s) that band does not have. */
+static void net_high(void)
+{
+    static const uint8_t rates[9] = { 0x82, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108 };
+    memset(&g_join, 0, sizeof(g_join));
+    memcpy(g_join.bssid, AP, 6);
+    g_join.bssid[5] = 0x66;
+    g_join.channel = 36;
+    g_join.band = 1;
+    g_join.interval = 200;
+    g_join.capability = 0x0011;
+    g_join.nrates = 9;
+    memcpy(g_join.rates, rates, 9);
+}
+static int join(void) { return g_ops->join(g_arg, &g_join); }
+static int assoc(uint16_t aid)
+{
+    struct wlan_assoc a = { .aid = aid };
+    return g_ops->assoc(g_arg, &a);
+}
+static int send(const uint8_t *f, uint32_t n) { return g_ops->tx(g_arg, f, n); }
+
+/* The commands the firmware took since `from`, against a list. */
+static bool log_since(unsigned from, const uint16_t *want, unsigned n)
+{
+    if (S.nlog == from + n && memcmp(S.log + from, want, n * sizeof(want[0])) == 0)
+        return true;
+    fprintf(stderr, "iwm sim: %u commands since:", S.nlog - from);
+    for (unsigned i = from; i < S.nlog; i++)
+        fprintf(stderr, " %x", S.log[i]);
+    fprintf(stderr, "\n");
+    return false;
+}
+#define LOG_SINCE(from, ...) log_since(from, (const uint16_t[]){ __VA_ARGS__ }, sizeof((const uint16_t[]){ __VA_ARGS__ }) / 2)
+
+/* A beacon of `bssid`'s with the access point's clock and, with a `period`, its DTIM. */
+static uint16_t beacon_of(uint8_t *f, const uint8_t *bssid, uint64_t tsf, uint8_t count, uint8_t period)
+{
+    static const uint8_t ies[] = { 0, 4, 't', 'e', 's', 't', 1, 4, 0x82, 0x84, 0x8b, 0x96, 3, 1, 6 };
+    uint16_t n = 0;
+    memset(f, 0, 36);
+    f[0] = 0x80;
+    memset(f + 4, 0xff, 6);
+    memcpy(f + 10, bssid, 6);
+    memcpy(f + 16, bssid, 6);
+    memcpy(f + 24, &tsf, 8);
+    w16(f + 32, 100);
+    w16(f + 34, 0x0431);
+    n = 36;
+    memcpy(f + n, ies, sizeof(ies));
+    n += sizeof(ies);
+    if (period != 0) {
+        f[n++] = 5;
+        f[n++] = 4;
+        f[n++] = count;
+        f[n++] = period;
+        f[n++] = 0;
+        f[n++] = 0;
+    }
+    return n;
+}
+
+/* A frame of the station's own (`fc0`: 0xb0 authentication, 0x00 association request ...) or of data to the access
+ * point, `len` bytes with a body that counts up. */
+static uint32_t frame_out(uint8_t *f, uint8_t fc0, uint8_t fc1, uint32_t len, uint8_t seed)
+{
+    for (uint32_t i = 0; i < len; i++)
+        f[i] = (uint8_t)(seed + i * 7);
+    f[0] = fc0;
+    f[1] = fc1;
+    memcpy(f + 4, g_join.bssid, 6);
+    memcpy(f + 10, g_mac, 6);
+    memcpy(f + 16, g_join.bssid, 6);
+    return len;
+}
+
+/* The chip started and idle: a scan that ended. */
+static void started(void)
+{
+    EXPECT(probe() == 0 && scan() == 0);
+    scan_end();
+    run();
+    EXPECT(g_dones == 1 && g_done_status == 0 && g_bad == 0);
+}
+
+/* Joined and associated on the low band's network: the access point's beacon says DTIM in one beacon, every third. */
+static void joined(void)
+{
+    uint8_t f[128];
+    net_low();
+    EXPECT(join() == 0);
+    g_stamp = 5000000;
+    hear_status(f, beacon_of(f, AP, 0x1234567890ull, 1, 3), 6, 50, 0, 3, 0);
+    EXPECT(assoc(5) == 0);
+    EXPECT(g_bad == 0 && S.net.assoc && S.net.quota == 128);
+}
+
+/* The firmware knows of no network, and the radio is back where a scan left it. */
+static void check_left(void)
+{
+    EXPECT(!S.net.mac && !S.net.bound && !S.net.sta && !S.net.draining && !S.net.te && S.net.held == 0);
+    EXPECT(S.net.channel == 1 && S.net.band == 1);
+}
+
+/* A network joined, used and left: every command the firmware is given, in iwm(4)'s order, and every frame. */
+static void test_join(void)
+{
+    setup();
+    EXPECT(probe() == 0);
+    net_low();
+    /* The join starts the chip, as a scan does, and tells the layer the address. */
+    EXPECT(join() == 0);
+    EXPECT(g_bad == 0 && g_file_loads == 1 && S.starts[2] == 1 && g_addressed == 1 && memcmp(g_address, g_mac, 6) == 0);
+    unsigned n0 = S.nlog - 6;
+    EXPECT(LOG_SINCE(n0, CMD_PHY_CONTEXT, CMD_MAC_CONTEXT, CMD_BINDING_CONTEXT, CMD_ADD_STA, CMD_LQ, CMD_TIME_EVENT));
+    /* The radio on the network's channel; this station there, not associated, every beacon passed up; the rates
+     * an acknowledgement may come at: 802.11b's four, and 6 Mb/s. */
+    EXPECT(S.net.channel == 6 && S.net.band == 1 && S.net.mac && S.net.bound && S.net.sta && !S.net.assoc);
+    const uint8_t *m = S.net.mac_cmd;
+    EXPECT(r32(m + 4) == 1 && memcmp(m + 24, AP, 6) == 0 && r32(m + 32) == 0xf && r32(m + 36) == 0x1);
+    EXPECT(r32(m + 44) == 0x20 && r32(m + 48) == 0x10 && r32(m + 52) == 0x44);
+    EXPECT(memcmp(S.net.sta_addr, AP, 6) == 0);
+    /* Until the access point took the station every frame goes at the lowest basic rate: 1 Mb/s, antenna A. */
+    for (unsigned i = 0; i < 16; i++)
+        EXPECT(S.net.lq[i] == 0x420a);
+    /* Two beacons' time to join in, starting within half a beacon. */
+    EXPECT(S.net.te && S.net.te_delay == 50 && S.net.te_duration == 200 && S.net.te_adds == 1);
+    EXPECT((S.gp & GP_MAC_ACCESS_REQ) == 0);
+
+    /* The station's own frames: acknowledged, numbered by the firmware, at the basic rate, three tries. */
+    uint8_t f[1700], b[128];
+    uint32_t n = frame_out(f, 0xb0, 0, 30, 1);
+    EXPECT(send(f, n) == 0);
+    EXPECT(S.nsent == 1 && S.sent.len == 30 && memcmp(S.sent.frame, f, 30) == 0);
+    EXPECT(S.sent.flags == (0x1000 | 0x2000 | 0x8) && S.sent.rate == 0x420a && S.sent.tid == 8 && S.sent.retries == 3 &&
+           S.sent.pm == 2);
+    run();
+    n = frame_out(f, 0x00, 0, 77, 2);   /* an association request: the firmware stays awake longer for its answer */
+    EXPECT(send(f, n) == 0 && S.nsent == 2 && S.sent.len == 77 && memcmp(S.sent.frame, f, 77) == 0 && S.sent.pm == 3);
+    n = frame_out(f, 0x40, 0, 24, 3);   /* to everyone, and nothing but a header: not acknowledged, two buffers */
+    memset(f + 4, 0xff, 6);
+    EXPECT(send(f, n) == 0 && S.nsent == 3 && S.sent.len == 24 && S.sent.flags == (0x1000 | 0x2000));
+    run();
+    EXPECT(g_bad == 0 && S.net.held == 0 && S.net.ssn == 3);
+
+    /* What the access point sends comes up: its answer, and its beacons, which the driver reads too. */
+    unsigned frames = g_frames;
+    n = frame_out(f, 0x10, 0, 40, 4);
+    hear(f, (uint16_t)n, 6, 44);
+    run();
+    EXPECT(g_frames == frames + 1 && g_frame_len == 40 && memcmp(g_frame, f, 40) == 0 && g_frame_rssi == -44);
+    g_stamp = 5000000;
+    hear_status(b, beacon_of(b, AP, 0x1234567890ull, 1, 3), 6, 50, 0, 3, 0);
+
+    /* The access point took the station: told to the firmware with the next DTIM's time by the chip's clock and by
+     * the access point's, then how the station listens, all of the radio's time, and the rates from 54 Mb/s down. */
+    n0 = S.nlog;
+    EXPECT(assoc(5) == 0);
+    EXPECT(g_bad == 0);
+    EXPECT(LOG_SINCE(n0, CMD_ADD_STA, CMD_MAC_CONTEXT, CMD_SF_CFG, CMD_MCAST_FILTER, CMD_POWER_TABLE, CMD_MAC_PM_POWER_TABLE,
+                     CMD_TIME_QUOTA, CMD_LQ));
+    EXPECT(S.net.assoc && S.net.mcast && S.net.sf_state == 1 && S.net.keep_alive == 25 && S.net.quota == 128);
+    m = S.net.mac_cmd;
+    EXPECT(r32(m + 4) == 2 && r32(m + 52) == 0x4 && r32(m + 100) == 1 && r32(m + 104) == 5000000 + 102400);
+    EXPECT(r32(m + 108) == 0x34567890u + 102400 && r32(m + 112) == 0x12 && r32(m + 116) == 100 && r32(m + 120) == 42949672);
+    EXPECT(r32(m + 124) == 300 && r32(m + 128) == 14316557 && r32(m + 132) == 10 && r32(m + 136) == 5 && r32(m + 140) == 5000000);
+    /* Down by speed: 11 Mb/s, which is in the table before 6, is tried between 12 and 9, not after 6. */
+    static const uint32_t down[16] = { 0x4003, 0x4001, 0x400b, 0x4009, 0x4007, 0x4005, 0x426e, 0x400f,
+                                       0x400d, 0x4237, 0x4214, 0x420a, 0x420a, 0x420a, 0x420a, 0x420a };
+    EXPECT(memcmp(S.net.lq, down, sizeof(down)) == 0);
+
+    /* Data to the access point goes by the table of rates, seven tries; a frame with a QoS field keeps its own
+     * number and has its header padded to a multiple of four for the chip, which the air never sees. */
+    n = frame_out(f, 0x88, 0x41, 26 + 90, 5);
+    EXPECT(send(f, n) == 0 && S.nsent == 4 && S.sent.len == 116 && memcmp(S.sent.frame, f, 116) == 0);
+    EXPECT(S.sent.flags == (0x1000 | 0x8 | 0x10 | 0x100000) && S.sent.rate == 0 && S.sent.tid == 0 && S.sent.retries == 7 &&
+           S.sent.pm == 0);
+    n = frame_out(f, 0x08, 0x41, 24 + 1500, 6);
+    EXPECT(send(f, n) == 0 && S.nsent == 5 && S.sent.len == 1524 && memcmp(S.sent.frame, f, 1524) == 0);
+    EXPECT(S.sent.flags == (0x1000 | 0x2000 | 0x8 | 0x10));
+    run();
+    /* Data comes up as it came, still encrypted; what is no frame for a station does not. */
+    frames = g_frames;
+    n = frame_out(f, 0x88, 0x42, 26 + 300, 7);
+    hear(f, (uint16_t)n, 6, 47);
+    run();
+    EXPECT(g_frames == frames + 1 && g_frame_len == 326 && memcmp(g_frame, f, 326) == 0);
+    f[0] = 0xd4;
+    hear(f, 10, 6, 47);
+    run();
+    EXPECT(g_frames == frames + 1 && g_bad == 0);
+
+    /* A scan while joined leaves the network for a short while at a time, and asks on no channel. */
+    EXPECT(scan() == 0 && S.scanning && g_bad == 0);
+    scan_end();
+    run();
+    EXPECT(scan_named("test") == 0 && g_bad == 0);
+    EXPECT(join() == -EBUSY);
+    scan_end();
+    run();
+    /* The time asked for to join in ends by itself. */
+    uint8_t *p = say(CMD_TIME_EVENT_NOTIFICATION, 0x80, 0, 24);
+    w32(p + 8, S.net.te_uid + 1);   /* somebody else's: not this one's end */
+    w32(p + 16, 2);
+    p = say(CMD_TIME_EVENT_NOTIFICATION, 0x80, 0, 24);
+    w32(p + 8, S.net.te_uid);
+    w32(p + 16, 1);                 /* its start */
+    run();
+    p = say(CMD_TIME_EVENT_NOTIFICATION, 0x80, 0, 24);
+    w32(p + 8, S.net.te_uid);
+    w32(p + 16, 2);
+    S.net.te = false;
+    run();
+
+    /* Leaving: everything taken back in the reverse order; the time, which ended, is not given back twice. */
+    n0 = S.nlog;
+    g_ops->leave(g_arg);
+    EXPECT(g_bad == 0);
+    EXPECT(LOG_SINCE(n0, CMD_SF_CFG, CMD_BEACON_FILTERING, CMD_TIME_QUOTA, CMD_MAC_CONTEXT, CMD_ADD_STA, CMD_TXPATH_FLUSH,
+                     CMD_ADD_STA, CMD_REMOVE_STA, CMD_BINDING_CONTEXT, CMD_MAC_CONTEXT, CMD_PHY_CONTEXT));
+    check_left();
+    EXPECT(S.net.sf_state == 3 && S.net.quota == 0 && S.net.te_removes == 0 && S.net.flushes == 1);
+    n = frame_out(f, 0x08, 0x41, 100, 8);
+    EXPECT(send(f, n) == -ENOTCONN && assoc(5) == -ENOTCONN && S.nsent == 5);
+    /* Leaving again is nothing; a scan goes as before, and the same network can be joined again. */
+    n0 = S.nlog;
+    g_ops->leave(g_arg);
+    EXPECT(S.nlog == n0);
+    EXPECT(scan_named("test") == 0 && g_bad == 0);
+    scan_end();
+    run();
+    joined();
+    n = frame_out(f, 0x08, 0x41, 100, 9);
+    EXPECT(send(f, n) == 0 && S.nsent == 6);
+    run();
+    EXPECT(S.program == 2 && S.starts[2] == 1 && g_bad == 0);
+    teardown();
+}
+
+/* What is no network to join, when there is none to send to, and the other band. */
+static void test_join_refused(void)
+{
+    setup();
+    EXPECT(probe() == 0);
+    /* Before anything: nothing to associate with, to send to or to leave, and none of it starts the chip. */
+    uint8_t f[256], b[128];
+    net_low();
+    uint32_t n = frame_out(f, 0xb0, 0, 30, 1);
+    EXPECT(assoc(1) == -ENOTCONN && send(f, n) == -ENOTCONN);
+    g_ops->leave(g_arg);
+    EXPECT(S.program == 0 && g_file_loads == 0 && S.ncommands == 0);
+    /* Beacons closer than the firmware survives; no rate the driver knows; more rates than there are. */
+    g_join.interval = 15;
+    EXPECT(join() == -EINVAL);
+    net_low();
+    g_join.nrates = 2;
+    g_join.rates[0] = 0xff;
+    g_join.rates[1] = 3;
+    EXPECT(join() == -EINVAL);
+    net_low();
+    g_join.nrates = 17;
+    EXPECT(join() == -EINVAL);
+    EXPECT(!S.net.mac && g_bad == 0 && send(f, n) == -ENOTCONN);
+    /* While the chip scans. */
+    EXPECT(scan() == 0);
+    net_low();
+    EXPECT(join() == -EBUSY && !S.net.mac);
+    scan_end();
+    run();
+
+    /* The high band: no 802.11b there, whatever the access point lists; 6, 12 and 24 Mb/s acknowledge; short slots
+     * always. Frames go at 6 Mb/s until the station is taken. */
+    net_high();
+    unsigned n0 = S.nlog;
+    EXPECT(join() == 0 && g_bad == 0);
+    EXPECT(LOG_SINCE(n0, CMD_PHY_CONTEXT, CMD_MAC_CONTEXT, CMD_BINDING_CONTEXT, CMD_ADD_STA, CMD_LQ, CMD_TIME_EVENT));
+    const uint8_t *m = S.net.mac_cmd;
+    EXPECT(S.net.channel == 36 && S.net.band == 0 && memcmp(m + 24, g_join.bssid, 6) == 0);
+    EXPECT(r32(m + 32) == 0x1 && r32(m + 36) == 0x25 && r32(m + 44) == 0 && r32(m + 48) == 0x10);
+    for (unsigned i = 0; i < 16; i++)
+        EXPECT(S.net.lq[i] == 0x400d);
+    EXPECT(S.net.te_delay == 100 && S.net.te_duration == 400);
+    n = frame_out(f, 0xb0, 0, 30, 2);
+    EXPECT(send(f, n) == 0 && S.sent.rate == 0x400d);
+    run();
+
+    /* No beacon comes after the access point took the station: the firmware is not told half of it. One without a
+     * DTIM is none, nor is another network's. */
+    n0 = S.nlog;
+    uint64_t slept = g_slept_ns;
+    EXPECT(assoc(7) == -ETIMEDOUT && S.nlog == n0 && g_slept_ns - slept >= 1000000000ull);
+    EXPECT(logged("no beacon of the access point's came after it took the station"));
+    hear(b, beacon_of(b, g_join.bssid, 1, 0, 0), 36, 60);
+    hear(b, beacon_of(b, AP, 1, 0, 2), 36, 60);
+    EXPECT(assoc(7) == -ETIMEDOUT && S.nlog == n0);
+    /* A weak one: the rates begin low. Its DTIM is now (count 0), every beacon. */
+    g_stamp = 777;
+    hear(b, beacon_of(b, g_join.bssid, 0xfffffffffff0ull, 0, 1), 36, 80);
+    EXPECT(assoc(7) == 0 && g_bad == 0);
+    m = S.net.mac_cmd;
+    EXPECT(r32(m + 104) == 777 && r32(m + 108) == 0xfffffff0u && r32(m + 112) == 0xffff && r32(m + 116) == 200 &&
+           r32(m + 124) == 200 && r32(m + 136) == 7 && r32(m + 140) == 777);
+    static const uint32_t slow[16] = { 0x4005, 0x400f, 0x400d, 0x400d, 0x400d, 0x400d, 0x400d, 0x400d,
+                                       0x400d, 0x400d, 0x400d, 0x400d, 0x400d, 0x400d, 0x400d, 0x400d };
+    EXPECT(memcmp(S.net.lq, slow, sizeof(slow)) == 0);
+    /* Three DTIMs are less than 25 seconds here too. */
+    EXPECT(S.net.keep_alive == 25);
+
+    /* A join over a join leaves the first: the firmware is told so, then of the second. The time asked for the
+     * first, which did not end (another's end, and its own start, are not its end), is given back. */
+    uint8_t *te = say(CMD_TIME_EVENT_NOTIFICATION, 0x80, 0, 24);
+    w32(te + 8, S.net.te_uid + 1);
+    w32(te + 16, 2);
+    te = say(CMD_TIME_EVENT_NOTIFICATION, 0x80, 0, 24);
+    w32(te + 8, S.net.te_uid);
+    w32(te + 16, 1);
+    run();
+    net_low();
+    n0 = S.nlog;
+    EXPECT(join() == 0 && g_bad == 0);
+    EXPECT(LOG_SINCE(n0, CMD_SF_CFG, CMD_BEACON_FILTERING, CMD_TIME_QUOTA, CMD_MAC_CONTEXT, CMD_TIME_EVENT, CMD_ADD_STA,
+                     CMD_TXPATH_FLUSH, CMD_ADD_STA, CMD_REMOVE_STA, CMD_BINDING_CONTEXT, CMD_MAC_CONTEXT, CMD_PHY_CONTEXT,
+                     CMD_PHY_CONTEXT, CMD_MAC_CONTEXT, CMD_BINDING_CONTEXT, CMD_ADD_STA, CMD_LQ, CMD_TIME_EVENT));
+    EXPECT(S.net.te_removes == 1 && S.net.channel == 6 && memcmp(S.net.mac_cmd + 24, AP, 6) == 0 && !S.net.assoc);
+    /* The first network's beacon is no longer this one's. */
+    static const uint8_t first[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x66 };
+    hear(b, beacon_of(b, first, 1, 0, 1), 6, 60);
+    n0 = S.nlog;
+    EXPECT(assoc(9) == -ETIMEDOUT && S.nlog == n0);
+    teardown();
+}
+
+/* The queue of frames: no more than the ring holds, every place used again, reports that come late, together or
+ * not at all, and frames that are none. */
+static void test_frames(void)
+{
+    setup();
+    started();
+    joined();
+    uint8_t f[1700];
+    uint32_t n = frame_out(f, 0x08, 0x41, 200, 1);
+    /* The chip holds on to what it is given: after 224 frames no more are taken. */
+    S.tx_hold = true;
+    for (unsigned i = 0; i < 224; i++)
+        EXPECT(send(f, n) == 0);
+    EXPECT(send(f, n) == -ENOBUFS && send(f, n) == -ENOBUFS && S.nsent == 224 && S.net.held == 224);
+    /* One report frees one place. */
+    tx_reports_some(1, 1);
+    run();
+    EXPECT(send(f, n) == 0 && send(f, n) == -ENOBUFS);
+    while (S.net.held != 0) {
+        tx_reports_some(1, 100);
+        run();
+    }
+    S.tx_hold = false;
+    /* Round the ring more than twice, a frame of another length each time. */
+    for (unsigned i = 0; i < 600; i++) {
+        n = frame_out(f, 0x08, 0x41, 24 + i, (uint8_t)i);
+        EXPECT(send(f, n) == 0 && S.sent.len == 24 + i && memcmp(S.sent.frame, f, n) == 0);
+        tick();
+    }
+    run();
+    EXPECT(S.nsent == 825 && g_bad == 0);
+    /* A place the firmware is through with is marked so in the scheduler's table, its copy too. */
+    const uint8_t *bc = bus((uint64_t)*prph(SCD_DRAM_BASE_ADDR) << 10, 31 * 640);
+    unsigned last = (S.net.tx_read - 1) & 255;
+    EXPECT(bc != NULL && r16(bc + 5 * 640 + last * 2) == 1 && r16(bc + 5 * 640 + 3 * 2) == 1 && r16(bc + 5 * 640 + 259 * 2) == 1);
+    /* A frame given up frees its place like one sent; so does one whose report never came, with the next report. */
+    S.tx_fail_nth = 1;
+    EXPECT(send(f, n) == 0);
+    run();
+    S.tx_quiet_nth = 1;
+    EXPECT(send(f, n) == 0);
+    run();
+    EXPECT(send(f, n) == 0);
+    run();
+    S.tx_hold = true;
+    unsigned took = 0;
+    while (took < 300 && send(f, n) == 0)
+        took++;
+    EXPECT(took == 224 && g_bad == 0);
+
+    /* Leaving with frames still in the chip: they are waited for, then flushed, and only then does the station go. */
+    uint64_t slept = g_slept_ns;
+    g_ops->leave(g_arg);
+    EXPECT(g_bad == 0 && g_slept_ns - slept >= 300000000ull && S.net.flushes == 1 && S.net.removes == 1);
+    check_left();
+    S.tx_hold = false;
+    joined();
+    for (unsigned i = 0; i < 300; i++) {
+        EXPECT(send(f, n) == 0);
+        tick();
+    }
+    run();
+
+    /* What is no frame: shorter than a header, longer than the longest, a control frame, shorter than its own
+     * header. The longest goes; so do four addresses, with and without a QoS field. */
+    unsigned sent = S.nsent;
+    n = frame_out(f, 0x08, 0x41, 23, 1);
+    EXPECT(send(f, n) == -EMSGSIZE);
+    n = frame_out(f, 0x08, 0x41, 1601, 1);
+    EXPECT(send(f, n) == -EMSGSIZE);
+    n = frame_out(f, 0xb4, 0, 30, 1);
+    EXPECT(send(f, n) == -EINVAL);
+    n = frame_out(f, 0x88, 0x41, 25, 1);
+    EXPECT(send(f, n) == -EINVAL);
+    n = frame_out(f, 0x08, 0x43, 29, 1);
+    EXPECT(send(f, n) == -EINVAL && S.nsent == sent);
+    n = frame_out(f, 0x08, 0x41, 1600, 2);
+    EXPECT(send(f, n) == 0 && S.sent.len == 1600 && memcmp(S.sent.frame, f, 1600) == 0);
+    tick();
+    n = frame_out(f, 0x08, 0x43, 30 + 50, 3);
+    EXPECT(send(f, n) == 0 && S.sent.len == 80 && memcmp(S.sent.frame, f, 80) == 0 &&
+           S.sent.flags == (0x1000 | 0x2000 | 0x8 | 0x10 | 0x100000));
+    tick();
+    n = frame_out(f, 0x88, 0x43, 32 + 50, 4);
+    EXPECT(send(f, n) == 0 && S.sent.len == 82 && memcmp(S.sent.frame, f, 82) == 0 && S.sent.flags == (0x1000 | 0x8 | 0x10));
+    tick();
+    n = frame_out(f, 0x88, 0x41, 26, 5);   /* a QoS frame with no body: two buffers, the padding in the second */
+    EXPECT(send(f, n) == 0 && S.sent.len == 26 && memcmp(S.sent.frame, f, 26) == 0);
+    run();
+    EXPECT(S.nsent == sent + 4 && g_bad == 0);
+    /* Removed with frames in the chip: nothing is left behind. */
+    S.tx_hold = true;
+    EXPECT(send(f, n) == 0 && send(f, n) == 0);
+    teardown();
+}
+
+/* The firmware does not answer a step of a join, of an association or of a leave, or says no where its answer is
+ * read. */
+static void test_join_failures(void)
+{
+    /* A step of a join fails where iwm(4)'s does: a command that is not answered, and the two answers it reads,
+     * the binding's and the station's, when they are marked as failed or say no. */
+    static const struct { uint16_t lose, fail; uint32_t binding, sta; int rc; } joins[] = {
+        { CMD_PHY_CONTEXT, 0, 0, 0, -ETIMEDOUT }, { CMD_MAC_CONTEXT, 0, 0, 0, -ETIMEDOUT },
+        { CMD_BINDING_CONTEXT, 0, 0, 0, -ETIMEDOUT }, { CMD_ADD_STA, 0, 0, 0, -ETIMEDOUT },
+        { 0, CMD_BINDING_CONTEXT, 0, 0, -EIO }, { 0, CMD_ADD_STA, 0, 0, -EIO }, { 0, 0, 1, 0, -EIO }, { 0, 0, 0, 2, -EIO },
+    };
+    for (unsigned i = 0; i < sizeof(joins) / sizeof(joins[0]); i++) {
+        setup();
+        started();
+        net_low();
+        S.lose_cmd = joins[i].lose;
+        S.fail_cmd = joins[i].fail;
+        S.binding_status = joins[i].binding;
+        S.sta_status = joins[i].sta;
+        S.lose_seen = S.fail_seen = 0;
+        /* Whatever the firmware had been told is taken back, and the chip goes on running. */
+        EXPECT(join() == joins[i].rc);
+        EXPECT(logged("the firmware did not take the network"));
+        S.lose_cmd = S.fail_cmd = 0;
+        S.binding_status = S.sta_status = 0;
+        uint8_t f[64];
+        uint32_t n = frame_out(f, 0xb0, 0, 30, 1);
+        EXPECT(send(f, n) == -ENOTCONN && S.nsent == 0);
+        if (S.program == 2) {
+            EXPECT(!S.net.mac && !S.net.bound && !S.net.sta && g_bad == 0);
+        } else {
+            /* Taking it back failed too (the same command again): the chip was stopped. */
+            EXPECT(logged("the firmware did not let go of the network"));
+            check_stopped();
+        }
+        EXPECT(join() == 0 && g_bad == 0 && S.net.sta && send(f, n) == 0);
+        run();
+        teardown();
+    }
+    /* Where iwm(4) goes on, so does this driver: an answer it does not read that is marked as failed, and the two
+     * commands it does not wait for (the rates, and the smart FIFO's setting at an association). */
+    static const struct { uint16_t mark, lose; const char *line; } on[] = {
+        { CMD_PHY_CONTEXT, 0, "the firmware marked command 0x8 as failed; going on" },
+        { CMD_MAC_CONTEXT, 0, "the firmware marked command 0x28 as failed; going on" },
+        { CMD_TIME_QUOTA, 0, "the firmware marked command 0x2c as failed; going on" },
+        { CMD_MCAST_FILTER, 0, "the firmware marked command 0xd0 as failed; going on" },
+        { 0, CMD_LQ, "going on without that answer, as iwm(4) does" },
+        { 0, CMD_SF_CFG, "going on without that answer, as iwm(4) does" },
+    };
+    for (unsigned i = 0; i < sizeof(on) / sizeof(on[0]); i++) {
+        setup();
+        started();
+        S.mark_cmd = on[i].mark;
+        S.mute_cmd = on[i].lose;
+        joined();
+        EXPECT(logged(on[i].line) && g_bad == 0);
+        S.mark_cmd = S.mute_cmd = 0;
+        g_ops->leave(g_arg);
+        EXPECT(g_bad == 0 && S.program == 2);
+        check_left();
+        teardown();
+    }
+    /* The time to join in is refused: iwm(4) goes on without it, and so does this driver. */
+    setup();
+    started();
+    net_low();
+    S.te_status = 1;
+    EXPECT(join() == 0 && g_bad == 0 && S.net.te_adds == 1 && !S.net.te);
+    EXPECT(logged("the firmware did not take the time to join in"));
+    g_ops->leave(g_arg);
+    EXPECT(S.net.te_removes == 0 && g_bad == 0);
+    check_left();
+    teardown();
+
+    static const struct { uint16_t lose, fail; int rc; } assocs[] = {
+        { CMD_ADD_STA, 0, -ETIMEDOUT }, { 0, CMD_ADD_STA, -EIO }, { CMD_MAC_CONTEXT, 0, -ETIMEDOUT },
+        { CMD_MCAST_FILTER, 0, -ETIMEDOUT }, { CMD_POWER_TABLE, 0, -ETIMEDOUT }, { CMD_MAC_PM_POWER_TABLE, 0, -ETIMEDOUT },
+        { CMD_TIME_QUOTA, 0, -ETIMEDOUT },
+    };
+    for (unsigned i = 0; i < sizeof(assocs) / sizeof(assocs[0]); i++) {
+        setup();
+        started();
+        net_low();
+        uint8_t b[128];
+        EXPECT(join() == 0);
+        hear(b, beacon_of(b, AP, 99, 0, 1), 6, 50);
+        S.lose_cmd = assocs[i].lose;
+        S.fail_cmd = assocs[i].fail;
+        S.lose_seen = S.fail_seen = 0;
+        EXPECT(assoc(3) == assocs[i].rc && logged("the firmware did not take the association"));
+        S.lose_cmd = S.fail_cmd = 0;
+        /* The layer leaves; whatever the firmware had been told of the association goes with the station. */
+        g_ops->leave(g_arg);
+        EXPECT(g_bad == 0 && S.program == 2);
+        check_left();
+        joined();
+        teardown();
+    }
+
+    static const struct { uint16_t cmd; unsigned after; } leaves[] = {
+        { CMD_TIME_QUOTA, 0 }, { CMD_MAC_CONTEXT, 0 }, { CMD_ADD_STA, 0 }, { CMD_TXPATH_FLUSH, 0 }, { CMD_ADD_STA, 1 },
+        { CMD_REMOVE_STA, 0 }, { CMD_BINDING_CONTEXT, 0 }, { CMD_MAC_CONTEXT, 1 }, { CMD_PHY_CONTEXT, 0 },
+    };
+    for (unsigned i = 0; i < sizeof(leaves) / sizeof(leaves[0]) + 1; i++) {
+        setup();
+        started();
+        joined();
+        uint8_t f[64];
+        uint32_t n = frame_out(f, 0x08, 0x41, 60, 1);
+        if (i < sizeof(leaves) / sizeof(leaves[0])) {
+            S.lose_cmd = leaves[i].cmd;
+            S.lose_after = leaves[i].after;
+            S.lose_seen = 0;
+        } else {
+            /* The flush is answered, and the chip keeps a frame all the same. */
+            S.tx_hold = true;
+            S.flush_keeps = true;
+            EXPECT(send(f, n) == 0);
+        }
+        /* A firmware that does not let go is stopped; the next join starts the chip again. */
+        unsigned starts = S.starts[2];
+        g_ops->leave(g_arg);
+        EXPECT(logged("the firmware did not let go of the network"));
+        check_stopped();
+        EXPECT(send(f, n) == -ENOTCONN && assoc(5) == -ENOTCONN);
+        S.lose_cmd = 0;
+        S.lose_after = 0;
+        S.tx_hold = S.flush_keeps = false;
+        joined();
+        EXPECT(S.starts[2] == starts + 1 && send(f, n) == 0 && g_bad == 0);
+        run();
+        teardown();
+    }
+
+    /* The chip dies while joined: nothing is sent, nothing is told to a firmware that is gone, and the next join
+     * starts from the beginning. */
+    setup();
+    started();
+    joined();
+    uint8_t f[64], b[128];
+    uint32_t n = frame_out(f, 0x08, 0x41, 60, 1);
+    cause(INT_BIT_SW_ERR);
+    run();
+    EXPECT(send(f, n) == -ENOTCONN && assoc(5) == -EIO);
+    unsigned commands = S.ncommands;
+    g_ops->leave(g_arg);
+    EXPECT(S.ncommands == commands);
+    S.nout = 0;
+    net_low();
+    EXPECT(join() == 0 && logged("starting the chip again") && S.starts[2] == 2 && g_bad == 0);
+    hear(b, beacon_of(b, AP, 5, 0, 2), 6, 50);
+    EXPECT(assoc(5) == 0 && send(f, n) == 0 && g_bad == 0);
+    run();
+    /* And dies while the layer waits for the beacon. */
+    net_low();
+    EXPECT(join() == 0);
+    cause(INT_BIT_HW_ERR);
+    EXPECT(assoc(5) == -EIO);
+    S.nout = 0;
+    /* Dead while joined, and the layer has not said to leave before the next scan or the next join: neither is a
+     * joined station's, since the firmware that knew the network is gone, and nothing is taken back from the new
+     * one that it was never told. */
+    net_low();
+    EXPECT(join() == 0);
+    hear(b, beacon_of(b, AP, 5, 0, 2), 6, 50);
+    EXPECT(assoc(5) == 0 && g_bad == 0);
+    cause(INT_BIT_SW_ERR);
+    run();
+    S.nout = 0;
+    EXPECT(scan() == 0 && g_bad == 0 && r32(S.scan_req + 16) == 0);
+    scan_end();
+    run();
+    net_low();
+    EXPECT(join() == 0 && g_bad == 0);
+    hear(b, beacon_of(b, AP, 5, 0, 2), 6, 50);
+    EXPECT(assoc(5) == 0 && g_bad == 0);
+    cause(INT_BIT_SW_ERR);
+    run();
+    S.nout = 0;
+    net_low();
+    unsigned before = S.ncommands;
+    EXPECT(join() == 0 && g_bad == 0 && S.ncommands > before);
+    S.nout = 0;
+    teardown();
+}
+
+/* What a beacon says is anybody's to say: the longest interval a network can announce, the highest DTIM count and
+ * period, and an access point's clock about to wrap. The sums the firmware is told wrap as iwm(4)'s do; done with
+ * checked arithmetic, the first of them is a kernel panic that any transmitter in range can cause. */
+static void test_beacon_extremes(void)
+{
+    uint8_t f[128];
+    setup();
+    EXPECT(probe() == 0);
+    net_low();
+    g_join.interval = 65535;
+    EXPECT(join() == 0 && g_bad == 0);
+    g_stamp = 0xfffffff0u;
+    hear_status(f, beacon_of(f, AP, 0xffffffffffffff00ull, 255, 255), 6, 50, 0, 3, 0);
+    EXPECT(assoc(5) == 0 && g_bad == 0 && S.net.assoc);
+    const uint8_t *m = S.net.mac_cmd;
+    const uint32_t off = (uint32_t)(255ull * 65535 * 1024);   /* 0xfbfc0400: what is left of it in 32 bits */
+    EXPECT(r32(m + 100) == 1 && r32(m + 104) == 0xfffffff0u + off && r32(m + 108) == 0xffffff00u + off);
+    EXPECT(r32(m + 112) == 0 && r32(m + 116) == 65535 && r32(m + 124) == 65535u * 255 && r32(m + 140) == 0xfffffff0u);
+    teardown();
 }
 
 static const struct host_test tests[] = {
@@ -2096,6 +3129,11 @@ static const struct host_test tests[] = {
     { "iwm: files that are refused", test_refused_files },
     { "iwm: failures while starting", test_start_failures },
     { "iwm: the chip dies", test_death },
+    { "iwm: a network joined, used and left", test_join },
+    { "iwm: joins that are refused, and the other band", test_join_refused },
+    { "iwm: the queue of frames", test_frames },
+    { "iwm: a step of a join that fails", test_join_failures },
+    { "iwm: a beacon whose numbers are the largest there are", test_beacon_extremes },
     { "iwm: where iwm(4) goes on", test_goes_on },
     { "iwm: failures in probe", test_probe_failures },
     { "iwm: remove", test_remove },
