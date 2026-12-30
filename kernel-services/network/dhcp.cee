@@ -1189,24 +1189,32 @@ unsafe fn stillStopping(cp: *mut Client, nif: *mut netif) -> bool {
 /// Safety: `nif` is a registered interface.
 @export("dhcp_client_stop")
 unsafe fn stop(nif: *mut netif) {
+    let _ = stopLeased(nif);
+}
+
+/// stop, and the address the client had leased when it stopped (0: none, or another caller stopped it). Read under the
+/// hold of the lock that sets `stopping`: a lease is bound under that lock and never after, so this is the last one.
+/// Safety: stop's.
+unsafe fn stopLeased(nif: *mut netif) -> u32 {
     let cp = clientOf(nif as *netif);
     if (cp.isNull()) {
-        return;
+        return 0;
     }
     var s = spin_lock_irqsave(lockOf(cp));
     let live = Ptr.toBorrowMut(cp);
     if (!live.in_use.loadWith(LoadOrdering.Relaxed) || live.nif as usize != nif as usize) {
         spin_unlock_irqrestore(lockOf(cp), s); // stopped since clientOf found it (and perhaps another's now)
-        return;
+        return 0;
     }
     if (live.stopping) {
         spin_unlock_irqrestore(lockOf(cp), s);
         while (stillStopping(cp, nif)) {
             thread_sleep_ns(STOP_POLL_NS);
         }
-        return;
+        return 0;
     }
     live.stopping = true;
+    let leased = live.addr;
     spin_unlock_irqrestore(lockOf(cp), s);
     // From here nothing queues the work: the timer callback and the kicks queue it under the lock and only while not
     // `stopping`. Work queued before runs, sees `stopping` and neither sends nor re-arms; after the barrier nothing
@@ -1226,6 +1234,7 @@ unsafe fn stop(nif: *mut netif) {
     spin_unlock_irqrestore(lockOf(cp), cs);
     spin_unlock_irqrestore(tableLock(), s);
     kobject_put(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject); // netif_put
+    return leased;
 }
 
 /// dhcp.h's dhcp_client_restart: netif_set_carrier(true)'s. The link that came may be another network's, where the
@@ -1234,14 +1243,10 @@ unsafe fn stop(nif: *mut netif) {
 /// Safety: `nif` is a registered interface; thread context, no lock held.
 @export("dhcp_client_restart")
 unsafe fn clientRestart(nif: *mut netif) -> bool {
-    let cp = clientOf(nif as *netif);
-    if (cp.isNull()) {
+    if (clientOf(nif as *netif).isNull()) {
         return false;
     }
-    let s = spin_lock_irqsave(lockOf(cp));
-    let leased = Ptr.toBorrow(cp as *Client).addr; // 0 while it has none
-    spin_unlock_irqrestore(lockOf(cp), s);
-    stop(nif);
+    let leased = stopLeased(nif);
     if (Ptr.toBorrow(nif as *netif).ip4.addr.loadWith(LoadOrdering.Relaxed) == leased) {
         netif_set_ipv4(nif, 0, 0, 0);
     }

@@ -41,6 +41,8 @@ scripts/publish-repo.py does) over HTTPS from 127.0.0.1 (the guest's
      rsync, turned on in its configuration: each rsync the host has (rsync,
      and macOS's openrsync) copies a tree there and back three times, with
      changes, `--delete` and `-z` between, and it is the same each time.
+     A key that is for its rsync in one folder copies there and back, and
+     gets neither out of the folder nor a command nor sftp.
      Then the package removed and dropbear back on port 22.
   q. `pkg install sqlite`; a database in write-ahead-log mode with an index
      and a full-text table, ten thousand rows written in one transaction,
@@ -600,6 +602,7 @@ def tree_of(d):
 
 def ceessh_rsync(work, b, port, until):
     """ceesshd's own rsync, with each rsync of the host: a tree there and back three times. Returns the clients' names.
+    Then the same in a login for one folder (ceessh_one_folder).
 
     The server walks a path one directory at a time, each opened with O_PATH (CeeSafe's library, where there is no
     openat2): the Linux personality refused that flag until 2026-12-26, and the upload ended at `/`."""
@@ -659,14 +662,71 @@ def ceessh_rsync(work, b, port, until):
         both(3, "-z")
         out = b.status(f"test ! -e /root/rs-{at}/d3 && test -f /root/rs-{at}/new && rm -r /root/rs-{at}", "crm")
         need(out, r"^crm=0$", f"what --delete took is gone there, and the tree removed ({who})")
+    ceessh_one_folder(work, b, port, tools)
     return " and ".join(who for _, who in tools)
+
+
+def ceessh_one_folder(work, b, port, tools):
+    """A key whose authorized_keys line gives it ceesshd's own rsync in one folder, and nothing else.
+
+    The folder is `/` for that login: a tree goes there and comes back, and the way out of it, by `..` and by a link, is
+    refused both ways, as are a command and sftp. ceessh keeps to the folder with the same walk as ceessh_rsync's."""
+    key = os.path.join(work, "id_folder")
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "one-folder", "-f", key], check=True)
+    with open(key + ".pub") as f:
+        pub = f.read().strip()
+    out = b.status("mkdir -p /root/one/sub /root/outside && echo kept > /root/outside/secret && "
+                   "ln -s /root/outside /root/one/way-out && "
+                   f"echo 'command=\"internal-rsync -d /root/one\",restrict {pub}' >> /root/.ssh/authorized_keys", "cone")
+    need(out, r"^cone=0$", "a folder and a key for it alone")
+    remote = shlex.join(ssh_base(work, port, True, "id_folder")[:-1])
+    src = os.path.join(work, "one")
+    os.makedirs(os.path.join(src, "deep"))
+    for name, n in (("a", 5), (os.path.join("deep", "b"), 150000)):
+        with open(os.path.join(src, name), "wb") as f:
+            f.write(os.urandom(n))
+
+    def rs(tool, *args):
+        p = subprocess.run([tool, "-e", remote, "-a", *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=240)
+        return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
+
+    for at, (tool, who) in enumerate(tools):
+        back = os.path.join(work, f"one-back-{at}")
+        for args in ((src + "/", f"root@127.0.0.1:/in-{at}/"), (f"root@127.0.0.1:/in-{at}/", back + "/")):
+            rc, said = rs(tool, *args)
+            if rc != 0:
+                raise Fail(f"one folder, {who} {' '.join(args)}: status {rc}: {said[-900:]}")
+        if tree_of(src) != tree_of(back):
+            raise Fail(f"one folder, {who}: what came back is not what was sent")
+        for n, out_of in enumerate(("/way-out/", "/../outside/")):
+            got = os.path.join(work, f"one-out-{at}-{n}")
+            rc, said = rs(tool, f"root@127.0.0.1:{out_of}", got + "/")
+            if rc == 0 or os.path.exists(os.path.join(got, "secret")):
+                raise Fail(f"one folder, {who}: a download from {out_of} was not refused: status {rc}: {said[-400:]}")
+            rc, said = rs(tool, src + "/", f"root@127.0.0.1:{out_of}")
+            if rc == 0:
+                raise Fail(f"one folder, {who}: an upload to {out_of} was not refused: {said[-400:]}")
+        out = b.status(f"test -f /root/one/in-{at}/deep/b && test \"$(ls /root/outside)\" = secret && "
+                       "test \"$(cat /root/outside/secret)\" = kept", "cin")
+        need(out, r"^cin=0$", f"the tree is in the folder, and nothing outside it changed ({who})")
+    rc, said = ssh_run(work, port, True, "echo one-folder-shell", key="id_folder")
+    if rc == 0 or re.search(r"^one-folder-shell$", said, re.M):
+        raise Fail(f"one folder: a command was not refused: status {rc}, {said[-300:]!r}")
+    batch = os.path.join(work, "one.batch")
+    with open(batch, "w") as f:
+        f.write("ls /\n")
+    rc, said = xfer(xfer_base("sftp", work, port, "id_folder") + ["-b", batch, "root@127.0.0.1"])
+    if rc == 0:
+        raise Fail(f"one folder: sftp was not refused: {said[-300:]!r}")
+    out = b.status("rm -r /root/one /root/outside", "coff")
+    need(out, r"^coff=0$", "the folder removed")
 
 
 def stage_ceessh(work, b, results, port):
     """t: ceesshd in sshd's place, with its host key; a login, its status, a terminal, scp, sftp and rsync; and back."""
     out = b.status("pkg install ceessh", "cinst")
     need(out, r"^cinst=0$", "pkg install ceessh")
-    need(out, r"^pkg: installing ceessh-0\.1\.6 \(\d+ files?\)$", "ceessh installed")
+    need(out, r"^pkg: installing ceessh-0\.1\.10 \(\d+ files?\)$", "ceessh installed")
     out = b.status("svc start ceesshd", "cstart")
     need(out, r"^cstart=0$", "svc start ceesshd")
 
@@ -758,7 +818,8 @@ def stage_ceessh(work, b, results, port):
                    f"and back byte for byte; 24000000 bytes to a program, intact ({len(adjusts)} window adjustments, the "
                    f"largest {max(adjusts, default=0)}); an endless program ended {cut:.1f} s after its reader went away; "
                    f"sftp's mkdir, rename, chmod, symlink, ls, df and rm; the target's own ssh over "
-                   f"loopback; its own rsync with {copied}: a tree there and back three times, the same; removed, and "
+                   f"loopback; its own rsync with {copied}: a tree there and back three times, the same; a key for one "
+                   f"folder copies there and back, and is refused the way out, a command and sftp; removed, and "
                    f"dropbear back on port 22")
 
 

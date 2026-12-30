@@ -1,17 +1,17 @@
 # ceessh, the ssh server written in CeeSafe (https://github.com/CeeSafe/ceessh;
 # ports/ceessh/README.md), as a package. Its source archive carries the C
-# that ceesafec generates, because ceessh needs a later ceesafec than the
-# kernel's pinned one (scripts/cee-gen.py), so this build is a C build, as
-# the other ports' are: static against the musl sysroot and compiler-rt
-# builtins the BusyBox port builds, through its cc wrapper. It links nothing
-# else: the cryptography is CeeSafe's too. The source archive is pinned by
-# version and SHA-256 and fetched once into $(PORTS_CACHE) through
-# scripts/fetch-pinned.py, from `dist/` in ceessh's repository, then
-# from this repository's pinned-sources release.
+# that ceesafec generates, because the kernel's pinned ceesafec
+# (scripts/cee-gen.py) was too old for ceessh when the port was made, so
+# this build is a C build, as the other ports' are: static against the musl
+# sysroot and compiler-rt builtins the BusyBox port builds, through its cc
+# wrapper. It links nothing else: the cryptography is CeeSafe's too. The
+# source archive is pinned by version and SHA-256 and fetched once into
+# $(PORTS_CACHE) through scripts/fetch-pinned.py, from `dist/` in ceessh's
+# repository, then from this repository's pinned-sources release.
 
-CEESSH_VERSION := 0.1.6
-CEESSH_SHA256  := 04622bdf528f02c30d7cb4ce9f4e5dcf67b01de3063514790d6fed42d324a9d3
-CEESSH_URL     := https://raw.githubusercontent.com/CeeSafe/ceessh/a06c3cc77ea04dba0218474382eb6c42446cadb5/dist/ceessh-$(CEESSH_VERSION).tar.gz
+CEESSH_VERSION := 0.1.10
+CEESSH_SHA256  := 188b3362ec82bcb5a302294326570bfc613d2faf58e405b04115a516c940aced
+CEESSH_URL     := https://raw.githubusercontent.com/CeeSafe/ceessh/a6231229b090f083ec7c46328ccb6e5e3bd29fc1/dist/ceessh-$(CEESSH_VERSION).tar.gz
 CEESSH_TAR     := $(PORTS_CACHE)/ceessh-$(CEESSH_VERSION).tar.gz
 
 # One build per architecture beside $(OUT), shared by the build variants.

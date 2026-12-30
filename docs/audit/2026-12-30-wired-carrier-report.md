@@ -27,11 +27,13 @@ rtnetlink's watchers that something had changed.
   again afterwards, under the lock that unregister marks the interface gone with.
 - An address set by hand while a DHCP client was still asking was cleared when the link returned. Only the lease's own
   address is given up now.
+- (The pull request's review.) A lease granted between the look at the client's address and its stop passed for an
+  address set by hand, and stayed. The address is read under the hold of the lock that stops the client.
 
 ## Tests
 
 - `test_netif`: a word told twice changes nothing and tells no watcher; an interface unregistered while its link comes.
-- `test_dhcp`: an address set by hand stays through a restart of the client.
+- `test_dhcp`: an address set by hand stays through a restart of the client; a lease granted during it does not.
 - The drivers' tests: what the stack was told at registration, with the link lost, with it back, and with no worker.
   `alx` has no such test, and QEMU has no such card.
 - `tools/wired-carrier-probe.py`: passes; `--old`, without the worker's call, `test_igb`'s check of the lost link fails.
