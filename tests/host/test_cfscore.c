@@ -65,8 +65,10 @@ _Static_assert(sizeof(struct cfs_super) <= 21 * 8 && sizeof(struct cfs_mac) <= 5
  * The number is the one recorded when CFS_VERSION became 16 (CFS-40, 2026-12-23), which changes what the rounds see
  * only where a version is compared with the newest the kernel reads, and in the line cosmofs_init logs, which names
  * that version and carries the marker cosmofs-format-max=16: with the constant and the line put back to 15 and nothing
- * else changed, the digest was still the C's (0x2756f4329f66990b). */
-#define CORE_DIGEST 0x2ce2aeb6ca7d0839ull
+ * else changed, the digest was still the C's (0x2756f4329f66990b).
+ * CFS-47 (2026-12-31) changed what the rounds see: the data's clock, which they set and note, the thread's rest, and a
+ * pass that holds each file until it has the next. */
+#define CORE_DIGEST 0xd509631a68d10194ull
 #define ROUNDS 6000u
 #define SEED 0xC05E0F5A2026C0DEull
 
@@ -208,6 +210,9 @@ static void (*g_entry)(void *);
 static void *g_arg;
 static unsigned g_sleeps;                 /* before the thread is told to stop */
 static bool g_thread_fail;
+static bool g_neighbour;
+static unsigned g_tries;                  /* commits asked for */
+static bool g_commit_fails;
 
 struct thread *thread_create(void (*entry)(void *arg), void *arg, const char *name, int priority)
 {
@@ -238,6 +243,8 @@ void thread_sleep_ns(uint64_t ns)
 {
     note(11, ns);
     g_now += ns;
+    if (g_neighbour)
+        g_fs->first_dirty_ns = 0;         /* another file's fsync committed meanwhile */
     if (g_sleeps == 0 || --g_sleeps == 0)
         __atomic_store_n(&g_fs->wb_stop, true, __ATOMIC_RELEASE);
 }
@@ -284,6 +291,14 @@ void vnode_put(struct vnode *vn)
     note(14, i);
 }
 
+static bool g_over;
+
+bool pagecache_dirty_over(void) { return g_over; }
+
+static unsigned g_syncs;                  /* files written back */
+static uint64_t g_sync_ns, g_commit_ns;   /* what one takes, and a commit */
+static bool g_sync_fails, g_pair;
+
 int pagecache_sync(struct vnode *vn)
 {
     unsigned i = (unsigned)(vn - g_vn);
@@ -293,7 +308,13 @@ int pagecache_sync(struct vnode *vn)
         note(16, 0);
         return -EIO;
     }
+    g_syncs++;
+    g_now += g_sync_ns;
+    if (g_sync_fails)
+        return -EIO;
     vn->pc.nr_dirty = 0;
+    if (g_pair && g_syncs < 100)          /* the other is dirty again before this one's lock is let go */
+        g_vn[i ^ 1].pc.nr_dirty = 1;
     return 0;
 }
 
@@ -730,6 +751,10 @@ int cfs_commit_ex(struct cfs *fs, bool *published)
 {
     EXPECT(g_mutexes > 0);
     note(58, fs->gen);
+    g_tries++;
+    g_now += g_commit_ns;
+    if (g_commit_fails)
+        return -EIO;
     if (chance(6)) {
         note(59, 0);
         return -EIO;
@@ -1010,7 +1035,8 @@ static void live_op(void)
         g_fs->first_dirty_ns = pick(2) ? 0 : g_now - pick(10) * 1000000000ull;
         g_fs->nr_dirty = pick(2) ? CFS_WB_DIRTY_BUFS : 0;
         g_fs->nr_pending = pick(2) ? CFS_WB_PENDING : 0;
-        g_mnt.cache_dirty = pick(2) ? CFS_WB_DIRTY_PAGES : 0;
+        g_mnt.cache_dirty = pick(2) ? CFS_WB_DIRTY_PAGES : pick(2);
+        g_fs->data_dirty_ns = pick(2) ? 0 : g_now - pick(10) * 1000000000ull;
         g_fs->failed = pick(6) == 0 ? -EIO : 0;
         g_fs->wb_enabled = pick(4) != 0;
         run_thread();
@@ -1024,6 +1050,7 @@ static void live_op(void)
     }
     note(91, (uint64_t)(int64_t)rc);
     note(92, g_fs->first_dirty_ns != 0);
+    note(98, g_fs->data_dirty_ns != 0);
     note(93, g_fs->free_blocks);
     note(94, g_fs->wb_commits);
     note(95, g_fs->mount_dirty_notes);
@@ -1162,11 +1189,92 @@ static void test_orphans_owed(void)
     EXPECT(g_finishes == g_owed - g_owed_kept);
 }
 
+static unsigned g_thread_syncs;           /* the files written back in thread_tries' polls */
+
+/* The commits the writeback thread asks for in `polls` polls, with `pages` dirty data pages and an empty transaction.
+ * At the last poll it has been told to stop, and asks for none. */
+static unsigned thread_tries(unsigned polls, uint64_t pages)
+{
+    g_faults = false;
+    g_thread_fail = false;
+    g_publish = true;
+    do {
+        unmount();
+        memset(&g_mnt, 0, sizeof(g_mnt));
+        vnodes();
+        devices();
+        mount_one();
+    } while (g_fs == NULL || g_fs->rdonly || !g_fs->wb_enabled);
+    cfs_note_dirty(g_fs);
+    EXPECT(g_thread != NULL);
+    g_fs->first_dirty_ns = 0;
+    g_fs->nr_dirty = 0;
+    g_fs->nr_pending = 0;
+    g_mnt.cache_dirty = pages;
+    for (unsigned b = 0; b < VNODE_HASH; b++)
+        list_init(&g_mnt.vnodes[b]);
+    for (unsigned i = 0; i < 2; i++) {    /* two files of one bucket */
+        g_vn[i].type = VNODE_REG;
+        g_vn[i].pc.nr_dirty = i == 0 || g_pair;
+        list_push_front(&g_mnt.vnodes[5], &g_vn[i].hash_link);
+    }
+    g_syncs = 0;
+    g_tries = 0;
+    g_sleeps = polls;
+    g_entry(g_arg);
+    unsigned tries = g_tries;
+    g_thread_syncs = g_syncs;
+    g_neighbour = g_commit_fails = g_sync_fails = g_pair = g_over = false;
+    g_sync_ns = g_commit_ns = 0;
+    g_mnt.cache_dirty = 0;
+    unmount();
+    return tries;
+}
+
+/* CF38: data alone is due by its age and by its amount, whoever else commits, and a failure is not tried at every
+ * poll. 50 ms a poll, 5 s an interval. */
+static void test_data_clock(void)
+{
+    g_rng = SEED + 5;
+    EXPECT(thread_tries(200, 0) == 0);
+    EXPECT(thread_tries(90, 1) == 0);
+    EXPECT(thread_tries(110, 1) == 1);
+    g_neighbour = true;
+    EXPECT(thread_tries(110, 1) == 1);
+    EXPECT(thread_tries(3, CFS_WB_DIRTY_PAGES) >= 1);
+    g_commit_fails = true;
+    harness_klog_min = KLOG_ERROR + 1;
+    EXPECT(thread_tries(110, CFS_WB_DIRTY_PAGES) == 2);
+    g_sync_fails = true;
+    EXPECT(thread_tries(110, CFS_WB_DIRTY_PAGES) == 0 && g_thread_syncs == 2);
+    harness_klog_min = KLOG_WARN;
+    /* A pass of 3 s over a page that is dirty after it: the next is due 5 s after its beginning, not its end. */
+    g_sync_ns = 3000000000ull;
+    EXPECT(thread_tries(160, 1) == 2);
+    /* A commit of 200 ms: four times that between two, unless writers wait for it. */
+    g_commit_ns = 200000000;
+    EXPECT(thread_tries(100, CFS_WB_DIRTY_PAGES) == 7);
+    g_commit_ns = 200000000;
+    g_over = true;
+    EXPECT(thread_tries(100, CFS_WB_DIRTY_PAGES) > 60);   /* the sync lock is refused now and then */
+}
+
+/* CF39: a pass goes to each file once, though each is dirty again while the other is written. */
+static void test_pass_ends(void)
+{
+    g_rng = SEED + 6;
+    g_pair = true;
+    EXPECT(thread_tries(2, CFS_WB_DIRTY_PAGES) == 1);
+    EXPECT(g_thread_syncs == 2);
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "core_digest", test_digest },
         { "orphans_owed", test_orphans_owed },
+        { "data_clock", test_data_clock },
+        { "pass_ends", test_pass_ends },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

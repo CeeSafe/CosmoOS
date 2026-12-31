@@ -1435,6 +1435,91 @@ unsafe fn selftestWriteback(reason: *mut *CChar) -> bool {
     return cfst_engine_unmount(bd, reason);
 }
 
+/// Data written over data leaves the transaction empty until it is written back: the writeback thread sees to it by its
+/// age all the same, while the file stays open and nobody syncs it (CF38).
+/// Safety: `reason` writable.
+@export("selftest_cosmofs_writeback_data")
+unsafe fn selftestWritebackData(reason: *mut *CChar) -> bool {
+    if (cfg("!CONFIG_DEBUG")) {
+        return true; // a debug build's test
+    }
+    var bd = 0 as *mut blkdev;
+    if (!cfst_engine_mount(borrow mut bd as *mut *mut blkdev, 512, reason)) {
+        return false;
+    }
+    let before = "what was there";
+    let after = "what came last";
+    let rounds = ["what came once", "what came then", after];
+    if (!cfst_write_file(c("/mnt/eng/over\0"), before.ptr as *void, before.length) || vfs_sync() != 0 ||
+        umount(eng()) != 0 || vfs_mount(eng(), c("cosmofs\0"), bd, 0) != 0) {
+        return failed(reason, "the file could not be prepared\0");
+    }
+    // A mount that has changed nothing has no writeback thread yet: the write must start it.
+    let mnt = cfst_mount_of(eng());
+    cosmofs_test_set_writeback(mnt, true);
+    cosmofs_test_set_writeback_interval(mnt, 50);
+    var s0Slot = [0u64; 16];
+    var s1Slot = [0u64; 16];
+    let st0 = borrow mut s0Slot as *mut [u64; 16] as *mut cosmofs_stats;
+    let st1 = borrow mut s1Slot as *mut [u64; 16] as *mut cosmofs_stats;
+    var f = 0 as *mut file;
+    if (vfs_open(0 as *mut vnode, c("/mnt/eng/over\0"), O_RDWR, 0, borrow mut f as *mut *mut file) != 0) {
+        return failed(reason, "the file could not be opened\0");
+    }
+    var other = 0 as *mut file;
+    // First with no thread yet, then with one that has been at rest, then beside a file that is synced all the time:
+    // its commits are not this data's.
+    var ok = true;
+    for (round in 0..3) {
+        if (round == 2) { // not before: making it is a change, which starts the thread
+            ok = ok &&
+                vfs_open(
+                    0 as *mut vnode,
+                    c("/mnt/eng/other\0"),
+                    O_RDWR | O_CREAT,
+                    0o644,
+                    borrow mut other as *mut *mut file,
+                ) ==
+                    0;
+        }
+        ok = ok && cfst_stats(mnt, st0 as *mut cosmofs_stats) == 0 &&
+            file_pwrite(f, rounds[round].ptr as *void, after.length, 0) == truncate<i64>(after.length);
+        let deadline = clock_now_ns() + 5000000000;
+        while (ok) {
+            thread_sleep_ns(10000000);
+            if (round == 2) {
+                ok = file_pwrite(other, after.ptr as *void, after.length, 0) == truncate<i64>(after.length) &&
+                    file_sync(other) == 0;
+            }
+            ok = ok && cfst_stats(mnt, st1 as *mut cosmofs_stats) == 0;
+            if (sv(st1).wb_commits != sv(st0).wb_commits) {
+                break;
+            }
+            ok = ok && clock_now_ns() < deadline;
+        }
+        thread_sleep_ns(100000000);
+    }
+    if (!other.isNull()) {
+        filePut(other);
+    }
+    // What is on the disk now, whatever the last close would write.
+    cosmofs_test_set_writeback(mnt, false);
+    cosmofs_test_discard_on_unmount(mnt, true);
+    filePut(f);
+    if (umount(eng()) != 0 || vfs_mount(eng(), c("cosmofs\0"), bd, 0) != 0) {
+        return failed(reason, "the filesystem could not be mounted again\0");
+    }
+    let there = cfst_read_matches(c("/mnt/eng/over\0"), after.ptr as *void, after.length);
+    let gone = cfst_engine_unmount(bd, reason);
+    if (!ok) {
+        return failed(reason, "data written over data waited for a sync (CF38)\0");
+    }
+    if (!there) {
+        return failed(reason, "the writeback thread committed, and the data was not in it\0");
+    }
+    return gone;
+}
+
 /// The metadata header declares its checksum algorithm, and an algorithm this build cannot verify is a distinct fault
 /// from a checksum that did not match.
 /// Safety: `reason` writable.

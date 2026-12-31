@@ -206,7 +206,7 @@ struct cfs {
     uint32_t rs_region_errors;  /* the target's write errors when its current region began (an ONLINE copy's holes) */
     bool wb_enabled;        /* test hook: autonomous commits on */
     unsigned wb_interval_ms;
-    uint64_t first_dirty_ns; /* when the open transaction first became non-empty; 0 when empty */
+    uint64_t first_dirty_ns, data_dirty_ns; /* when the open transaction, and the mount's data, became dirty; 0: is not */
     uint64_t wb_commits;
     bool mount_done;          /* the mount finished: before this there is no autonomous committer */
     uint64_t mount_dirty_notes; /* dirty marks the mount's own replay made */

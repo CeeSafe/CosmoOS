@@ -579,6 +579,22 @@ kept of the addresses it hands out (`cfs_buf_forget`), and nothing is ever
 written in place. **Checked by** `test_cfsbuf` (`forget`, `raw`),
 `test_cfsalloc` (each run handed out, and no other, was dropped).
 
+**CF38. Dirty data is written back by its age and its amount, whatever else
+is changed or committed.** On a live, writable mount a dirty page is due once
+the data's own clock (`data_dirty_ns`) is an interval old, or 256 pages are
+dirty; no commit but one that followed a whole pass over the dirty files
+makes that clock younger. A crash therefore loses about an interval of
+writes, and what the pass itself takes, also of a file that stays open and is
+never synced. A device that fails its writes is outside this. **Checked by**
+`cosmofs-writeback-data`, `test_cfscore` (`data_clock`), `test_cfsfile`
+(`dirty_starts_thread`); `tools/cosmofs-data-writeback-probe.py`.
+
+**CF39. A pass over the dirty files ends, whoever writes meanwhile.** It
+goes to each file at most once. Without that, two busy files in one bucket
+of the table, each dirty again while the other is written, keep it from its
+commit, and hold `mount.sync_lock` all that time. **Checked by**
+`test_cfscore` (`pass_ends`).
+
 **CF18. From format version 12 a snapshot's identity is its own: every
 snapshot has a uuid no other snapshot of the filesystem has, and no id
 is handed out twice, across remounts included.** The uuid is drawn when

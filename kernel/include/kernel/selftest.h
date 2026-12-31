@@ -452,7 +452,7 @@ bool selftest_cosmofs_crypt(const char **reason);                 /* encryption 
 bool selftest_cosmofs_encrypted_root(const char **reason);        /* format 14: key table, key ops, MAC domains, two-level index */
 bool selftest_cosmofs_reserve(const char **reason);    /* the metadata reserve on a full disk */
 bool selftest_cosmofs_fallback(const char **reason);   /* older-slot fallback at mount */
-bool selftest_cosmofs_writeback(const char **reason);  /* the writeback thread */
+bool selftest_cosmofs_writeback(const char **reason), selftest_cosmofs_writeback_data(const char **reason);  /* the writeback thread */
 bool selftest_cosmofs_badmap(const char **reason);     /* a crafted inode's direct runs are validated */
 
 /* Phase 8: kernel-services/network/nettest.c */

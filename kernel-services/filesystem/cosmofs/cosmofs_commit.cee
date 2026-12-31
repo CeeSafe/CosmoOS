@@ -1113,6 +1113,7 @@ unsafe fn commitEx(fs: *mut cfs, published: *mut bool) -> i32 {
             any = any || f.bitmap_dirty.add(c as usize).read() != 0;
         }
         if (!any) {
+            f.first_dirty_ns = 0; // what was dirty was dropped: nothing ages
             return 0;
         }
     }

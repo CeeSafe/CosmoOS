@@ -846,7 +846,7 @@ static const struct selftest tests[] = {
     { "cosmofs-encrypted-root", selftest_cosmofs_encrypted_root },
     { "cosmofs-reserve", selftest_cosmofs_reserve },
     { "cosmofs-fallback", selftest_cosmofs_fallback },
-    { "cosmofs-writeback", selftest_cosmofs_writeback },
+    { "cosmofs-writeback", selftest_cosmofs_writeback }, { "cosmofs-writeback-data", selftest_cosmofs_writeback_data },
     { "cosmofs-badmap",  selftest_cosmofs_badmap },
     { "cache-limits",    selftest_cache_limits },
     { "cache-budget-race", selftest_cache_budget_race },
