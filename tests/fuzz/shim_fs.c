@@ -582,6 +582,12 @@ int pagecache_sync(struct vnode *vn)
     return 0;
 }
 
+/* Nothing is dirty in a cache the filesystem never writes through. */
+bool pagecache_dirty_over(void)
+{
+    return false;
+}
+
 void pagecache_truncate(struct vnode *vn, uint64_t size)
 {
     (void)vn;
