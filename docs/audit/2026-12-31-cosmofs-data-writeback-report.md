@@ -66,9 +66,17 @@ complained.
 - `tools/cosmofs-data-writeback-probe.py`: with `--old` and with `--one-clock` that self-test alone fails.
 - Pass: debug boots on x86-64 with one, two and four processors and on AArch64 with two; `test-chaos`; release boots of
   both architectures; the host tests; `analyze` for both; `test-fsck` and `test-fill` (debug); `test-mirror` and
-  `test-encrypt` (release). The crash replay is in every debug boot. The rest of the matrix was not run by hand.
-- One of the five boots with one processor failed `net-pf-clear`, a test of the packet filter, which shares no code with
-  this; the four others, three of them the same commit, passed. Whether main does the same was not looked into.
+  `test-encrypt` (release). The crash replay is in every debug boot.
+- One of the five boots with one processor failed `net-pf-clear`, a test of the network. Main fails it too (CI at
+  `caddfc37`): a packet that waited when the network workers' barrier returned. Its mend is a change of its own (branch
+  `net-worker-order`, NET-43).
+- After the review: `make fuzz` did not link, since the stand-in page cache had no `pagecache_dirty_over`; it has now, and
+  passes. `make test-harness-retry` passes.
+- AArch64 with one processor passes, main and this. With four, six boots by turns: this passed three of three (176, 176
+  and 175 s of self-tests), main two of three (175, 176, and 231 s in the one that ran out of its 380 s). Before those,
+  this had failed there twice and with one processor once, all by time, main passing its one boot with four: the computer
+  was shared, and slower then. The self-tests of files took 50, 51 and 49 s, main's 50, 48 and, in the slow boot, 84.
+- Not run: `make test-smp2`, and the matrix's other targets.
 
 ## Open
 
