@@ -616,11 +616,16 @@ unsafe fn register(nif: *mut netif) -> i32 {
     return 0;
 }
 
-/// A barrier item's handler: its waiter may go on.
-/// Safety: `arg` is the item's net_barrier (workersBarrier).
+/// A barrier item's handler: the packets that wait on its worker's queue, then its waiter may go on. The worker takes
+/// packets first and items after them, so a packet that came between the two, or behind the 64 of one turn, was
+/// queued before the barrier and would be handled after it.
+/// Safety: `arg` is the item's net_barrier (workersBarrier); on its CPU's worker, which runs nowhere else.
 @callback
 unsafe fn barrierDone(arg: *mut void) {
-    complete(borrow mut Ptr.toBorrowMut(arg as *mut net_barrier).done as *mut completion);
+    let b = Ptr.toBorrowMut(arg as *mut net_barrier);
+    let q = borrow mut Ptr.toBorrowMut(cpu(raw_cpu_id())).rxq as *mut mbufq;
+    takePackets(q, mbufq_len(q));
+    complete(borrow mut b.done as *mut completion);
 }
 
 /// Drops every queued receive packet that arrived on `nif`, on every CPU's queue: each queue is drained and rebuilt
@@ -680,8 +685,8 @@ unsafe fn rxqCount(nif: *netif) -> u32 {
     return n;
 }
 
-/// netif.h's net_workers_barrier: returns when every running worker has finished what was queued before (a worker
-/// whose thread is not running yet has dequeued nothing).
+/// netif.h's net_workers_barrier: returns when every running worker has finished what was queued before, packets and
+/// items (a worker whose thread is not running yet has dequeued nothing).
 /// Safety: thread context: it sleeps; BARRIER_LOCK makes its static items one caller's.
 @export("net_workers_barrier")
 unsafe fn workersBarrier() {
@@ -1794,6 +1799,20 @@ unsafe fn inputOne(m: *mut mbuf) {
     ether_input(nif, m);
 }
 
+/// Up to `most` packets of `q`, each to its protocol.
+/// Safety: on the worker whose queue `q` is.
+unsafe fn takePackets(q: *mut mbufq, most: u32) {
+    var left = most;
+    while (left > 0) {
+        left -= 1;
+        let m = mbufq_dequeue(q);
+        if (m.isNull()) {
+            return;
+        }
+        inputOne(m);
+    }
+}
+
 /// A CPU's worker: sleeps until its queue has a packet or its list an item, then takes up to 64 packets and every
 /// item.
 /// Safety: started by startWorker with its CPU's state.
@@ -1816,15 +1835,7 @@ unsafe fn workerMain(arg: *mut void) {
             sched_block_current();
         }
         waitqueue_finish(wq, entry);
-        var budget: u32 = 64;
-        while (budget > 0) {
-            budget -= 1;
-            let m = mbufq_dequeue(q);
-            if (m.isNull()) {
-                break;
-            }
-            inputOne(m);
-        }
+        takePackets(q, 64);
         runWork(c);
     }
 }

@@ -789,3 +789,13 @@ first, index 1, up, at 127.0.0.1/8) and `test-net-login` stage g: `ip`
 and gateway. Gap: the copies race the tables' writers by design -- a
 socket opened during a read may or may not be listed -- and nothing
 checks a listing under concurrent change.
+
+**N39. `net_workers_barrier` returns only after every packet and every
+item that was queued before it has been handled by a running worker.**
+A worker takes up to 64 packets and then its items; the barrier is an
+item, whose handler (`barrierDone`, `netif.cee`) first takes the packets
+that wait on its own worker's queue. Check: `net-barrier-packets` holds a
+worker in an item while 70 packets are queued for it;
+`tools/net-barrier-packets-probe.py --old`. Gap: a packet that
+`netif_unregister` of another interface holds aside while it purges the
+queues (`rxqPurge`) is not on a queue at that moment.

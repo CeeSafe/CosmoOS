@@ -1,6 +1,6 @@
 // nettest_worker.cee - an interface against the receive worker, in CeeSafe: roadmap 2.0 SA6 (nettest, the seventeenth
-// batch). netif-remove-worker and netif-rxq-count, as nettest.c had them. Both park CPU 0's receive worker inside
-// input_one on a fake interface's frame through the debug build's worker hooks, so both are exported only there (@cfg);
+// batch). netif-remove-worker and netif-rxq-count, as nettest.c had them, and net-barrier-packets. All park CPU 0's receive worker inside
+// input_one on a fake interface's frame through the debug build's worker hooks, so they are exported only there (@cfg);
 // nettest_floor.c keeps the C's silent passes otherwise. The interfaces, their ops table and the completions are C
 // objects this file defines (CeeSafe's ADR 0042, as nettest_lifetime.cee's), `static mut` items zeroed and filled in at
 // the test's start as the C's memset did; the hooks read the interface they wait for from a static (the C's struct
@@ -19,6 +19,7 @@
 extern "C" {
     struct thread;
     struct completion;
+    struct net_work;
     struct mbuf_pkt {
         len: u32;
     }
@@ -50,6 +51,11 @@ extern "C" {
     fn netif_put(nif: *mut netif);
     fn netif_rx_on(nif: *mut netif, m: *mut mbuf, cpu: u32);
     fn netif_rxq_count(nif: *netif) -> u32;
+    fn net_work_init(w: *mut net_work, run: extern "C" fn(*mut void), arg: *mut void);
+    fn net_work_queue(w: *mut net_work) -> bool;
+    fn net_workers_barrier();
+    fn raw_cpu_id() -> u32;
+    fn thread_sleep_ns(ns: u64);
     fn netif_test_worker_hooks_set(
         input: extern "C" fn(*mut netif, *mut void),
         barrier: extern "C" fn(*mut netif, *mut void),
@@ -416,6 +422,97 @@ unsafe fn rxqCount(reason: *mut *CChar) -> bool {
     KernelLog.send(LogLevel.Info, line);
     if (!ok) {
         return failed(reason, reasonOf(why));
+    }
+    return true;
+}
+
+// ---- net-barrier-packets ----
+//
+// net_workers_barrier waits for the packets queued before it, and not only for the items. A worker takes up to 64
+// packets and then its items: one that was between the two when a packet came ran the barrier's item first
+// (net-pf-clear's failures on one CPU). Here an item holds a worker there while more packets than one turn takes are
+// queued; the hook sleeps on some of them, so a barrier that does not wait returns before the last was handled.
+
+const BARRIER_FRAMES: u32 = 70;
+const HOLD_NS: u64 = 50000000;
+
+static mut BARRIER_NIF: netif = netif { mtu: 1500 };
+static mut HOLDER: net_work = net_work {};
+static HELD_ON: AtomicU32 = AtomicU32.constant(0);
+static HANDLED: AtomicU32 = AtomicU32.constant(0);
+
+/// The item that holds its worker: says where it runs, waits for the packets, and gives the barrier time to be queued.
+/// Safety: the completions are initialised before it is queued.
+@callback
+unsafe fn holdWorker(arg: *mut void) {
+    HELD_ON.storeWith(raw_cpu_id(), StoreOrdering.Relaxed);
+    complete(input());
+    wait_for_completion(letGo());
+    thread_sleep_ns(HOLD_NS);
+}
+
+/// The worker's input hook: counts the test's packets, slowly at the first and at the first past one turn.
+/// Safety: as removeInput.
+@callback
+unsafe fn barrierInput(nif: *mut netif, arg: *mut void) {
+    if (nif as usize != HOOK_NIF) {
+        return;
+    }
+    let before = HANDLED.loadWith(LoadOrdering.Relaxed);
+    if (before == 0 || before == 64) {
+        thread_sleep_ns(HOLD_NS);
+    }
+    HANDLED.fetchAddWith(1, Ordering.Release);
+}
+
+/// net-barrier-packets: every packet queued before net_workers_barrier was handled when it returns.
+/// Safety: the runner's `reason`; the debug build's hooks.
+@export("selftest_net_barrier_packets")
+unsafe fn barrierPackets(reason: *mut *CChar) -> bool {
+    if (!DEBUG_BUILD) {
+        return true;
+    }
+    let nif = borrow mut BARRIER_NIF as *mut netif;
+    fakeSetup(nif, RMW, "barrier");
+    HOOK_NIF = nif as usize;
+    HANDLED.storeWith(0, StoreOrdering.Relaxed);
+    fresh(input(), "net-barrier-held\0");
+    fresh(letGo(), "net-barrier-go\0");
+    if (netif_register(nif) != 0) {
+        return failed(reason, "net-barrier-packets: could not register the synthetic interface\0");
+    }
+    netif_test_worker_hooks_set(barrierInput, noHook(), 0 as *mut void);
+    let holder = borrow mut HOLDER as *mut net_work;
+    net_work_init(holder, holdWorker, 0 as *mut void);
+    net_work_queue(holder);
+    wait_for_completion(input());
+    var queued: u32 = 0;
+    for (_ in 0..BARRIER_FRAMES as usize) {
+        let m = unknownFrame();
+        if (m.isNull()) {
+            break;
+        }
+        netif_rx_on(nif, m, HELD_ON.loadWith(LoadOrdering.Relaxed));
+        queued += 1;
+    }
+    complete(letGo());
+    net_workers_barrier();
+    let handled = HANDLED.loadWith(LoadOrdering.Acquire);
+    netif_unregister(nif);
+    netif_test_worker_hooks_set(noHook(), noHook(), 0 as *mut void);
+    netif_put(nif);
+    var buffer: [u8; 96] = [0; 96];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("NET-BARRIER-PACKETS: queued=");
+    line.decimal(queued as u64);
+    line.text(" handled=");
+    line.decimal(handled as u64);
+    KernelLog.send(LogLevel.Info, line);
+    if (queued != BARRIER_FRAMES) {
+        return failed(reason, "net-barrier-packets: could not allocate the synthetic frames\0");
+    }
+    if (handled != queued) {
+        return failed(reason, "net-barrier-packets: the barrier returned before a packet queued ahead of it\0");
     }
     return true;
 }

@@ -366,6 +366,7 @@ Open lines (struck lines are not counted):
 - ~~**NET-40** correctness, S. A connected raw socket sent to the broadcast address without the permission, and one of ICMPv6 said that its protocol was 1.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-storage-report.md).
 - ~~**NET-41** robustness, S. `sendBatch` called itself, through `shorten`, each time the interface's MTU had fallen again while a connection cut its data anew, and `tcp_send` itself after each growth of its buffer.~~ Found by `ceesafec stack` and fixed 2026-12-28: both are loops (docs/audit/2026-12-28-unbounded-recursion-report.md).
 - **NET-42** usability, S. `e1000e`, `virtio_net` and `netvsc` do not report a link that is lost (`netif_set_carrier`): with the cable out the interface stays up, keeps its lease, and is still the route. None has a worker thread to say it from: the link is known in an interrupt or a channel's callback, and the call sleeps. The other Ethernet drivers report it since 2026-12-30 ([report](audit/2026-12-30-wired-carrier-report.md)).
+- ~~**NET-43** correctness, S. `net_workers_barrier` returned before a packet queued ahead of it was handled, when the packet came while the worker was at its items or behind the 64 packets of one turn: `net-pf-clear` failed so on one CPU.~~ Found and fixed 2026-12-31 ([report](audit/2026-12-31-net-barrier-packets-report.md)).
 
 ## Observability
 
