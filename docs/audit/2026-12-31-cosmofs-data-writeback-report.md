@@ -72,10 +72,11 @@ complained.
   `net-worker-order`, NET-43).
 - After the review: `make fuzz` did not link, since the stand-in page cache had no `pagecache_dirty_over`; it has now,
   and passes. `make test-harness-retry` passes.
-- AArch64 with one processor passes, main and this. With four, six boots by turns: this passed three of three (176, 176
-  and 175 s of self-tests), main two of three (175, 176, and 231 s in the one that ran out of its 380 s). Before those,
-  this had failed there twice and with one processor once, all by time, main passing its one boot with four: the
-  computer was shared, and slower then. The self-tests of files took 50, 51 and 49 s, main's 50, 48 and, in the slow boot, 84.
+- AArch64 with one processor passes, main and this. With four, six boots by turns: this passed three of three (176,
+  176 and 175 s of self-tests), main two of three (175, 176, and 231 s in the one that ran out of its 380 s). Before
+  those, this had failed there twice and with one processor once, all by time, main passing its one boot with four:
+  the computer was shared, and slower then. The self-tests of files took 50, 51 and 49 s, main's 50, 48 and, in the
+  slow boot, 84.
 - Not run: `make test-smp2`, and the matrix's other targets.
 
 ## Open

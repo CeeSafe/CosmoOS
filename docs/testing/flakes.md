@@ -6,6 +6,14 @@ long enough. The list exists so that when one of them fails, the reader
 knows within one line whether to re-run or to investigate. It is short
 on purpose, and the rule for joining it is at the end.
 
+**Fixed: `net-pf-clear` looked before the packet was handled (2026-12-31):**
+`SELFTEST: net-pf-clear ... FAIL: check failed: net-pf-clear: translated to
+the guest`, on x86-64 with one CPU: once in CI (main at `caddfc37`), once in
+one of five local boots, with `pfcu unregistered (1 queued packets dropped)`
+beside it. The kernel's fault, not the test's: `net_workers_barrier` returned
+before a packet that was queued ahead of it
+(docs/audit/2026-12-31-net-barrier-packets-report.md).
+
 **Fixed: `lxmsg` could not bind a port that it had closed (2026-12-25):** one
 local x86-64 boot of some ten failed on `lxmsg: FAIL sc3(LX_bind, n, &at,
 sizeof(at)) == 0 && sc2(LX_listen, n, 1) == 0`. The kernel's fault, not the

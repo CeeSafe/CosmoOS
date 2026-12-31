@@ -5903,3 +5903,8 @@ See the [history index](README.md).
     thread sees to it now by its age and its amount (CF38), and rests after a commit by what the commit took.
   - `cosmofs_core.cee`, `cosmofs_file.cee`; `cosmofs-writeback-data`; `tools/cosmofs-data-writeback-probe.py`.
   - Report: `docs/audit/2026-12-31-cosmofs-data-writeback-report.md`.
+- **The workers' barrier waits for packets too** (2026-12-31, `net-worker-order`):
+  - NET-43: `net_workers_barrier` was an item behind the worker's 64 packets a turn, so a packet that came while the
+    worker was at its items was handled after the barrier had returned (N39). `net-pf-clear` failed so on one CPU.
+  - `kernel-services/network/netif.cee`; `net-barrier-packets`; `tools/net-barrier-packets-probe.py`.
+  - Report: `docs/audit/2026-12-31-net-barrier-packets-report.md`.
